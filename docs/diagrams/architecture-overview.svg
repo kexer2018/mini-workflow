@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1046" width="1600" height="1046" font-family="Hiragino Sans GB, PingFang SC, Microsoft YaHei, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#64748B"/></marker>
+    <marker id="arG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#059669"/></marker>
+    <marker id="arP" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7C3AED"/></marker>
+  </defs>
+  <rect width="1600" height="1046" fill="#F8FAFC"/>
+
+  <!-- titles -->
+  <text x="130" y="40" font-size="21" font-weight="700" fill="#0F172A">工作台总体架构 —— 单租户 · Gitea 为可替换外设 · 容器无凭证</text>
+  <text x="130" y="64" font-size="12.5" fill="#64748B">工作台是唯一入口；本地库为真源，Gitea 侧为投影；AI 永不合并；宿主侧持有全部凭证</text>
+
+  <!-- browser -->
+  <rect x="130" y="96" width="1430" height="86" rx="10" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="150" y="124" font-size="14.5" font-weight="700" fill="#0F172A">浏览器 · 工作台 Web（React + Vite + TanStack Query + SSE）</text>
+  <text x="1540" y="124" font-size="11.5" fill="#64748B" text-anchor="end">唯一入口：Gitea 仅内网可达，用户只见工作台</text>
+  <g font-size="12" font-weight="600" fill="#1D4ED8">
+    <rect x="150" y="136" width="250" height="32" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="275" y="157" text-anchor="middle">需求 / 任务 / 评论时间线</text>
+    <rect x="416" y="136" width="210" height="32" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="521" y="157" text-anchor="middle">仓库 · PR diff 预览</text>
+    <rect x="642" y="136" width="230" height="32" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="757" y="157" text-anchor="middle">助手配置 · Skill 编辑</text>
+    <rect x="888" y="136" width="160" height="32" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="968" y="157" text-anchor="middle">CI 状态面板</text>
+    <rect x="1064" y="136" width="210" height="32" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="1169" y="157" text-anchor="middle">SSH Key · 用户设置</text>
+  </g>
+
+  <!-- browser -> proxy -->
+  <line x1="845" y1="182" x2="845" y2="210" stroke="#64748B" stroke-width="1.6" marker-end="url(#ar)"/>
+
+  <!-- proxy -->
+  <rect x="130" y="214" width="1430" height="50" rx="10" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="845" y="236" font-size="13.5" font-weight="700" fill="#0F172A" text-anchor="middle">Nginx 反向代理</text>
+  <text x="845" y="255" font-size="11.5" fill="#475569" text-anchor="middle">对外：工作台 /api · /webhooks · Gitea 登录/OAuth 窄路径 · SSH git (2222)　｜　Gitea 其余路径不对外</text>
+
+  <!-- proxy -> server -->
+  <line x1="845" y1="264" x2="845" y2="296" stroke="#64748B" stroke-width="1.6" marker-end="url(#ar)"/>
+
+  <!-- server -->
+  <rect x="130" y="300" width="1430" height="460" rx="12" fill="#FFFFFF" stroke="#94A3B8"/>
+  <text x="150" y="326" font-size="15" font-weight="700" fill="#0F172A">工作台服务（Go · 模块化单体：API + SSE + Worker，可按部署拆进程）</text>
+  <text x="1540" y="326" font-size="11.5" fill="#64748B" text-anchor="end">PostgreSQL 唯一持久化 · v1 不引入 Redis</text>
+
+  <!-- row A -->
+  <g>
+    <rect x="150" y="342" width="330" height="64" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="315" y="369" font-size="14" font-weight="700" fill="#0F172A" text-anchor="middle">认证与会话</text>
+    <text x="315" y="392" font-size="11.3" fill="#475569" text-anchor="middle">本机会话 · Gitea 用户镜像 · bot 开通</text>
+
+    <rect x="500" y="342" width="330" height="64" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="665" y="369" font-size="14" font-weight="700" fill="#0F172A" text-anchor="middle">领域服务</text>
+    <text x="665" y="392" font-size="11.3" fill="#475569" text-anchor="middle">Requirement / Task / Comment / Finding</text>
+
+    <rect x="850" y="342" width="330" height="64" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="1015" y="369" font-size="14" font-weight="700" fill="#0F172A" text-anchor="middle">助手与 Skill 配置</text>
+    <text x="1015" y="392" font-size="11.3" fill="#475569" text-anchor="middle">4 角色 · provider / model · Skill 版本</text>
+
+    <rect x="1200" y="342" width="330" height="64" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="1365" y="369" font-size="14" font-weight="700" fill="#0F172A" text-anchor="middle">指令解析与幂等</text>
+    <text x="1365" y="392" font-size="11.3" fill="#475569" text-anchor="middle">@助手 / 快捷命令 → Run · 幂等键</text>
+  </g>
+
+  <!-- row B -->
+  <g>
+    <rect x="150" y="430" width="216" height="124" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+    <text x="258" y="458" font-size="14" font-weight="700" fill="#065F46" text-anchor="middle">SCM Adapter</text>
+    <text x="258" y="484" font-size="11.3" fill="#065F46" text-anchor="middle">Gitea | GitHub | GitLab</text>
+    <text x="258" y="504" font-size="11.3" fill="#065F46" text-anchor="middle">issue · PR · review · SSH key</text>
+    <text x="258" y="524" font-size="11.3" fill="#065F46" text-anchor="middle">真源 → 投影字段映射</text>
+
+    <rect x="382" y="430" width="216" height="124" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+    <text x="490" y="458" font-size="14" font-weight="700" fill="#065F46" text-anchor="middle">CI Adapter</text>
+    <text x="490" y="484" font-size="11.3" fill="#065F46" text-anchor="middle">CheckRun 统一抽象</text>
+    <text x="490" y="504" font-size="11.3" fill="#065F46" text-anchor="middle">Actions 状态 / 日志拉取</text>
+    <text x="490" y="524" font-size="11.3" fill="#065F46" text-anchor="middle">rerun（仅人类触发）</text>
+
+    <rect x="614" y="430" width="216" height="124" rx="9" fill="#F5F3FF" stroke="#8B5CF6"/>
+    <text x="722" y="458" font-size="14" font-weight="700" fill="#5B21B6" text-anchor="middle">Agent Runtime</text>
+    <text x="722" y="484" font-size="11.3" fill="#5B21B6" text-anchor="middle">Provider 抽象 + Mock</text>
+    <text x="722" y="504" font-size="11.3" fill="#5B21B6" text-anchor="middle">tool loop · Skill 注入</text>
+    <text x="722" y="524" font-size="11.3" fill="#5B21B6" text-anchor="middle">上下文预算 · 停止条件</text>
+
+    <rect x="846" y="430" width="216" height="124" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="954" y="458" font-size="14" font-weight="700" fill="#0F172A" text-anchor="middle">Workflow Engine</text>
+    <text x="954" y="484" font-size="11.3" fill="#475569" text-anchor="middle">DB 状态机 · outbox</text>
+    <text x="954" y="504" font-size="11.3" fill="#475569" text-anchor="middle">SKIP LOCKED worker</text>
+    <text x="954" y="524" font-size="11.3" fill="#475569" text-anchor="middle">幂等 · 取消 · 恢复</text>
+
+    <rect x="1078" y="430" width="216" height="124" rx="9" fill="#FFFBEB" stroke="#F59E0B"/>
+    <text x="1186" y="458" font-size="14" font-weight="700" fill="#92400E" text-anchor="middle">Sandbox Pool</text>
+    <text x="1186" y="484" font-size="11.3" fill="#92400E" text-anchor="middle">槽位 / 租约 / 排队</text>
+    <text x="1186" y="504" font-size="11.3" fill="#92400E" text-anchor="middle">Docker 生命周期</text>
+    <text x="1186" y="524" font-size="11.3" fill="#92400E" text-anchor="middle">janitor · reconcile</text>
+
+    <rect x="1310" y="430" width="216" height="124" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="1418" y="458" font-size="14" font-weight="700" fill="#0F172A" text-anchor="middle">Artifact Store</text>
+    <text x="1418" y="484" font-size="11.3" fill="#475569" text-anchor="middle">patch · 日志 · 附件</text>
+    <text x="1418" y="504" font-size="11.3" fill="#475569" text-anchor="middle">run_step · token 账本</text>
+    <text x="1418" y="524" font-size="11.3" fill="#475569" text-anchor="middle">可回放 / 可审计</text>
+  </g>
+
+  <!-- invariants -->
+  <rect x="150" y="588" width="1376" height="132" rx="10" fill="#F8FAFC" stroke="#CBD5E1"/>
+  <text x="170" y="616" font-size="13.5" font-weight="700" fill="#0F172A">核心不变量（全部服务端强制，不依赖 prompt 约束）</text>
+  <g>
+    <rect x="170" y="630" width="435" height="74" rx="9" fill="#FFFFFF" stroke="#E2E8F0"/>
+    <text x="387" y="660" font-size="13" font-weight="700" fill="#0F172A" text-anchor="middle">① AI 永不合并</text>
+    <text x="387" y="684" font-size="11.5" fill="#475569" text-anchor="middle">合并门禁在服务端 + Gitea 分支保护排除全部 bot</text>
+
+    <rect x="625" y="630" width="435" height="74" rx="9" fill="#FFFFFF" stroke="#E2E8F0"/>
+    <text x="842" y="660" font-size="13" font-weight="700" fill="#0F172A" text-anchor="middle">② 真源 → 投影</text>
+    <text x="842" y="684" font-size="11.5" fill="#475569" text-anchor="middle">本地库为真源；webhook 回写有限字段；重复投递幂等去重</text>
+
+    <rect x="1080" y="630" width="435" height="74" rx="9" fill="#FFFFFF" stroke="#E2E8F0"/>
+    <text x="1297" y="660" font-size="13" font-weight="700" fill="#0F172A" text-anchor="middle">③ 可回放 · 可计量</text>
+    <text x="1297" y="684" font-size="11.5" fill="#475569" text-anchor="middle">固定 base_sha；run_step / artifacts / token 账本可审计</text>
+  </g>
+
+  <!-- server -> externals -->
+  <line x1="245" y1="760" x2="245" y2="796" stroke="#64748B" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="257" y="784" font-size="11" fill="#475569">读写</text>
+
+  <line x1="515" y1="760" x2="515" y2="796" stroke="#64748B" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="527" y="783" font-size="11" fill="#92400E">acquire / exec / destroy</text>
+
+  <line x1="760" y1="760" x2="785" y2="796" stroke="#7C3AED" stroke-width="1.6" marker-end="url(#arP)"/>
+  <text x="795" y="783" font-size="11" fill="#5B21B6">Chat / Tools</text>
+
+  <line x1="1400" y1="760" x2="1350" y2="796" stroke="#059669" stroke-width="1.6" marker-end="url(#arG)"/>
+  <text x="1410" y="783" font-size="11" fill="#065F46">API / webhook</text>
+
+  <!-- externals -->
+  <rect x="130" y="800" width="230" height="160" rx="10" fill="#EFF6FF" stroke="#93C5FD"/>
+  <text x="245" y="830" font-size="14" font-weight="700" fill="#1E3A8A" text-anchor="middle">PostgreSQL</text>
+  <text x="245" y="858" font-size="11.3" fill="#1E40AF" text-anchor="middle">业务表 · 状态机 · outbox</text>
+  <text x="245" y="878" font-size="11.3" fill="#1E40AF" text-anchor="middle">sandbox_slot 槽位租约</text>
+  <text x="245" y="898" font-size="11.3" fill="#1E40AF" text-anchor="middle">run_step · token 账本</text>
+
+  <rect x="380" y="800" width="270" height="160" rx="10" fill="#FFFBEB" stroke="#F59E0B" stroke-dasharray="6 4"/>
+  <text x="515" y="830" font-size="14" font-weight="700" fill="#92400E" text-anchor="middle">Docker Daemon · 沙箱容器 ×N</text>
+  <text x="515" y="858" font-size="11.3" fill="#78350F" text-anchor="middle">非 root · 只读 rootfs · cap-drop ALL</text>
+  <text x="515" y="878" font-size="11.3" fill="#78350F" text-anchor="middle">1 CPU · 2GiB · pids 256 · 30m 超时</text>
+  <text x="515" y="898" font-size="11.3" fill="#78350F" text-anchor="middle">workspace 独立卷 · egress 仅宿主代理</text>
+  <text x="515" y="918" font-size="11.3" font-weight="700" fill="#B91C1C" text-anchor="middle">无 LLM key · 无 Gitea 凭证</text>
+
+  <rect x="670" y="800" width="230" height="160" rx="10" fill="#F5F3FF" stroke="#8B5CF6"/>
+  <text x="785" y="830" font-size="14" font-weight="700" fill="#5B21B6" text-anchor="middle">LLM Providers</text>
+  <text x="785" y="858" font-size="11.3" fill="#5B21B6" text-anchor="middle">OpenAI / Anthropic / 兼容端点</text>
+  <text x="785" y="878" font-size="11.3" fill="#5B21B6" text-anchor="middle">按助手配置 provider / model</text>
+  <text x="785" y="898" font-size="11.3" fill="#5B21B6" text-anchor="middle">MockProvider：压测 / 演示</text>
+
+  <rect x="920" y="800" width="200" height="160" rx="10" fill="#F1F5F9" stroke="#94A3B8"/>
+  <text x="1020" y="830" font-size="14" font-weight="700" fill="#0F172A" text-anchor="middle">本地 IDE</text>
+  <text x="1020" y="858" font-size="11.3" fill="#475569" text-anchor="middle">SSH clone / push</text>
+  <text x="1020" y="878" font-size="11.3" fill="#475569" text-anchor="middle">经绑定的 SSH Key</text>
+  <text x="1020" y="898" font-size="11.3" fill="#475569" text-anchor="middle">不经工作台 UI</text>
+
+  <rect x="1140" y="800" width="420" height="160" rx="10" fill="#ECFDF5" stroke="#10B981"/>
+  <text x="1350" y="830" font-size="14" font-weight="700" fill="#065F46" text-anchor="middle">Gitea + Actions</text>
+  <text x="1350" y="858" font-size="11.3" fill="#065F46" text-anchor="middle">API · Webhook · SSH/HTTP git · 分支保护</text>
+  <text x="1350" y="878" font-size="11.3" fill="#065F46" text-anchor="middle">4 个 bot：bot-requirement / dev / review / ops</text>
+  <text x="1350" y="898" font-size="11.3" fill="#065F46" text-anchor="middle">Issues · PR · Reviews · Actions → CheckRun</text>
+
+  <!-- IDE <-> Gitea SSH -->
+  <line x1="1122" y1="880" x2="1138" y2="880" stroke="#64748B" stroke-width="1.6" marker-end="url(#ar)" marker-start="url(#ar)"/>
+  <text x="1130" y="872" font-size="10" fill="#475569" text-anchor="middle">SSH</text>
+
+  <!-- footnotes -->
+  <text x="130" y="990" font-size="11.5" fill="#475569">凭证边界：LLM key、bot token 只在宿主侧使用；容器内仅执行命令与改文件，patch 由宿主回收并推送。</text>
+  <text x="130" y="1012" font-size="11.5" fill="#475569">图例：绿 = SCM / CI　·　紫 = AI 执行链　·　琥珀 = 沙箱隔离边界　·　蓝 = 持久化</text>
+</svg>

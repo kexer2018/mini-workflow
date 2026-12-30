@@ -1,0 +1,267 @@
+# Mini Workflow — AI 研发工作台
+
+Mini Workflow 是一个以 Gitea 为起点的 **AI 原生研发工作台**：把「需求 → 拆解 → 任务 → 绑定仓库/Issue → AI 开发 → PR → Review → 修复 → CI → 人工合并」串成一条可审计、可恢复、可观测的研发流水线。它不是让 AI 直接改完代码就结束，而是把人、AI 助手、仓库、Issue、PR 和资源队列纳入同一套受控状态机。
+
+当前仓库是一个**可直接本地运行的全栈实现**（Go 后端 + React 前端 + SQLite 持久化 + Mock Provider/SCM/Sandbox），完整实现了设计文档中的核心黄金路径，同时保留向 PostgreSQL、真 Gitea、Docker 沙箱与真实 LLM Provider 演进的结构边界。
+
+## 解决什么问题
+
+- **需求到代码之间断层**：需求文档往往靠人工拆解成任务、找对应仓库、建 Issue、跟进开发和评审，信息分散在聊天、文档和代码平台。
+- **AI 研发缺少流程约束**：直接让大模型改代码难以控制权限、评审、CI、合并和审计；本工作台让 AI 只在你允许的环节工作，关键动作仍由人类完成。
+- **多仓库任务与并发执行难管理**：一个任务可能对应多个仓库；多个 AI 开发任务同时执行会争抢沙箱槽位、模型并发与用户配额，需要排队与可观测。
+- **评审意见处理闭环缺失**：评审发现的问题需要可追踪的 finding 状态（open/fixing/accepted/resolved/dismissed），并与人审、修复提交、旧评审过期、重新评审与合并门禁联动。
+
+## 设计原则
+
+- **工作台是唯一入口**：业务真源在工作台本地库；Gitea 侧是 Issue/PR/CI 的投影；AI 不直接合并，合并必须由人类通过服务端门禁。
+- **AI 受控参与**：四个内置助手各司其职；工具白名单、沙箱执行、无凭证容器、受保护路径检查、人工确认与审计共同约束。
+- **人类在环（Human-in-the-loop）**：拆解结果只是草稿任务，人类可编辑/新增/删除；评审 finding 可由人类忽略、解决、重新打开或交给开发助手修复；PR 合并由人类确认。
+- **事实与渲染分离**：PR 状态、评审结果、CI Check 是结构化事实，评论 payload 仅负责展示；任务状态由事件派生，避免“提交 PR 等于完成”的混淆。
+- **可观测与资源感知**：单机 Docker 宿主暴露沙箱槽位、CPU/内存、模型并发、工作区磁盘和排队原因；调度器不会因沙箱槽位满而阻塞评审、拆解或诊断。
+- **扩展性**：SCM Adapter 可替换（Gitea/GitHub/GitLab，能力按 `Capabilities` 降级）；所有表预留多租户与 `host_id`；存储/Provider/Sandbox 均通过接口边界隔离。
+- **可恢复与不浪费**：Issue 异步创建（`creating → open`）、review 基于 head_sha 判断 stale、修复在当前 PR 分支追加提交且不伪造新结论、SSE + 轮询兜底保证前端状态不卡死。
+
+## 核心特性
+
+| 模块 | 已实现能力 |
+|---|---|
+| 登录与账号 | `/login` 填写 Gitea 网址 + 用户名 + 密码；本地账号 PBKDF2 校验或服务端 Basic Auth 校验 Gitea `/api/v1/user`；`/register` 创建本地账号并可选同步 Gitea Admin API；HttpOnly session Cookie + CSRF；退出登录 |
+| 需求与附件 | 需求列表/详情、Markdown 正文、附件上传/模拟粘贴、异步解析状态（`pending → parsing → ready/failed`，图片 `skipped`）、vision 能力提示 |
+| AI 拆解与人工定稿 | `@需求助手 拆解需求` 生成结构化草稿任务与仓库建议；人类可编辑标题/说明、新增人工任务、删除未绑定草稿；编辑已绑定 Issue 的任务会模拟投递 Issue 同步 |
+| 仓库绑定与异步 Issue | 任务×仓库多选绑定；确认后异步创建 Issue（`creating → open` 回填 `repo#number`），失败可重试同步；未建 Issue 不能派发 |
+| AI 助手与 Skill | 需求/开发/评审/运维四个业务账号；Provider/Model/System Prompt/vision 配置；Skill 版本化；工具白名单服务端固定 |
+| 资源感知运行队列 | 沙箱槽位（2）、per-user running 上限（3）、provider 并发、worker 容量；公平轮转排队；四类等待原因（槽位/配额/模型并发/worker）；排队位次实时计算；取消排队/运行 |
+| 运行可观测 | `/runs` 运行队列页：宿主槽位/CPU/内存/模型并发/工作区磁盘指标、排队中任务、运行中进度（phase/步进/最新步骤）、最近终态；Run 详情轨迹 |
+| 开发助手 | 沙箱内 mock 执行、CollectPatch、分支推送、自动创建 PR、双栏 Diff、CI Check 投影（`lint`/`unit-test`/`typecheck`） |
+| 评审与修复 | `@评审助手` 生成结构化 findings（blocker/major/minor/nit + suggestion）；支持忽略/解决/重新打开/选择建议交给开发助手修复；修复追加到当前 PR 分支、旧评审自动 stale、不自动复审 |
+| 运维助手与 CI | `@运维助手` 诊断 CI 失败；人工重跑失败检查（`run_version` 递增）；能力缺失时按钮降级 |
+| 合并门禁 | 服务端逐行输出门禁结果：人类操作者、PR open、评审覆盖当前 head、无 open blocker、评审覆盖范围、CI 必过检查、受保护路径确认；合并时复核并关闭关联 Issue，任务变 `done` |
+| 通知 / SSH / 仓库 | 通知未读与全部已读、SSH 公钥增删与 clone 示例、仓库列表/分支/手动从分支创建 PR（不产生 agent run） |
+| 实时与稳定性 | SSE `/api/events` 推送 run/comment/task/binding/pull/finding/check/attachment/notification 事件；单页 Query 失效；重连 resync + 活跃占位评论轮询兜底；单槽位 Toast |
+
+## 四个内置 AI 助手
+
+| 助手 | Gitea bot 账号 | 触发方式 | 输出 |
+|---|---|---|---|
+| 需求助手 | `@bot-requirement` | 需求评论区 `@需求助手` / 快捷按钮 | 草稿任务（summary、建议仓库、置信度、理由）+ 拆解评论 |
+| 开发助手 | `@bot-dev` | 任务卡片「派发 @开发助手」/ 明确指令 | PR + Diff + CI 检查；支持修复审查建议（`fix_findings`） |
+| 评审助手 | `@bot-review` | PR 评论区「@评审助手 评审 PR」 | `review_result` + 结构化 findings（含建议修改） |
+| 运维助手 | `@bot-ops` | PR 评论区「@运维助手 诊断 CI 失败」 | CI 诊断评论与建议（无 rerun 工具，重跑只能人类触发） |
+
+## 业务流程（黄金路径）
+
+```text
+需求（正文 + 附件）
+   │
+   ▼
+@需求助手 拆解 ──► 草稿任务 + AI 建议仓库
+   │  人类可编辑 / 新增 / 删除草稿
+   ▼
+任务 × 仓库绑定 ──► outbox 异步创建 Issue（creating -> open，回填 repo#number）
+   │
+   ▼
+派发 @开发助手 ──► 资源感知调度（槽位/配额/模型并发）──► Mock 沙箱执行
+   │
+   ▼
+创建 PR + Diff + CI Check ──► @评审助手 评审 ──► findings
+   │                                              │
+   │                       人类 resolve / dismiss / reopen
+   │                       或 accept-fix（当前 PR 分支追加提交，旧评审 stale，不自动复审）
+   ▼
+@运维助手 诊断 CI ──► 人类重跑失败检查 → CI 全绿
+   │
+   ▼
+重新评审（可选）──► 服务端合并门禁逐条校验 ──► 人类确认合并
+   │
+   ▼
+CloseIssue ──► 全部绑定 Issue 关闭 ──► 任务 done ──► 需求进度更新
+```
+
+## 整体架构与技术栈
+
+```text
+React 19 SPA（Vite + TypeScript + TanStack Query + React Router）
+  │  REST /api/*                 SSE /api/events
+  ▼
+Go HTTP Server（net/http 路由 + 鉴权/CSRF 中间件 + 静态 SPA 托管）
+  ├─ 用例层：需求/任务/绑定/评论、PR/评审/findings/门禁/CI、运行队列/调度、助手/Skill、通知/SSH
+  ├─ Mock Agent Runtime / SCM / Sandbox（本地可运行实现）
+  ├─ SSE Hub（进程内发布订阅）
+  └─ SQLite（modernc.org/sqlite，本地开发存储）
+```
+
+| 层 | 当前实现 | 生产目标（文档） |
+|---|---|---|
+| 前端 | React 19 + TypeScript + Vite + TanStack Query + React Router | 同左；Diff 库、组件化方案见 `docs/frontend-implementation.md` |
+| 后端 | Go 1.25、标准库 `net/http`、模块化 service | 同左 + `cmd/worker`、`test/arch` 依赖约束 |
+| 存储 | SQLite 文件（`data/mini-workflow.db`） | PostgreSQL 16 + outbox + 槽位租约 |
+| AI | MockProvider（脚本化执行） | OpenAI-compatible / 可扩展 Provider + 工具 loop + Docker 沙箱 |
+| SCM | Mock 仓库/Issue/PR/CI（内置种子数据） | Gitea Adapter（后续 GitHub/GitLab） |
+| 实时 | SSE + 轮询兜底 | Nginx SSE 调优 + 多 worker 扩展 |
+| 登录 | Gitea 网址 + 用户名/密码（Basic Auth 校验或本地 PBKDF2 账号） | 可选 OAuth2 Authorization Code + 会话安全加固 |
+
+> **当前实现与生产文档的差异**：为了在没有 Docker / PostgreSQL / Gitea 的开发机上一键运行，当前仓库使用 **SQLite 文件存储 + 进程内 SSE broker + Mock Provider/SCM/Sandbox**。API 契约、状态机、资源调度、门禁、accept-fix、SSE 事件与前端页面按文档落地；后续可按 `docs/tech-implementation.md` 替换为 PostgreSQL、真 Gitea Adapter 与 Docker 沙箱。目标架构详见文档。
+
+## 界面截图
+
+以下截图均来自本地实际运行的生产构建（`http://localhost:8080`，Go + SQLite + MockProvider；登录页使用开发兜底演示登录）。
+
+### 登录页（Gitea 网址 + 用户名 + 密码，支持注册）
+
+![登录页](docs/screenshots/login.png)
+
+### 需求详情：AI 拆解草稿任务、人工编辑、绑定仓库与异步创建 Issue
+
+![需求详情](docs/screenshots/requirement-detail.png)
+
+### 运行队列与单机宿主占用：2 个运行中 + 1 个等待沙箱槽位
+
+![运行队列](docs/screenshots/runs-queue.png)
+
+### PR 详情：双栏 Diff、审查 findings、服务端合并门禁与 CI 检查
+
+![PR 评审与门禁](docs/screenshots/pr-review.png)
+
+### 代码仓库：从分支创建 PR（加载分支列表 + 关联任务）
+
+![从分支创建 PR](docs/screenshots/create-pr.png)
+
+## 快速开始
+
+### 1. 构建前端
+
+```bash
+cd web
+bun install
+bun run build      # 产物在 web/dist，由 Go 服务静态托管
+```
+
+### 2. 启动后端（同时托管前端）
+
+```bash
+go run ./cmd/server
+# 或
+go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
+```
+
+默认监听 `http://localhost:8080`。
+
+可选环境变量：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `WB_ADDR` | `:8080` | HTTP 监听地址 |
+| `WB_DB` | `data/mini-workflow.db` | SQLite 数据文件 |
+| `WB_DIST` | `web/dist` | 前端构建产物目录 |
+| `WB_ALLOW_DEV_FALLBACK` | `1` | 当 Gitea 不可达时允许演示登录兜底；设为 `0` 关闭（生产建议关闭） |
+| `WB_GITEA_ADMIN_TOKEN` | 空 | 可选。配置后 `/api/auth/register` 会调用 Gitea Admin API `POST /api/v1/admin/users` 同步创建 Gitea 用户；不配置则仅创建工作台本地账号 |
+
+### 3. 登录与注册
+
+打开 `http://localhost:8080`，未登录会跳转 `/login`（页面提供「立即注册」入口 -> `/register`）。
+
+**Gitea 网址说明**：真实对接时需要填写**服务端可访问的** Gitea 地址，例如 `https://git.example.com`；Docker Compose 内可填 `http://gitea:3000`。浏览器不需要直接访问该地址，因为工作台后端会调用它校验/注册。必须含 `http://` 或 `https://`，不要带 `/api` 或仓库路径。
+
+**登录 `/login`**：
+
+- 字段：Gitea 网址、用户名、密码；
+- 若用户名是已注册的本地账号：服务端校验 PBKDF2-SHA256 密码哈希，不调用 Gitea，登录后 `auth_method=local`；
+- 否则服务端调用 `GET {gitea_url}/api/v1/user`（HTTP Basic Auth，4s 超时）验证 Gitea 身份；
+- Gitea 返回 401/403 直接提示用户名或密码错误，不会兜底；
+- Gitea 不可达且 `WB_ALLOW_DEV_FALLBACK=1` 时进入演示登录（`demo_fallback=true`），任意非空用户名/密码可进入（推荐 `kexer` 获取 admin 演示权限）；生产建议设 `WB_ALLOW_DEV_FALLBACK=0`；
+- 成功后写入 HttpOnly `wb_session` Cookie 与 session 级 CSRF token；所有 `/api/*`（除 `/api/auth/*`）都需要会话，非 GET 需要 `X-CSRF-Token`。
+
+**注册 `/register`**：
+
+- 字段：Gitea 网址、用户名（3-32 位字母/数字/下划线/连字符）、邮箱、显示名称（可选）、密码（≥8 位）、确认密码；
+- 后端 `POST /api/auth/register` 创建本地账号（只存密码哈希，不存明文），并自动登录；
+- 若配置了 `WB_GITEA_ADMIN_TOKEN`，会额外调用 `POST {gitea_url}/api/v1/admin/users` 尝试在 Gitea 中创建同名用户（成功返回 `gitea_linked=true`；Gitea 返回 401/403/409/422 会原样报错并回滚本地创建）；
+- 未配置 Admin Token 时仅创建工作台本地账号（`local_only=true`），并提示未同步创建 Gitea 用户；
+- Gitea 不可达且开发兜底开启时，创建本地演示账号（`demo_fallback=true`）；
+- 本地账号在 Gitea 中不存在时，后续 SSH / PR / 仓库操作仍受工作台本地数据支持；真正联调 Gitea 的仓库同步/SSH 绑定需在 Gitea 侧有对应用户或配置 Admin Token。
+
+### 4. 前端开发模式（可选）
+
+```bash
+# 先启动 Go 服务（:8080）
+cd web && bun run dev      # http://127.0.0.1:5173，自动代理 /api -> :8080
+```
+
+### 5. 重置演示数据
+
+```bash
+# 停止服务后
+rm -f data/mini-workflow.db*
+```
+
+首次启动会写入种子数据：需求 `req-1`、3 个仓库（shop-api / shop-web / shop-infra）、4 个助手与示例 Skill、示例 SSH key、1 条通知。
+
+## 黄金路径（演示步骤）
+
+1. 需求页 `req-1` -> `@需求助手 拆解需求` -> 3 个草稿任务（带 AI 建议仓库，默认作为待确认绑定选中）；
+2. 任务卡片可**编辑 / 删除草稿 / + 新增任务**；点击「确认绑定并创建 Issue」观察 `creating -> open` 异步回填 `repo#number`；
+3. 逐任务派发 `@开发助手` -> 沙箱槽位 2/2，第 3 个排队等待沙箱槽位；运行队列页查看宿主占用、等待原因、排队位次、取消排队；
+4. 开发 run 完成生成 PR 与 check_run 投影；PR 详情支持评审、运维诊断、findings 忽略/重新打开/标记解决、接受建议修复（旧评审 stale）、CI 重跑；
+5. 修复后重新评审 -> 门禁全部行通过 -> 合并 PR -> 显式 CloseIssue -> 任务 `done`，需求进度更新；
+6. 仓库页可从分支创建手动 PR；助手页可编辑 Provider/Model/System Prompt 与 Skill 版本；通知页全部已读；SSH Key 增删。
+
+## 目录结构
+
+```text
+cmd/server/                 Go 入口（HTTP server + 静态 SPA 托管）
+internal/model/             API/领域类型与状态枚举
+internal/store/             SQLite schema 与种子数据
+internal/service/           用例层：认证、需求/任务/评论、调度与 Mock 执行、PR/评审/门禁/CI
+internal/httpapi/           HTTP 路由、鉴权/CSRF 中间件、SSE、静态文件
+web/                        React 19 + TS + Vite 前端
+  src/main.tsx              AppShell / 路由 / SSE Query 失效 / 退出登录
+  src/api.ts                fetch 封装（CSRF、Idempotency-Key、401 跳转）
+  src/ui.tsx                Toast 单槽位宿主、Modal、Badge、Markdown、图标等
+  src/CommentView.tsx       评论时间线渲染（stream/decomposition/dev_result/review/diagnose）
+  src/pages/Requirements.tsx  需求列表/详情、任务编辑绑定、评论与派发
+  src/pages/Pulls.tsx       PR 列表/详情、Diff、findings、门禁、CI、accept-fix、合并
+  src/pages/Runs.tsx        运行队列/宿主占用/Run 详情
+  src/pages/Other.tsx       仓库、助手/Skill、通知、SSH、登录/注册页
+  src/app.css               设计 Token 与组件样式（迁移自原型）
+prototype/                  静态交互原型（历史视觉/交互基线）
+docs/                       设计、技术、后端取数、前端实现与评审文档
+  screenshots/              README 使用的实际运行截图
+```
+
+## 核心 API（摘要）
+
+- 认证：`POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/logout`、`GET /api/me`、`GET /api/summary`（`csrf_token`）、`GET /api/providers`
+- 需求：`GET/POST /api/requirements`、`GET /api/requirements/{id}`、`POST /api/requirements/{id}/tasks`、`POST /api/requirements/{id}/bindings`
+- 任务：`GET /api/tasks`、`GET/PATCH/DELETE /api/tasks/{id}`、`POST /api/tasks/{id}/runs`、`POST /api/tasks/{id}/sync-issues`
+- 评论：`GET /api/comments?requirement_id=` 或 `?scope_type=&scope_id=`、`POST /api/comments`
+- PR：`GET /api/pulls`、`GET /api/pulls/{id}`、`GET /api/pulls/{id}/diff`、`POST /api/pulls/{id}/refresh|fix-findings|merge|checks/rerun`、`POST /api/findings/{id}/resolve|dismiss|reopen`
+- 运行队列：`GET /api/runs?view=board&terminal_limit=8`、`GET /api/runs/{id}`、`POST /api/runs/{id}/cancel`、`GET /api/host/status`
+- 仓库：`GET /api/repos?include=branches,prs`、`GET /api/repos/{id}/branches`、`GET /api/repos/{id}/clone-url`、`POST /api/repos/{id}/pull-requests`
+- 助手 / Skill：`GET/PATCH /api/assistants/{id}`、`GET/POST /api/skills`、`POST /api/skills/{id}/versions`
+- 通知 / SSH：`GET /api/notifications`、`POST /api/notifications/{id}/read`、`POST /api/notifications/read-all`、`GET/POST/DELETE /api/me/ssh-keys`
+- 实时：`GET /api/events`（SSE）
+
+## 校验命令
+
+```bash
+go vet ./... && go build ./...
+cd web && bun x tsc --noEmit && bun run build
+```
+
+## 文档导航
+
+| 文档 | 内容 |
+|---|---|
+| [`docs/design.md`](docs/design.md) | 产品定位、领域模型、状态机、权限、沙箱与界面交互约束 |
+| [`docs/tech-implementation.md`](docs/tech-implementation.md) | 总体技术方案、31 项关键决策、模块契约、表结构/API/调度/安全/测试与部署 |
+| [`docs/backend-data-plan.md`](docs/backend-data-plan.md) | 原型页面取数评审、schema 增补、API 契约、事务与算法细节 |
+| [`docs/frontend-implementation.md`](docs/frontend-implementation.md) | 前端架构、组件库、Query/SSE 缓存、逐页交互、表单/错误契约、A11y 与阶段计划 |
+| [`prototype/`](prototype/) | 纯静态交互原型（无构建依赖，可直接打开查看交互与视觉基线） |
+
+## 生产化后续
+
+- 存储替换为 PostgreSQL + 迁移（当前 SQLite schema 字段与文档 §3 对齐）
+- 真 Gitea Adapter：`CreateIssue`（marker 幂等）、`GetPull`/diff 解析、`CreateReview`、`MergePR`、Actions logs/rerun、SSH key admin API
+- 真 Docker 沙箱 worker（槽位租约、volume、egress 代理、附件解析容器）
+- 真实 LLM Provider（OpenAI-compatible）与评测；OAuth2 登录可选
+- Nginx 部署、SSE 经 Nginx 调优、多 worker 时的 provider/槽位协调

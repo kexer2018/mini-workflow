@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 950" width="1600" height="950" font-family="Hiragino Sans GB, PingFang SC, Microsoft YaHei, sans-serif">
+  <defs>
+    <marker id="aSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="aAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#D97706"/></marker>
+    <marker id="aAmberS" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#D97706"/></marker>
+  </defs>
+  <rect width="1600" height="950" fill="#F8FAFC"/>
+
+  <text x="40" y="42" font-size="21" font-weight="700" fill="#0F172A">沙箱池与并发模型 —— 几十并发 · Docker 隔离 · 槽位有界 · 容器无凭证</text>
+  <text x="40" y="66" font-size="12.5" fill="#64748B">瓶颈在 LLM 等待与槽位，不在容器启动；队列化 + 租约 + 自愈保证不泄漏；run 结束即销毁</text>
+
+  <!-- row 1 -->
+  <rect x="40" y="100" width="340" height="190" rx="10" fill="#F1F5F9" stroke="#CBD5E1"/>
+  <text x="60" y="130" font-size="14.5" font-weight="700" fill="#0F172A">① 入口：Workflow Worker 池</text>
+  <g font-size="11.6" fill="#334155">
+    <text x="60" y="162">agent_run(queued) → FOR UPDATE SKIP LOCKED</text>
+    <text x="60" y="186">goroutine-per-run（单 Docker host；可多进程）</text>
+    <text x="60" y="210">幂等：同一 trigger_comment 只产生一个 run</text>
+    <text x="60" y="234">协作式取消 → 触发 sandbox.destroy</text>
+    <text x="60" y="258">run_step 落库 → 崩溃后可恢复 / 判失败</text>
+  </g>
+
+  <rect x="410" y="100" width="360" height="190" rx="10" fill="#FFFBEB" stroke="#F59E0B"/>
+  <text x="430" y="130" font-size="14.5" font-weight="700" fill="#92400E">② SandboxPool + 槽位调度</text>
+  <g font-size="11.6" fill="#78350F">
+    <text x="430" y="162">sandbox_slot + lease 2m · 心跳 30s · 宽限 60s</text>
+    <text x="430" y="186">物理槽 = min((CPU-2)/1, (Mem-6GiB)/2GiB) → 13</text>
+    <text x="430" y="210">超配 2× → 并发上限 26（多在等 LLM）</text>
+    <text x="430" y="234">单用户上限 5 · 按用户 / 仓库轮转公平</text>
+    <text x="430" y="258">拿不到槽 → queued（有界排队 + 超时）</text>
+  </g>
+
+  <rect x="800" y="100" width="380" height="190" rx="10" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="820" y="130" font-size="14.5" font-weight="700" fill="#0F172A">③ 宿主侧（持有全部凭证）</text>
+  <g font-size="11.6" fill="#334155">
+    <text x="820" y="162">Agent Runtime：调 LLM、调度 tool loop</text>
+    <text x="820" y="186">git：宿主 clone / 快照注入、收 patch、bot push</text>
+    <text x="820" y="210">缓存代理：GOPROXY / npm / pip（唯一 egress）</text>
+    <text x="820" y="234">Artifact：patch / 命令日志 / 测试报告 / token</text>
+  </g>
+
+  <rect x="1210" y="100" width="330" height="190" rx="10" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="1230" y="130" font-size="14.5" font-weight="700" fill="#0F172A">④ 自愈与回收</text>
+  <g font-size="11.6" fill="#334155">
+    <text x="1230" y="162">TTL janitor 扫孤儿容器 / 卷 / 镜像</text>
+    <text x="1230" y="186">worker 启动 reconcile docker ps ↔ DB</text>
+    <text x="1230" y="210">取消 / 超时 / 崩溃 → destroy（≤30m）</text>
+    <text x="1230" y="234">容器日志 cap · 镜像 / 卷 GC</text>
+  </g>
+
+  <!-- row1 arrows -->
+  <line x1="382" y1="195" x2="406" y2="195" stroke="#475569" stroke-width="1.6" marker-end="url(#aSlate)"/>
+  <line x1="772" y1="195" x2="796" y2="195" stroke="#475569" stroke-width="1.6" marker-end="url(#aSlate)"/>
+
+  <!-- container boundary -->
+  <rect x="40" y="330" width="1500" height="360" rx="12" fill="#FFFBEB" stroke="#F59E0B"/>
+  <text x="64" y="362" font-size="15" font-weight="700" fill="#92400E">沙箱容器边界（每 run 一个容器，run 结束即销毁）</text>
+  <text x="1516" y="362" font-size="11.5" font-weight="700" fill="#B91C1C" text-anchor="end">无 LLM key · 无 Gitea 凭证 · 非 root · 只读 rootfs · cap-drop ALL</text>
+
+  <g>
+    <!-- row 1 -->
+    <rect x="64" y="382" width="464" height="110" rx="10" fill="#FFFFFF" stroke="#FCD34D"/>
+    <text x="82" y="408" font-size="13" font-weight="700" fill="#0F172A">run #1042 · 1 CPU / 2GiB / pids 256</text>
+    <text x="82" y="432" font-size="11.4" fill="#475569">workspace 独立卷 4GiB · base_sha 快照（宿主注入）</text>
+    <text x="82" y="454" font-size="11.4" fill="#475569">egress 仅宿主缓存代理（bridge/iptables 策略）</text>
+    <text x="82" y="476" font-size="11.4" fill="#475569">产物：本地 commit → 宿主 CollectPatch 取走</text>
+
+    <rect x="558" y="382" width="464" height="110" rx="10" fill="#FFFFFF" stroke="#FCD34D"/>
+    <text x="576" y="408" font-size="13" font-weight="700" fill="#0F172A">run #1043 · 1 CPU / 2GiB / pids 256</text>
+    <text x="576" y="432" font-size="11.4" fill="#475569">workspace 独立卷 4GiB · base_sha 快照（宿主注入）</text>
+    <text x="576" y="454" font-size="11.4" fill="#475569">egress 仅宿主缓存代理（bridge/iptables 策略）</text>
+    <text x="576" y="476" font-size="11.4" fill="#475569">产物：本地 commit → 宿主 CollectPatch 取走</text>
+
+    <rect x="1052" y="382" width="464" height="110" rx="10" fill="#FFFFFF" stroke="#FCD34D"/>
+    <text x="1070" y="408" font-size="13" font-weight="700" fill="#0F172A">run #1077 · 1 CPU / 2GiB / pids 256</text>
+    <text x="1070" y="432" font-size="11.4" fill="#475569">workspace 独立卷 4GiB · base_sha 快照（宿主注入）</text>
+    <text x="1070" y="454" font-size="11.4" fill="#475569">egress 仅宿主缓存代理（bridge/iptables 策略）</text>
+    <text x="1070" y="476" font-size="11.4" fill="#475569">产物：本地 commit → 宿主 CollectPatch 取走</text>
+
+    <!-- row 2 -->
+    <rect x="64" y="512" width="464" height="110" rx="10" fill="#FFFFFF" stroke="#FCD34D"/>
+    <text x="82" y="538" font-size="13" font-weight="700" fill="#0F172A">run #1090 · 1 CPU / 2GiB / pids 256</text>
+    <text x="82" y="562" font-size="11.4" fill="#475569">workspace 独立卷 4GiB · base_sha 快照（宿主注入）</text>
+    <text x="82" y="584" font-size="11.4" fill="#475569">egress 仅宿主缓存代理（bridge/iptables 策略）</text>
+    <text x="82" y="606" font-size="11.4" fill="#475569">产物：本地 commit → 宿主 CollectPatch 取走</text>
+
+    <rect x="558" y="512" width="464" height="110" rx="10" fill="#FFFFFF" stroke="#FCD34D"/>
+    <text x="576" y="538" font-size="13" font-weight="700" fill="#0F172A">run #1103 · 1 CPU / 2GiB / pids 256</text>
+    <text x="576" y="562" font-size="11.4" fill="#475569">workspace 独立卷 4GiB · base_sha 快照（宿主注入）</text>
+    <text x="576" y="584" font-size="11.4" fill="#475569">egress 仅宿主缓存代理（bridge/iptables 策略）</text>
+    <text x="576" y="606" font-size="11.4" fill="#475569">产物：本地 commit → 宿主 CollectPatch 取走</text>
+
+    <rect x="1052" y="512" width="464" height="110" rx="10" fill="#FFFFFF" stroke="#FCD34D"/>
+    <text x="1070" y="538" font-size="13" font-weight="700" fill="#0F172A">run #1120 · 1 CPU / 2GiB / pids 256</text>
+    <text x="1070" y="562" font-size="11.4" fill="#475569">workspace 独立卷 4GiB · base_sha 快照（宿主注入）</text>
+    <text x="1070" y="584" font-size="11.4" fill="#475569">egress 仅宿主缓存代理（bridge/iptables 策略）</text>
+    <text x="1070" y="606" font-size="11.4" fill="#475569">产物：本地 commit → 宿主 CollectPatch 取走</text>
+  </g>
+
+  <text x="64" y="652" font-size="11.8" fill="#78350F">镜像层：启动预拉通用镜像（git + Go / Node / Python + 常用工具）→ run 记录 image digest → 仓库可覆盖 sandbox_image → 不构建用户 Dockerfile</text>
+
+  <!-- vertical connectors between row1 and container box -->
+  <line x1="590" y1="290" x2="590" y2="326" stroke="#D97706" stroke-width="1.6" marker-end="url(#aAmber)"/>
+  <text x="600" y="314" font-size="11.4" fill="#92400E">create / start + lease 心跳</text>
+
+  <line x1="990" y1="290" x2="990" y2="326" stroke="#D97706" stroke-width="1.6" marker-end="url(#aAmber)" marker-start="url(#aAmberS)"/>
+  <text x="1000" y="314" font-size="11.4" fill="#92400E">CollectPatch（宿主拉取）· egress 仅代理</text>
+
+  <line x1="1375" y1="290" x2="1375" y2="326" stroke="#D97706" stroke-width="1.6" marker-end="url(#aAmber)"/>
+  <text x="1385" y="314" font-size="11.4" fill="#92400E">destroy / reconcile</text>
+
+  <!-- metrics -->
+  <rect x="40" y="720" width="1500" height="130" rx="12" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="64" y="752" font-size="14.5" font-weight="700" fill="#0F172A">度量与并发压测（MockProvider 驱动真实 tool loop + 真沙箱）</text>
+  <g font-size="12" fill="#334155" text-anchor="middle">
+    <rect x="64" y="775" width="222" height="52" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="175" y="806">N = 10 / 30 / 50 并发</text>
+    <rect x="310" y="775" width="222" height="52" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="421" y="806">queue_wait p50 / p95</text>
+    <rect x="556" y="775" width="222" height="52" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="667" y="806">run_duration</text>
+    <rect x="802" y="775" width="222" height="52" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="913" y="806">active_containers 峰值</text>
+    <rect x="1048" y="775" width="222" height="52" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="1159" y="806">OOM / leak_count = 0</text>
+    <rect x="1294" y="775" width="222" height="52" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="1405" y="806">token / run</text>
+  </g>
+
+  <text x="40" y="882" font-size="11.5" fill="#475569">槽位公式：物理槽 = min((CPU-2)/1, (Mem-6GiB)/2GiB) → 16C/32G 得 13 槽；超配 2× 后并发上限 26；预留 2C/6GiB 给 OS + PostgreSQL + Gitea + worker。</text>
+  <text x="40" y="902" font-size="11.5" fill="#475569">租约：lease 2m / 独立心跳 30s / 过期宽限 60s；janitor 交叉校验 run 终态后才销毁容器。排队：全局 FIFO + 单用户上限 5 + requester 轮转，超时 30m 失败写评论。</text>
+  <text x="40" y="922" font-size="11.5" fill="#475569">边界：v1 单 Docker host（worker 多进程 + goroutine-per-run）；sandbox_slot.host_id 预留多机扩容；worker 持 docker.sock = 宿主 root，生产建议独立节点 / rootless Docker。</text>
+</svg>

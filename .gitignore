@@ -1,0 +1,34 @@
+# macOS
+.DS_Store
+
+# Go
+/tmp/
+*.test
+*.out
+/bin/
+/dist/
+*.exe
+
+# SQLite / local runtime data
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+
+# Frontend deps / build
+web/node_modules/
+web/dist/
+web/.vite/
+web/*.tsbuildinfo
+
+# Logs / env / local secrets
+*.log
+.env
+.env.*
+!.env.example
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,886 @@
+package service
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"mini-workflow/internal/model"
+	"mini-workflow/internal/store"
+)
+
+type APIError struct {
+	Status  int
+	Code    string
+	Message string
+	Details any
+}
+
+func (e *APIError) Error() string { return e.Code + ": " + e.Message }
+
+func errf(status int, code, msg string, details ...any) *APIError {
+	e := &APIError{Status: status, Code: code, Message: msg}
+	if len(details) > 0 {
+		e.Details = details[0]
+	}
+	return e
+}
+
+type Config struct {
+	HostID                 string
+	HostName               string
+	WorkerID               string
+	HostCPUCores           int
+	HostMemGB              int
+	CPUReserve             int
+	MemReserveGB           int
+	CPUQuota               float64
+	MemPerSandboxGB        int
+	Overcommit             int
+	PerUserLimit           int
+	ProviderMaxConcurrency int
+	WorkerMaxLocal         int
+	ProviderName           string
+	ProviderID             string
+	ProviderMode           string
+	SandboxImage           string
+	SandboxDigest          string
+	WorkspaceDiskGB        float64
+	CSRFToken              string
+}
+
+func DefaultConfig() Config {
+	return Config{
+		HostID:                 "default",
+		HostName:               "sandbox-host-01",
+		WorkerID:               "worker-1",
+		HostCPUCores:           4,
+		HostMemGB:              8,
+		CPUReserve:             2,
+		MemReserveGB:           6,
+		CPUQuota:               1,
+		MemPerSandboxGB:        2,
+		Overcommit:             2,
+		PerUserLimit:           3,
+		ProviderMaxConcurrency: 8,
+		WorkerMaxLocal:         32,
+		ProviderName:           "DeepSeek",
+		ProviderID:             "deepseek",
+		ProviderMode:           "mock",
+		SandboxImage:           "wb-sandbox:v1.4.2",
+		SandboxDigest:          "sha256:dev-1a2b3c4d",
+		WorkspaceDiskGB:        100,
+		CSRFToken:              "dev-csrf-token",
+	}
+}
+
+type Service struct {
+	DB     *sql.DB
+	Hub    *Hub
+	Config Config
+
+	idMu    sync.Mutex
+	schedMu sync.Mutex
+	hbMu    sync.Mutex
+	lastHB  time.Time
+	started time.Time
+	wakeCh  chan struct{}
+
+	authMu  sync.RWMutex
+	actor   model.User
+	actCSRF string
+}
+
+func New(st *store.Store, cfg Config) *Service {
+	s := &Service{
+		DB:      st.DB,
+		Hub:     NewHub(),
+		Config:  cfg,
+		started: time.Now().UTC(),
+		lastHB:  time.Now().UTC(),
+		wakeCh:  make(chan struct{}, 1),
+	}
+	return s
+}
+
+// Start launches the scheduler loop and heartbeat updater.
+func (s *Service) Start() {
+	go s.schedulerLoop()
+}
+
+func (s *Service) Wake() {
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) heartbeat() {
+	s.hbMu.Lock()
+	s.lastHB = time.Now().UTC()
+	s.hbMu.Unlock()
+}
+
+func (s *Service) lastHeartbeat() time.Time {
+	s.hbMu.Lock()
+	defer s.hbMu.Unlock()
+	return s.lastHB
+}
+
+func nowRFC() string { return time.Now().UTC().Format(time.RFC3339) }
+
+func parseRFC(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t, _ = time.Parse(time.RFC3339Nano, s)
+	}
+	return t
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func i2b(i int) bool { return i != 0 }
+
+func jstr(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func jint(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case float64:
+		return int(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return int(n)
+	}
+	return 0
+}
+
+func (s *Service) nextID(prefix string) string {
+	s.idMu.Lock()
+	defer s.idMu.Unlock()
+	var raw string
+	_ = s.DB.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&raw)
+	n, _ := strconv.Atoi(raw)
+	n++
+	_, _ = s.DB.Exec(`UPDATE meta SET value=? WHERE key='seq'`, strconv.Itoa(n))
+	return fmt.Sprintf("%s-%d", prefix, n)
+}
+
+func (s *Service) nextCounter(key string) int {
+	s.idMu.Lock()
+	defer s.idMu.Unlock()
+	var raw string
+	_ = s.DB.QueryRow(`SELECT value FROM meta WHERE key=?`, key).Scan(&raw)
+	n, _ := strconv.Atoi(raw)
+	if n <= 0 {
+		n = 1
+	}
+	_, _ = s.DB.Exec(`UPDATE meta SET value=? WHERE key=?`, strconv.Itoa(n+1), key)
+	return n
+}
+
+func (s *Service) currentUser() model.User {
+	s.authMu.RLock()
+	u := s.actor
+	s.authMu.RUnlock()
+	if u.Username != "" {
+		return u
+	}
+	return model.User{ID: "u-1", Username: "kexer", DisplayName: "kexer", Role: model.RoleAdmin, Type: "human", AuthMethod: "dev"}
+}
+
+func (s *Service) actorUsername() string { return s.currentUser().Username }
+func (s *Service) actorName() string {
+	u := s.currentUser()
+	if u.DisplayName != "" {
+		return u.DisplayName
+	}
+	return u.Username
+}
+
+// SetRequestAuth binds the authenticated session identity to the service for the request.
+func (s *Service) SetRequestAuth(u model.User, csrf string) {
+	s.authMu.Lock()
+	s.actor = u
+	s.actCSRF = csrf
+	s.authMu.Unlock()
+}
+
+func (s *Service) Me() model.User { return s.currentUser() }
+
+func (s *Service) Summary() model.Summary {
+	u := s.currentUser()
+	var openPRs, activeRuns, queuedRuns, unread int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM pull_requests WHERE state='open'`).Scan(&openPRs)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE status='running'`).Scan(&activeRuns)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE status='queued'`).Scan(&queuedRuns)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM notifications WHERE read=0`).Scan(&unread)
+	csrf := s.Config.CSRFToken
+	s.authMu.RLock()
+	if s.actCSRF != "" {
+		csrf = s.actCSRF
+	}
+	s.authMu.RUnlock()
+	return model.Summary{
+		Me: u,
+		Counts: model.Counts{
+			OpenPRCount: openPRs, ActiveRunCount: activeRuns, QueuedRunCount: queuedRuns, UnreadNotifications: unread,
+		},
+		ProviderMode: s.Config.ProviderMode,
+		ServerTime:   nowRFC(),
+		CSRFToken:    csrf,
+	}
+}
+
+// ---------- audit / notifications / system comments ----------
+func (s *Service) audit(action, targetType, targetID string, meta any) {
+	id := s.nextID("audit")
+	_, _ = s.DB.Exec(`INSERT INTO audit_log(id,actor,action,target_type,target_id,meta,created_at) VALUES(?,?,?,?,?,?,?)`,
+		id, s.currentUser().Username, action, targetType, targetID, jstr(meta), nowRFC())
+}
+
+func (s *Service) addNotification(kind, text, route string) model.Notification {
+	n := model.Notification{
+		ID: s.nextID("n"), Kind: kind, Text: text, Route: route, Read: false, CreatedAt: nowRFC(),
+	}
+	_, _ = s.DB.Exec(`INSERT INTO notifications(id,kind,text,route,read,created_at) VALUES(?,?,?,?,0,?)`,
+		n.ID, n.Kind, n.Text, n.Route, n.CreatedAt)
+	s.Hub.Publish("notification.created", map[string]any{"notification_id": n.ID})
+	return n
+}
+
+func (s *Service) addSystemComment(scopeType, scopeID, body string) model.Comment {
+	c := model.Comment{
+		ID: s.nextID("c"), ScopeType: scopeType, ScopeID: scopeID,
+		Author:    model.CommentAuthor{Type: "system", Name: "系统"},
+		Payload:   map[string]any{"version": 1, "type": "text", "body": body},
+		CreatedAt: nowRFC(),
+	}
+	s.insertComment(c)
+	s.Hub.Publish("comment.created", map[string]any{
+		"comment_id": c.ID, "scope_type": scopeType, "scope_id": scopeID,
+		"requirement_id": s.requirementIDForScope(scopeType, scopeID),
+	})
+	return c
+}
+
+func (s *Service) insertComment(c model.Comment) {
+	_, _ = s.DB.Exec(`INSERT INTO comments(id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		c.ID, c.ScopeType, c.ScopeID, c.Author.Type, c.Author.Key, c.Author.Name, c.Author.Bot, c.State, c.RunID, c.ReplyToID, jstr(c.Payload), c.CreatedAt, c.UpdatedAt)
+}
+
+func (s *Service) requirementIDForScope(scopeType, scopeID string) string {
+	switch scopeType {
+	case "requirement":
+		return scopeID
+	case "task":
+		var rid string
+		_ = s.DB.QueryRow(`SELECT requirement_id FROM tasks WHERE id=?`, scopeID).Scan(&rid)
+		return rid
+	}
+	return ""
+}
+
+// ---------- repositories ----------
+func scanRepo(sc interface{ Scan(...any) error }) (model.Repository, error) {
+	var r model.Repository
+	var checks, protected, branches string
+	var allow, created string
+	err := sc.Scan(&r.ID, &r.Name, &r.FullName, &r.Lang, &r.Description, &r.DefaultBranch, &checks, &protected, &allow, &r.ProtectedAckMinRole, &branches, &r.SSHURL, &created)
+	if err != nil {
+		return r, err
+	}
+	_ = json.Unmarshal([]byte(checks), &r.RequiredChecks)
+	if r.RequiredChecks == nil {
+		r.RequiredChecks = []string{}
+	}
+	_ = json.Unmarshal([]byte(protected), &r.ProtectedPaths)
+	if r.ProtectedPaths == nil {
+		r.ProtectedPaths = []string{}
+	}
+	_ = json.Unmarshal([]byte(branches), &r.Branches)
+	if r.Branches == nil {
+		r.Branches = []string{}
+	}
+	r.AllowPartialReview = i2b(atoi(allow))
+	r.CreatedAt = created
+	r.CloneCommand = "git clone " + r.SSHURL
+	return r, nil
+}
+
+func atoi(s string) int {
+	n, _ := strconv.Atoi(s)
+	return n
+}
+
+func (s *Service) getRepo(id string) (model.Repository, error) {
+	r, err := scanRepo(s.DB.QueryRow(`SELECT id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at FROM repositories WHERE id=?`, id))
+	if err == sql.ErrNoRows {
+		return r, errf(http.StatusNotFound, "REPO_NOT_FOUND", "仓库不存在")
+	}
+	return r, err
+}
+
+func (s *Service) ListRepos(query string, includeBranches, includePRs bool) ([]model.Repository, error) {
+	rows, err := s.DB.Query(`SELECT id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at FROM repositories ORDER BY rowid`)
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	var all []model.Repository
+	for rows.Next() {
+		r, err := scanRepo(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		all = append(all, r)
+	}
+	rows.Close()
+	var out []model.Repository
+	for _, r := range all {
+		if q != "" && !strings.Contains(strings.ToLower(r.Name+" "+r.FullName+" "+r.Description+" "+r.Lang), q) {
+			continue
+		}
+		if !includeBranches {
+			r.Branches = nil
+		}
+		if includePRs {
+			outPRs, _ := s.ListPullRequests("", r.ID, "")
+			for _, p := range outPRs {
+				r.PRs = append(r.PRs, model.PRListRef{ID: p.ID, Number: p.Number, Title: p.Title, State: p.State})
+			}
+			if r.PRs == nil {
+				r.PRs = []model.PRListRef{}
+			}
+		}
+		out = append(out, r)
+	}
+	if out == nil {
+		out = []model.Repository{}
+	}
+	return out, nil
+}
+
+func (s *Service) GetRepoBranches(id string) ([]string, error) {
+	r, err := s.getRepo(id)
+	if err != nil {
+		return nil, err
+	}
+	return r.Branches, nil
+}
+
+func (s *Service) CloneURL(id string) (map[string]string, error) {
+	r, err := s.getRepo(id)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"ssh_url": r.SSHURL, "clone_command": r.CloneCommand}, nil
+}
+
+// ---------- providers / assistants / skills ----------
+func (s *Service) Providers() []model.ProviderInfo {
+	return []model.ProviderInfo{
+		{ID: "deepseek", Name: "DeepSeek", Models: []string{"deepseek-chat", "deepseek-reasoner"}, MaxConcurrency: s.Config.ProviderMaxConcurrency},
+		{ID: "openai", Name: "OpenAI", Models: []string{"gpt-4.1", "gpt-4.1-mini", "o4-mini"}, MaxConcurrency: s.Config.ProviderMaxConcurrency},
+		{ID: "anthropic", Name: "Anthropic", Models: []string{"claude-sonnet-4-5", "claude-opus-4-1"}, MaxConcurrency: 4},
+		{ID: "mock", Name: "MockProvider", Models: []string{"mock-script-v1"}, MaxConcurrency: 16},
+	}
+}
+
+func providerExists(idOrName string) (string, bool) {
+	for _, p := range []struct{ id, name string }{
+		{"deepseek", "DeepSeek"}, {"openai", "OpenAI"}, {"anthropic", "Anthropic"}, {"mock", "MockProvider"},
+	} {
+		if strings.EqualFold(p.id, idOrName) || strings.EqualFold(p.name, idOrName) {
+			return p.name, true
+		}
+	}
+	return "", false
+}
+
+func (s *Service) ListAssistants() ([]model.Assistant, error) {
+	rows, err := s.DB.Query(`SELECT id,key,kind,name,bot,provider,model,supports_vision,enabled,prompt,tools,max_steps,version,updated_at FROM assistants ORDER BY rowid`)
+	if err != nil {
+		return nil, err
+	}
+	var all []model.Assistant
+	for rows.Next() {
+		a, err := scanAssistant(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		all = append(all, a)
+	}
+	rows.Close()
+	for i := range all {
+		all[i].Skills = s.skillsForAssistant(all[i].ID)
+	}
+	if all == nil {
+		all = []model.Assistant{}
+	}
+	return all, nil
+}
+
+func scanAssistant(sc interface{ Scan(...any) error }) (model.Assistant, error) {
+	var a model.Assistant
+	var vision, enabled int
+	var tools string
+	err := sc.Scan(&a.ID, &a.Key, &a.Kind, &a.Name, &a.Bot, &a.Provider, &a.Model, &vision, &enabled, &a.Prompt, &tools, &a.MaxSteps, &a.Version, &a.UpdatedAt)
+	if err != nil {
+		return a, err
+	}
+	a.SupportsVision = i2b(vision)
+	a.Enabled = i2b(enabled)
+	_ = json.Unmarshal([]byte(tools), &a.Tools)
+	if a.Tools == nil {
+		a.Tools = []string{}
+	}
+	a.Skills = []model.Skill{}
+	return a, nil
+}
+
+func (s *Service) getAssistant(idOrKey string) (model.Assistant, error) {
+	a, err := scanAssistant(s.DB.QueryRow(`SELECT id,key,kind,name,bot,provider,model,supports_vision,enabled,prompt,tools,max_steps,version,updated_at FROM assistants WHERE id=? OR key=?`, idOrKey, idOrKey))
+	if err == sql.ErrNoRows {
+		return a, errf(http.StatusNotFound, "ASSISTANT_NOT_FOUND", "助手不存在")
+	}
+	if err != nil {
+		return a, err
+	}
+	a.Skills = s.skillsForAssistant(a.ID)
+	return a, nil
+}
+
+func (s *Service) skillsForAssistant(asstID string) []model.Skill {
+	rows, err := s.DB.Query(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills WHERE assistant_id=? ORDER BY rowid`, asstID)
+	if err != nil {
+		return []model.Skill{}
+	}
+	defer rows.Close()
+	var out []model.Skill
+	for rows.Next() {
+		var k model.Skill
+		if err := rows.Scan(&k.ID, &k.AssistantID, &k.Name, &k.Description, &k.AppliesTo, &k.ContentMD, &k.Version, &k.CreatedAt, &k.UpdatedAt); err == nil {
+			out = append(out, k)
+		}
+	}
+	if out == nil {
+		out = []model.Skill{}
+	}
+	return out
+}
+
+type AssistantPatch struct {
+	Provider       string `json:"provider"`
+	ProviderID     string `json:"provider_id"`
+	Model          string `json:"model"`
+	SupportsVision *bool  `json:"supports_vision"`
+	SystemPrompt   string `json:"system_prompt"`
+	Prompt         string `json:"prompt"`
+	Version        *int   `json:"version"`
+}
+
+func (s *Service) PatchAssistant(id string, p AssistantPatch) (model.Assistant, error) {
+	cur, err := s.getAssistant(id)
+	if err != nil {
+		return cur, err
+	}
+	if p.Version != nil && *p.Version != cur.Version {
+		return cur, errf(http.StatusConflict, "VERSION_CONFLICT", "助手配置已被其他人修改,请刷新后重试")
+	}
+	if p.Provider != "" || p.ProviderID != "" {
+		pid := p.ProviderID
+		if pid == "" {
+			pid = p.Provider
+		}
+		name, ok := providerExists(pid)
+		if !ok {
+			return cur, errf(http.StatusBadRequest, "INVALID_PROVIDER", "未知的 Provider")
+		}
+		cur.Provider = name
+	}
+	if strings.TrimSpace(p.Model) != "" {
+		cur.Model = strings.TrimSpace(p.Model)
+	}
+	if p.SupportsVision != nil {
+		cur.SupportsVision = *p.SupportsVision
+	}
+	prompt := p.SystemPrompt
+	if prompt == "" {
+		prompt = p.Prompt
+	}
+	if strings.TrimSpace(prompt) != "" {
+		if len(prompt) > 20000 {
+			return cur, errf(http.StatusBadRequest, "PROMPT_TOO_LONG", "System Prompt 长度不能超过 20000 字符")
+		}
+		cur.Prompt = strings.TrimSpace(prompt)
+	}
+	cur.Version++
+	cur.UpdatedAt = nowRFC()
+	_, err = s.DB.Exec(`UPDATE assistants SET provider=?,model=?,supports_vision=?,prompt=?,version=?,updated_at=? WHERE id=?`,
+		cur.Provider, cur.Model, b2i(cur.SupportsVision), cur.Prompt, cur.Version, cur.UpdatedAt, cur.ID)
+	if err != nil {
+		return cur, err
+	}
+	s.audit("assistant.update", "assistant", cur.ID, map[string]any{"version": cur.Version})
+	cur.Skills = s.skillsForAssistant(cur.ID)
+	return cur, nil
+}
+
+func (s *Service) ListSkills() ([]model.Skill, error) {
+	rows, err := s.DB.Query(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills ORDER BY rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Skill
+	for rows.Next() {
+		var k model.Skill
+		if err := rows.Scan(&k.ID, &k.AssistantID, &k.Name, &k.Description, &k.AppliesTo, &k.ContentMD, &k.Version, &k.CreatedAt, &k.UpdatedAt); err == nil {
+			out = append(out, k)
+		}
+	}
+	if out == nil {
+		out = []model.Skill{}
+	}
+	return out, nil
+}
+
+type SkillInput struct {
+	AssistantID  string `json:"assistant_id"`
+	AssistantKey string `json:"assistant_key"`
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	AppliesTo    string `json:"applies_to"`
+	ContentMD    string `json:"content_md"`
+	Version      *int   `json:"version"`
+}
+
+var validApplies = map[string]bool{"decompose": true, "implement": true, "review": true, "diagnose": true}
+
+func (s *Service) CreateSkill(in SkillInput) (model.Skill, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" || len(name) > 80 {
+		return model.Skill{}, errf(http.StatusBadRequest, "INVALID_SKILL", "Skill 名称必填且不超过 80 字符")
+	}
+	if !validApplies[in.AppliesTo] {
+		in.AppliesTo = "decompose"
+	}
+	if len(in.ContentMD) > 32*1024 {
+		return model.Skill{}, errf(http.StatusBadRequest, "SKILL_TOO_LARGE", "Skill 内容不能超过 32KB")
+	}
+	asstID := in.AssistantID
+	if asstID == "" && in.AssistantKey != "" {
+		if a, err := s.getAssistant(in.AssistantKey); err == nil {
+			asstID = a.ID
+		}
+	}
+	if asstID == "" {
+		return model.Skill{}, errf(http.StatusBadRequest, "ASSISTANT_REQUIRED", "请指定所属助手")
+	}
+	if _, err := s.getAssistant(asstID); err != nil {
+		return model.Skill{}, err
+	}
+	k := model.Skill{
+		ID: s.nextID("sk"), AssistantID: asstID, Name: name, Description: strings.TrimSpace(in.Description),
+		AppliesTo: in.AppliesTo, ContentMD: in.ContentMD, Version: 1, CreatedAt: nowRFC(), UpdatedAt: nowRFC(),
+	}
+	_, err := s.DB.Exec(`INSERT INTO skills(id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)`,
+		k.ID, k.AssistantID, k.Name, k.Description, k.AppliesTo, k.ContentMD, k.CreatedAt, k.UpdatedAt)
+	if err != nil {
+		return k, err
+	}
+	s.audit("skill.create", "skill", k.ID, map[string]any{"version": 1})
+	return k, nil
+}
+
+func (s *Service) NewSkillVersion(id string, in SkillInput) (model.Skill, error) {
+	var k model.Skill
+	err := s.DB.QueryRow(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills WHERE id=?`, id).
+		Scan(&k.ID, &k.AssistantID, &k.Name, &k.Description, &k.AppliesTo, &k.ContentMD, &k.Version, &k.CreatedAt, &k.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return k, errf(http.StatusNotFound, "SKILL_NOT_FOUND", "Skill 不存在")
+	}
+	if err != nil {
+		return k, err
+	}
+	if in.Version != nil && *in.Version != k.Version {
+		return k, errf(http.StatusConflict, "VERSION_CONFLICT", "Skill 已被其他人修改,请刷新后重试")
+	}
+	if len(in.ContentMD) > 32*1024 {
+		return k, errf(http.StatusBadRequest, "SKILL_TOO_LARGE", "Skill 内容不能超过 32KB")
+	}
+	if strings.TrimSpace(in.Name) != "" && len(strings.TrimSpace(in.Name)) <= 80 {
+		k.Name = strings.TrimSpace(in.Name)
+	}
+	if in.Description != "" {
+		k.Description = strings.TrimSpace(in.Description)
+	}
+	if validApplies[in.AppliesTo] {
+		k.AppliesTo = in.AppliesTo
+	}
+	if in.ContentMD != "" {
+		k.ContentMD = in.ContentMD
+	}
+	k.Version++
+	k.UpdatedAt = nowRFC()
+	_, err = s.DB.Exec(`UPDATE skills SET name=?,description=?,applies_to=?,content_md=?,version=?,updated_at=? WHERE id=?`,
+		k.Name, k.Description, k.AppliesTo, k.ContentMD, k.Version, k.UpdatedAt, k.ID)
+	if err != nil {
+		return k, err
+	}
+	s.audit("skill.version", "skill", k.ID, map[string]any{"version": k.Version})
+	return k, nil
+}
+
+// ---------- notifications ----------
+func (s *Service) ListNotifications(unreadOnly bool, limit int) ([]model.Notification, int, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	q := `SELECT id,kind,text,route,read,created_at FROM notifications`
+	if unreadOnly {
+		q += ` WHERE read=0`
+	}
+	q += ` ORDER BY rowid DESC LIMIT ?`
+	rows, err := s.DB.Query(q, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []model.Notification
+	for rows.Next() {
+		var n model.Notification
+		var read int
+		if err := rows.Scan(&n.ID, &n.Kind, &n.Text, &n.Route, &read, &n.CreatedAt); err == nil {
+			n.Read = i2b(read)
+			out = append(out, n)
+		}
+	}
+	if out == nil {
+		out = []model.Notification{}
+	}
+	var unread int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM notifications WHERE read=0`).Scan(&unread)
+	return out, unread, nil
+}
+
+func (s *Service) MarkNotificationRead(id string) (model.Notification, error) {
+	var n model.Notification
+	var read int
+	err := s.DB.QueryRow(`SELECT id,kind,text,route,read,created_at FROM notifications WHERE id=?`, id).
+		Scan(&n.ID, &n.Kind, &n.Text, &n.Route, &read, &n.CreatedAt)
+	if err == sql.ErrNoRows {
+		return n, errf(http.StatusNotFound, "NOTIFICATION_NOT_FOUND", "通知不存在")
+	}
+	if err != nil {
+		return n, err
+	}
+	_, _ = s.DB.Exec(`UPDATE notifications SET read=1 WHERE id=?`, id)
+	n.Read = true
+	s.Hub.Publish("notification.updated", map[string]any{"notification_id": n.ID})
+	return n, nil
+}
+
+func (s *Service) MarkAllNotificationsRead() int {
+	res, err := s.DB.Exec(`UPDATE notifications SET read=1 WHERE read=0`)
+	if err != nil {
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.Hub.Publish("notification.updated", map[string]any{"all": true})
+	}
+	return int(n)
+}
+
+// ---------- SSH keys ----------
+var sshKeyRe = regexp.MustCompile(`^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))\s+[A-Za-z0-9+/=]+`)
+
+func (s *Service) ListSSHKeys() ([]model.SSHKey, map[string]string, error) {
+	rows, err := s.DB.Query(`SELECT id,title,public_key,fingerprint,gitea_key_id,created_at FROM ssh_keys ORDER BY rowid`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var out []model.SSHKey
+	for rows.Next() {
+		var k model.SSHKey
+		if err := rows.Scan(&k.ID, &k.Title, &k.PublicKey, &k.Fingerprint, &k.GiteaKeyID, &k.CreatedAt); err == nil {
+			out = append(out, k)
+		}
+	}
+	if out == nil {
+		out = []model.SSHKey{}
+	}
+	clone := map[string]string{"clone_example": "ssh://git@git.internal:2222/acme/shop-api.git"}
+	var sshURL string
+	if err := s.DB.QueryRow(`SELECT ssh_url FROM repositories ORDER BY rowid LIMIT 1`).Scan(&sshURL); err == nil && sshURL != "" {
+		clone["clone_example"] = sshURL
+	}
+	return out, clone, nil
+}
+
+func (s *Service) AddSSHKey(title, publicKey string) (model.SSHKey, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "my-key"
+	}
+	if len(title) > 64 {
+		return model.SSHKey{}, errf(http.StatusBadRequest, "INVALID_TITLE", "标题不能超过 64 字符")
+	}
+	publicKey = strings.TrimSpace(publicKey)
+	if len(publicKey) == 0 || len(publicKey) > 8192 {
+		return model.SSHKey{}, errf(http.StatusBadRequest, "INVALID_PUBLIC_KEY", "请输入合法的 OpenSSH 公钥")
+	}
+	if strings.Contains(strings.ToUpper(publicKey), "PRIVATE KEY") {
+		return model.SSHKey{}, errf(http.StatusBadRequest, "PRIVATE_KEY_REJECTED", "只接受公钥文本,请勿粘贴私钥")
+	}
+	if !sshKeyRe.MatchString(publicKey) {
+		return model.SSHKey{}, errf(http.StatusBadRequest, "INVALID_PUBLIC_KEY", "请输入合法的 OpenSSH 公钥(ssh-ed25519 / ssh-rsa / ecdsa-sha2-nistp256...)")
+	}
+	sum := sha256.Sum256([]byte(publicKey))
+	fp := "SHA256:" + hex.EncodeToString(sum[:])[:28]
+	var dup int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM ssh_keys WHERE fingerprint=?`, fp).Scan(&dup)
+	if dup > 0 {
+		return model.SSHKey{}, errf(http.StatusConflict, "DUPLICATE_KEY", "该公钥已绑定")
+	}
+	k := model.SSHKey{
+		ID: s.nextID("key"), Title: title, PublicKey: publicKey, Fingerprint: fp,
+		GiteaKeyID: s.nextCounter("next_ssh_number") + 10, CreatedAt: nowRFC(),
+	}
+	_, err := s.DB.Exec(`INSERT INTO ssh_keys(id,title,public_key,fingerprint,gitea_key_id,created_at) VALUES(?,?,?,?,?,?)`,
+		k.ID, k.Title, k.PublicKey, k.Fingerprint, k.GiteaKeyID, k.CreatedAt)
+	if err != nil {
+		return k, err
+	}
+	s.audit("ssh_key.add", "ssh_key", k.ID, map[string]any{"title": title})
+	return k, nil
+}
+
+func (s *Service) DeleteSSHKey(id string) error {
+	res, err := s.DB.Exec(`DELETE FROM ssh_keys WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errf(http.StatusNotFound, "KEY_NOT_FOUND", "SSH 公钥不存在")
+	}
+	s.audit("ssh_key.delete", "ssh_key", id, nil)
+	return nil
+}
+
+// ---------- host status ----------
+func (s *Service) hostCapacity() model.HostCapacity {
+	c := s.Config
+	byCPU := float64(c.HostCPUCores-c.CPUReserve) / c.CPUQuota
+	byMem := float64(c.HostMemGB-c.MemReserveGB) / float64(c.MemPerSandboxGB)
+	physical := int(math.Floor(math.Min(byCPU, byMem)))
+	if physical < 1 {
+		physical = 1
+	}
+	return model.HostCapacity{
+		CPUCores: c.HostCPUCores, MemGB: c.HostMemGB, CPUReserve: c.CPUReserve, MemReserveGB: c.MemReserveGB,
+		CPUQuota: c.CPUQuota, MemPerSandboxGB: c.MemPerSandboxGB, Overcommit: c.Overcommit,
+		PhysicalSlots: physical, MaxConcurrent: physical * c.Overcommit,
+		PerUserLimit: c.PerUserLimit, ProviderMaxConcurrent: c.ProviderMaxConcurrency,
+	}
+}
+
+func (s *Service) HostStatus() model.HostStatus {
+	cap := s.hostCapacity()
+	now := time.Now().UTC()
+	nowS := now.Format(time.RFC3339)
+	var sandboxRunning, runningTotal, queued int
+	var oldestQueued string
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE status='running' AND needs_sandbox=1`).Scan(&sandboxRunning)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE status='running'`).Scan(&runningTotal)
+	rows, err := s.DB.Query(`SELECT created_at FROM agent_runs WHERE status='queued'`)
+	var waitSec int
+	if err == nil {
+		for rows.Next() {
+			var c string
+			if rows.Scan(&c) == nil {
+				queued++
+				if oldestQueued == "" || c < oldestQueued {
+					oldestQueued = c
+				}
+			}
+		}
+		rows.Close()
+	}
+	if oldestQueued != "" {
+		if t := parseRFC(oldestQueued); !t.IsZero() {
+			waitSec = int(now.Sub(t).Seconds())
+			if waitSec < 0 {
+				waitSec = 0
+			}
+		}
+	}
+	hb := s.lastHeartbeat()
+	hbAge := int(now.Sub(hb).Seconds())
+	if hbAge < 0 {
+		hbAge = 0
+	}
+	diskUsed := 12.6 + float64(sandboxRunning)*1.8
+	online := hbAge < 45
+	return model.HostStatus{
+		ServerTime: nowS, HostID: s.Config.HostID, Name: s.Config.HostName, Online: online,
+		HeartbeatAt: hb.Format(time.RFC3339), HeartbeatAgeSeconds: hbAge,
+		Capacity: cap,
+		Usage: model.HostUsage{
+			SlotsUsed: sandboxRunning, SandboxRunning: sandboxRunning, ProviderInflight: runningTotal,
+			Queued: queued, OldestQueueWaitSeconds: waitSec,
+			WorkspaceDiskUsedGB: math.Round(diskUsed*100) / 100, WorkspaceDiskTotalGB: s.Config.WorkspaceDiskGB,
+			WorkspaceDiskMeasuredAt: nowS,
+		},
+		Providers: []model.ProviderUsage{{
+			ID: s.Config.ProviderID, Name: s.Config.ProviderName, Inflight: runningTotal, MaxConcurrency: s.Config.ProviderMaxConcurrency,
+		}},
+		Workers: []model.WorkerInfo{{
+			ID: s.Config.WorkerID, Version: "1.0.0-dev", Online: online,
+			LastHeartbeatAt: hb.Format(time.RFC3339), HeartbeatAgeSeconds: hbAge,
+		}},
+		Sandbox:    model.SandboxInfo{Image: s.Config.SandboxImage, Digest: s.Config.SandboxDigest},
+		MeasuredAt: nowS,
+	}
+}
+
+// helper used in handlers for unknown entity errors
+func (s *Service) EnsureRequirement(id string) (model.RequirementListItem, error) {
+	var r model.RequirementListItem
+	var authorID, authorName string
+	err := s.DB.QueryRow(`SELECT id,title,author_id,author_name,status,created_at FROM requirements WHERE id=?`, id).
+		Scan(&r.ID, &r.Title, &authorID, &authorName, &r.Status, &r.CreatedAt)
+	_ = authorID
+	_ = authorName
+	if err == sql.ErrNoRows {
+		return r, errf(http.StatusNotFound, "REQUIREMENT_NOT_FOUND", "需求不存在")
+	}
+	return r, err
+}

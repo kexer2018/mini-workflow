@@ -1,0 +1,1057 @@
+package service
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"mini-workflow/internal/model"
+)
+
+type UploadFile struct {
+	Filename string
+	Size     int64
+	MimeType string
+	Kind     string
+}
+
+type RequirementDetailResponse struct {
+	Requirement model.RequirementListItem `json:"requirement"`
+	Attachments []model.Attachment        `json:"attachments"`
+	Progress    model.RequirementProgress `json:"progress"`
+	Tasks       []model.Task              `json:"tasks"`
+	CanEdit     bool                      `json:"can_edit"`
+}
+
+type TaskResult struct {
+	Task    model.Task     `json:"task"`
+	Comment *model.Comment `json:"comment,omitempty"`
+	Sync    *TaskSyncInfo  `json:"sync,omitempty"`
+}
+
+type TaskSyncInfo struct {
+	IssueUpdateQueued bool     `json:"issue_update_queued"`
+	BindingIDs        []string `json:"binding_ids"`
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "..."
+}
+
+func fileKindOf(filename, mime string) string {
+	ext := strings.ToLower(filename)
+	if i := strings.LastIndex(ext, "."); i >= 0 {
+		ext = ext[i+1:]
+	}
+	switch ext {
+	case "png", "jpg", "jpeg", "webp":
+		return "png"
+	case "pdf":
+		return "pdf"
+	case "docx", "doc":
+		return "docx"
+	case "md", "txt", "markdown":
+		return "md"
+	}
+	if strings.HasPrefix(mime, "image/") {
+		return "png"
+	}
+	if ext == "" {
+		return "file"
+	}
+	return ext
+}
+
+// ---------- task derivation ----------
+type taskSignals struct {
+	bindings     []model.BindingDetail
+	activeRun    bool
+	openPR       bool
+	anyPR        bool
+	allClosed    bool
+	hasOpenIssue bool
+	allSubmitted bool
+}
+
+func (s *Service) taskSignals(taskID string) taskSignals {
+	var sig taskSignals
+	rows, err := s.DB.Query(`SELECT b.id,b.task_id,b.repository_id,r.name,r.full_name,b.issue_number,b.issue_state,b.issue_sync_error,b.created_at
+		FROM task_bindings b JOIN repositories r ON r.id=b.repository_id WHERE b.task_id=? ORDER BY b.rowid`, taskID)
+	if err == nil {
+		for rows.Next() {
+			var b model.BindingDetail
+			var issueNo int
+			if rows.Scan(&b.ID, &b.TaskID, &b.RepositoryID, &b.RepositoryName, &b.FullName, &issueNo, &b.IssueState, &b.IssueSyncError, &b.CreatedAt) == nil {
+				b.IssueNumber = issueNo
+				sig.bindings = append(sig.bindings, b)
+			}
+		}
+		rows.Close()
+	}
+	if sig.bindings == nil {
+		sig.bindings = []model.BindingDetail{}
+	}
+	var active int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE task_id=? AND kind='implement' AND status IN ('queued','running')`, taskID).Scan(&active)
+	sig.activeRun = active > 0
+	// PR info per binding
+	allClosed := len(sig.bindings) > 0
+	hasOpenIssue := false
+	allSubmitted := len(sig.bindings) > 0
+	for i := range sig.bindings {
+		b := &sig.bindings[i]
+		if b.IssueState == model.IssueOpen || b.IssueState == model.IssueClosed {
+			hasOpenIssue = true
+		}
+		if b.IssueState != model.IssueClosed {
+			allClosed = false
+		}
+		var prID string
+		var prNo int
+		var prState string
+		err := s.DB.QueryRow(`SELECT id, number, state FROM pull_requests WHERE task_id=? AND repository_id=? ORDER BY rowid DESC LIMIT 1`, taskID, b.RepositoryID).Scan(&prID, &prNo, &prState)
+		if err == nil {
+			sig.anyPR = true
+			if prState == model.PRStateOpen {
+				sig.openPR = true
+				b.OpenPRID = prID
+				b.OpenPRNumber = prNo
+			}
+		}
+		if b.IssueState != model.IssueClosed && err != nil {
+			allSubmitted = false
+		}
+	}
+	sig.allClosed = allClosed
+	sig.hasOpenIssue = hasOpenIssue
+	sig.allSubmitted = allSubmitted
+	var activeRunID string
+	_ = s.DB.QueryRow(`SELECT id FROM agent_runs WHERE task_id=? AND kind='implement' AND status IN ('queued','running') ORDER BY rowid DESC LIMIT 1`, taskID).Scan(&activeRunID)
+	for i := range sig.bindings {
+		if activeRunID != "" && sig.bindings[i].IssueState == model.IssueOpen {
+			sig.bindings[i].ActiveRunID = activeRunID
+		}
+	}
+	return sig
+}
+
+func deriveStatusAndStage(storedStatus string, sig taskSignals) (status, stage string) {
+	if storedStatus == model.TaskClosed {
+		return model.TaskClosed, "merged"
+	}
+	if len(sig.bindings) == 0 {
+		return model.TaskDraft, "draft"
+	}
+	if sig.activeRun {
+		status = model.TaskInProgress
+	} else if sig.allClosed {
+		status = model.TaskDone
+	} else if !sig.hasOpenIssue {
+		status = model.TaskDraft
+	} else if sig.openPR {
+		status = model.TaskInReview
+	} else {
+		status = model.TaskOpen
+	}
+	// requirement stage (separate from canonical status)
+	switch {
+	case !sig.hasOpenIssue:
+		stage = "draft"
+	case sig.allClosed:
+		stage = "merged"
+	case sig.allSubmitted:
+		stage = "pr_submitted"
+	case sig.activeRun:
+		stage = "dev"
+	default:
+		stage = "dev"
+	}
+	return status, stage
+}
+
+func (s *Service) taskDetailFromRow(id, reqID, reqTitle, title, summary, body, storedStatus, source string, humanEdited int, editedBy, editedAt, sugRepoID string, sugScore float64, sugReason, created, updated string) (model.Task, error) {
+	sig := s.taskSignals(id)
+	status, stage := deriveStatusAndStage(storedStatus, sig)
+	t := model.Task{
+		ID: id, RequirementID: reqID, RequirementTitle: reqTitle, Title: title, Summary: summary, BodyMD: body,
+		Status: status, RequirementStage: stage, Source: source, HumanEdited: i2b(humanEdited),
+		EditedBy: editedBy, EditedAt: editedAt, Bindings: sig.bindings, CreatedAt: created, UpdatedAt: updated,
+		Progress: model.TaskProgress{
+			DevStarted:  sig.activeRun || sig.anyPR || sig.allClosed,
+			PRSubmitted: sig.anyPR || sig.allClosed,
+			Done:        sig.allClosed,
+		},
+	}
+	if sugRepoID != "" {
+		repoName := sugRepoID
+		_ = s.DB.QueryRow(`SELECT name FROM repositories WHERE id=?`, sugRepoID).Scan(&repoName)
+		t.Suggestion = &model.TaskSuggestion{RepoID: sugRepoID, RepoName: repoName, Score: sugScore, Reason: sugReason}
+	}
+	return t, nil
+}
+
+func (s *Service) tasksForRequirement(reqID string) ([]model.Task, error) {
+	var reqTitle string
+	_ = s.DB.QueryRow(`SELECT title FROM requirements WHERE id=?`, reqID).Scan(&reqTitle)
+	rows, err := s.DB.Query(`SELECT id,requirement_id,title,summary,body_md,status,source,human_edited,edited_by,edited_at,suggested_repo_id,suggested_score,suggested_reason,created_at,updated_at FROM tasks WHERE requirement_id=? ORDER BY sort_order, rowid`, reqID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type rawTaskRow struct {
+		id, rid, title, summary, body, status, source, editedBy, editedAt, sugRepoID, sugReason, created, updated string
+		humanEdited                                                                                               int
+		sugScore                                                                                                  float64
+	}
+	var raws []rawTaskRow
+	for rows.Next() {
+		var r rawTaskRow
+		if err := rows.Scan(&r.id, &r.rid, &r.title, &r.summary, &r.body, &r.status, &r.source, &r.humanEdited, &r.editedBy, &r.editedAt, &r.sugRepoID, &r.sugScore, &r.sugReason, &r.created, &r.updated); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		raws = append(raws, r)
+	}
+	rows.Close()
+	out := []model.Task{}
+	for _, r := range raws {
+		t, err := s.taskDetailFromRow(r.id, r.rid, reqTitle, r.title, r.summary, r.body, r.status, r.source, r.humanEdited, r.editedBy, r.editedAt, r.sugRepoID, r.sugScore, r.sugReason, r.created, r.updated)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+func (s *Service) requirementProgress(tasks []model.Task) model.RequirementProgress {
+	p := model.RequirementProgress{Total: len(tasks), Counts: map[string]int{"draft": 0, "open": 0, "in_progress": 0, "in_review": 0, "done": 0, "closed": 0}}
+	for _, t := range tasks {
+		p.Counts[t.Status]++
+		if t.Status == model.TaskDone || t.Status == model.TaskClosed {
+			p.Done++
+		}
+		if t.RequirementStage == "pr_submitted" || t.RequirementStage == "merged" {
+			p.SubmittedPR++
+		}
+	}
+	if p.Total > 0 {
+		p.Percent = int(float64(p.SubmittedPR) / float64(p.Total) * 100)
+	}
+	return p
+}
+
+func (s *Service) requirementCounts(reqID string, tasks []model.Task) model.RequirementCounts {
+	c := model.RequirementCounts{Tasks: len(tasks)}
+	_ = s.DB.QueryRow(`SELECT count(DISTINCT p.id) FROM pull_requests p JOIN tasks t ON t.id=p.task_id WHERE t.requirement_id=?`, reqID).Scan(&c.PRs)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM comments c WHERE (c.scope_type='requirement' AND c.scope_id=?) OR (c.scope_type='task' AND c.scope_id IN (SELECT id FROM tasks WHERE requirement_id=?))`, reqID, reqID).Scan(&c.Comments)
+	return c
+}
+
+func displayReqStatus(persisted string, tasks []model.Task) string {
+	if persisted == "closed" {
+		return "closed"
+	}
+	if len(tasks) == 0 {
+		return "pending_decompose"
+	}
+	for _, t := range tasks {
+		if t.Status != model.TaskDone && t.Status != model.TaskClosed {
+			return "in_progress"
+		}
+	}
+	return "done"
+}
+
+// ---------- requirements API ----------
+func (s *Service) ListRequirements() ([]model.RequirementListItem, error) {
+	rows, err := s.DB.Query(`SELECT id,title,body_md,author_id,author_name,status,created_at FROM requirements ORDER BY rowid DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type rawReq struct{ id, title, body, authorID, authorName, status, created string }
+	var raws []rawReq
+	for rows.Next() {
+		var x rawReq
+		if err := rows.Scan(&x.id, &x.title, &x.body, &x.authorID, &x.authorName, &x.status, &x.created); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		raws = append(raws, x)
+	}
+	rows.Close()
+	out := []model.RequirementListItem{}
+	for _, x := range raws {
+		tasks, _ := s.tasksForRequirement(x.id)
+		progress := s.requirementProgress(tasks)
+		counts := s.requirementCounts(x.id, tasks)
+		out = append(out, model.RequirementListItem{
+			ID: x.id, Title: x.title, Excerpt: truncateRunes(strings.ReplaceAll(x.body, "\n", " "), 96),
+			Status: x.status, DisplayStatus: displayReqStatus(x.status, tasks),
+			Author:    model.AuthorRef{ID: x.authorID, Name: x.authorName, Username: x.authorName},
+			CreatedAt: x.created, Counts: counts, Progress: progress,
+		})
+	}
+	return out, nil
+}
+
+func (s *Service) GetRequirement(id string) (RequirementDetailResponse, error) {
+	var resp RequirementDetailResponse
+	var title, body, authorID, authorName, status, created string
+	err := s.DB.QueryRow(`SELECT id,title,body_md,author_id,author_name,status,created_at FROM requirements WHERE id=?`, id).
+		Scan(&id, &title, &body, &authorID, &authorName, &status, &created)
+	if err == sql.ErrNoRows {
+		return resp, errf(http.StatusNotFound, "REQUIREMENT_NOT_FOUND", "需求不存在")
+	}
+	if err != nil {
+		return resp, err
+	}
+	atts, _ := s.attachmentsForRequirement(id)
+	if atts == nil {
+		atts = []model.Attachment{}
+	}
+	tasks, _ := s.tasksForRequirement(id)
+	if tasks == nil {
+		tasks = []model.Task{}
+	}
+	progress := s.requirementProgress(tasks)
+	counts := s.requirementCounts(id, tasks)
+	resp.Requirement = model.RequirementListItem{
+		ID: id, Title: title, BodyMD: body, Excerpt: truncateRunes(strings.ReplaceAll(body, "\n", " "), 96),
+		Status: status, DisplayStatus: displayReqStatus(status, tasks),
+		Author:    model.AuthorRef{ID: authorID, Name: authorName, Username: authorName},
+		CreatedAt: created, Counts: counts, Progress: progress,
+	}
+	resp.Attachments = atts
+	resp.Progress = progress
+	resp.Tasks = tasks
+	resp.CanEdit = true
+	return resp, nil
+}
+
+func (s *Service) attachmentsForRequirement(reqID string) ([]model.Attachment, error) {
+	rows, err := s.DB.Query(`SELECT id,kind,filename,size_bytes,mime_type,parse_status,parse_error,parsed_at,created_at FROM attachments WHERE requirement_id=? ORDER BY rowid`, reqID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Attachment
+	for rows.Next() {
+		var a model.Attachment
+		if err := rows.Scan(&a.ID, &a.Kind, &a.Filename, &a.SizeBytes, &a.MimeType, &a.ParseStatus, &a.ParseError, &a.ParsedAt, &a.CreatedAt); err == nil {
+			out = append(out, a)
+		}
+	}
+	if out == nil {
+		out = []model.Attachment{}
+	}
+	return out, nil
+}
+
+func (s *Service) CreateRequirement(title, body string, files []UploadFile) (RequirementDetailResponse, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "TITLE_REQUIRED", "请填写需求标题")
+	}
+	if utf8.RuneCountInString(title) > 120 {
+		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "TITLE_TOO_LONG", "需求标题不超过 120 字")
+	}
+	if len(files) > 12 {
+		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "TOO_MANY_FILES", "一次最多上传 12 个附件")
+	}
+	id := fmt.Sprintf("req-%d", s.nextCounter("next_req_number"))
+	now := nowRFC()
+	u := s.currentUser()
+	_, err := s.DB.Exec(`INSERT INTO requirements(id,title,body_md,author_id,author_name,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+		id, title, strings.TrimSpace(body), u.ID, u.Username, "open", now, now)
+	if err != nil {
+		return RequirementDetailResponse{}, err
+	}
+	for _, f := range files {
+		kind := f.Kind
+		if kind == "" {
+			kind = fileKindOf(f.Filename, f.MimeType)
+		}
+		parseStatus := "pending"
+		if kind == "png" || strings.HasPrefix(f.MimeType, "image/") {
+			parseStatus = "skipped"
+		}
+		attID := s.nextID("att")
+		_, _ = s.DB.Exec(`INSERT INTO attachments(id,requirement_id,kind,filename,size_bytes,mime_type,parse_status,parse_error,parsed_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			attID, id, kind, f.Filename, f.Size, f.MimeType, parseStatus, "", "", now)
+		if parseStatus == "pending" {
+			go s.simulateAttachmentParse(id, attID, f.Filename)
+		}
+	}
+	s.audit("requirement.create", "requirement", id, map[string]any{"attachments": len(files)})
+	s.Hub.Publish("requirement.created", map[string]any{"requirement_id": id})
+	s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": id})
+	return s.GetRequirement(id)
+}
+
+func (s *Service) simulateAttachmentParse(reqID, attID, filename string) {
+	time.Sleep(350 * time.Millisecond)
+	if strings.Contains(strings.ToLower(filename), "fail") {
+		_, _ = s.DB.Exec(`UPDATE attachments SET parse_status='failed', parse_error=? WHERE id=?`, "解析失败:文件格式损坏或超时(演示)", attID)
+		s.Hub.Publish("attachment.updated", map[string]any{"attachment_id": attID, "requirement_id": reqID, "parse_status": "failed"})
+		return
+	}
+	_, _ = s.DB.Exec(`UPDATE attachments SET parse_status='parsing' WHERE id=?`, attID)
+	s.Hub.Publish("attachment.updated", map[string]any{"attachment_id": attID, "requirement_id": reqID, "parse_status": "parsing"})
+	time.Sleep(900 * time.Millisecond)
+	_, _ = s.DB.Exec(`UPDATE attachments SET parse_status='ready', parsed_at=? WHERE id=?`, nowRFC(), attID)
+	s.Hub.Publish("attachment.updated", map[string]any{"attachment_id": attID, "requirement_id": reqID, "parse_status": "ready"})
+}
+
+// ---------- tasks ----------
+type TaskCreateInput struct {
+	Title   string `json:"title"`
+	Summary string `json:"summary"`
+	BodyMD  string `json:"body_md"`
+}
+
+func (s *Service) CreateTask(reqID string, in TaskCreateInput) (TaskResult, error) {
+	if _, err := s.GetRequirement(reqID); err != nil {
+		return TaskResult{}, err
+	}
+	title := strings.TrimSpace(in.Title)
+	summary := strings.TrimSpace(in.Summary)
+	body := strings.TrimSpace(in.BodyMD)
+	if title == "" {
+		return TaskResult{}, errf(http.StatusBadRequest, "TITLE_REQUIRED", "请填写任务标题")
+	}
+	if utf8.RuneCountInString(title) > 120 {
+		return TaskResult{}, errf(http.StatusBadRequest, "TITLE_TOO_LONG", "任务标题不超过 120 字")
+	}
+	if utf8.RuneCountInString(summary) > 500 {
+		return TaskResult{}, errf(http.StatusBadRequest, "SUMMARY_TOO_LONG", "任务说明不超过 500 字")
+	}
+	if len(body) > 20000 {
+		return TaskResult{}, errf(http.StatusBadRequest, "BODY_TOO_LONG", "任务描述不超过 20000 字符")
+	}
+	var maxOrder int
+	_ = s.DB.QueryRow(`SELECT COALESCE(MAX(sort_order),0) FROM tasks WHERE requirement_id=?`, reqID).Scan(&maxOrder)
+	id := s.nextID("t")
+	now := nowRFC()
+	_, err := s.DB.Exec(`INSERT INTO tasks(id,requirement_id,title,summary,body_md,status,source,human_edited,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,?,?)`,
+		id, reqID, title, summary, body, model.TaskDraft, "manual", maxOrder+1, now, now)
+	if err != nil {
+		return TaskResult{}, err
+	}
+	c := s.addSystemComment("requirement", reqID, fmt.Sprintf("%s 手动新增任务「%s」(source=manual,status=draft,尚未绑定仓库)。", s.actorName(), title))
+	s.audit("task.create", "task", id, map[string]any{"requirement_id": reqID, "source": "manual"})
+	s.Hub.Publish("task.updated", map[string]any{"task_id": id, "requirement_id": reqID, "action": "created"})
+	req, _ := s.GetRequirement(reqID)
+	t := s.findTaskIn(req.Tasks, id)
+	return TaskResult{Task: t, Comment: &c}, nil
+}
+
+func (s *Service) findTaskIn(tasks []model.Task, id string) model.Task {
+	for _, t := range tasks {
+		if t.ID == id {
+			return t
+		}
+	}
+	return model.Task{}
+}
+
+func (s *Service) GetTask(id string) (model.Task, error) {
+	var reqID, reqTitle string
+	err := s.DB.QueryRow(`SELECT t.requirement_id, r.title FROM tasks t JOIN requirements r ON r.id=t.requirement_id WHERE t.id=?`, id).Scan(&reqID, &reqTitle)
+	if err == sql.ErrNoRows {
+		return model.Task{}, errf(http.StatusNotFound, "TASK_NOT_FOUND", "任务不存在")
+	}
+	if err != nil {
+		return model.Task{}, err
+	}
+	var title, summary, body, status, source, editedBy, editedAt, sugRepoID, sugReason, created, updated string
+	var humanEdited int
+	var sugScore float64
+	err = s.DB.QueryRow(`SELECT title,summary,body_md,status,source,human_edited,edited_by,edited_at,suggested_repo_id,suggested_score,suggested_reason,created_at,updated_at FROM tasks WHERE id=?`, id).
+		Scan(&title, &summary, &body, &status, &source, &humanEdited, &editedBy, &editedAt, &sugRepoID, &sugScore, &sugReason, &created, &updated)
+	if err != nil {
+		return model.Task{}, err
+	}
+	return s.taskDetailFromRow(id, reqID, reqTitle, title, summary, body, status, source, humanEdited, editedBy, editedAt, sugRepoID, sugScore, sugReason, created, updated)
+}
+
+type TaskPatch struct {
+	Title   *string `json:"title"`
+	Summary *string `json:"summary"`
+	BodyMD  *string `json:"body_md"`
+}
+
+func (s *Service) UpdateTask(id string, p TaskPatch) (TaskResult, error) {
+	var reqID, oldTitle, oldSummary, oldBody, storedStatus string
+	err := s.DB.QueryRow(`SELECT requirement_id,title,summary,body_md,status FROM tasks WHERE id=?`, id).Scan(&reqID, &oldTitle, &oldSummary, &oldBody, &storedStatus)
+	if err == sql.ErrNoRows {
+		return TaskResult{}, errf(http.StatusNotFound, "TASK_NOT_FOUND", "任务不存在")
+	}
+	if err != nil {
+		return TaskResult{}, err
+	}
+	cur, _ := s.GetTask(id)
+	if cur.Status == model.TaskDone || cur.Status == model.TaskClosed {
+		return TaskResult{}, errf(http.StatusConflict, "TASK_LOCKED", "已完成 / 已关闭的任务不可编辑")
+	}
+	title, summary, body := oldTitle, oldSummary, oldBody
+	if p.Title != nil {
+		title = strings.TrimSpace(*p.Title)
+	}
+	if p.Summary != nil {
+		summary = strings.TrimSpace(*p.Summary)
+	}
+	if p.BodyMD != nil {
+		body = strings.TrimSpace(*p.BodyMD)
+	}
+	if title == "" {
+		return TaskResult{}, errf(http.StatusBadRequest, "TITLE_REQUIRED", "请填写任务标题")
+	}
+	if utf8.RuneCountInString(title) > 120 {
+		return TaskResult{}, errf(http.StatusBadRequest, "TITLE_TOO_LONG", "任务标题不超过 120 字")
+	}
+	if utf8.RuneCountInString(summary) > 500 {
+		return TaskResult{}, errf(http.StatusBadRequest, "SUMMARY_TOO_LONG", "任务说明不超过 500 字")
+	}
+	if len(body) > 20000 {
+		return TaskResult{}, errf(http.StatusBadRequest, "BODY_TOO_LONG", "任务描述不超过 20000 字符")
+	}
+	if title == oldTitle && summary == oldSummary && body == oldBody {
+		return TaskResult{Task: cur}, nil
+	}
+	now := nowRFC()
+	_, err = s.DB.Exec(`UPDATE tasks SET title=?,summary=?,body_md=?,human_edited=1,edited_by=?,edited_at=?,updated_at=? WHERE id=?`,
+		title, summary, body, s.currentUser().Username, now, now, id)
+	if err != nil {
+		return TaskResult{}, err
+	}
+	bindingIDs := []string{}
+	for _, b := range cur.Bindings {
+		if b.IssueState == model.IssueOpen {
+			bindingIDs = append(bindingIDs, b.ID)
+		}
+	}
+	bound := len(cur.Bindings) > 0
+	msg := fmt.Sprintf("%s 编辑任务%s:标题/说明已更新", s.actorName(), fmt.Sprintf("「%s」->「%s」", oldTitle, title))
+	if oldTitle == title {
+		msg = fmt.Sprintf("%s 编辑任务「%s」:标题/说明已更新", s.actorName(), title)
+	}
+	if bound {
+		msg += ";已投递 outbox issue.update_requested 同步关联 Gitea Issue(模拟)"
+	}
+	msg += "。"
+	c := s.addSystemComment("requirement", reqID, msg)
+	s.audit("task.update", "task", id, map[string]any{"binding_ids": bindingIDs})
+	s.Hub.Publish("task.updated", map[string]any{"task_id": id, "requirement_id": reqID, "action": "updated"})
+	updated, _ := s.GetTask(id)
+	sync := &TaskSyncInfo{IssueUpdateQueued: len(bindingIDs) > 0, BindingIDs: bindingIDs}
+	return TaskResult{Task: updated, Comment: &c, Sync: sync}, nil
+}
+
+func (s *Service) DeleteTask(id string) error {
+	var reqID, title string
+	err := s.DB.QueryRow(`SELECT requirement_id,title FROM tasks WHERE id=?`, id).Scan(&reqID, &title)
+	if err == sql.ErrNoRows {
+		return errf(http.StatusNotFound, "TASK_NOT_FOUND", "任务不存在")
+	}
+	if err != nil {
+		return err
+	}
+	var bindings, prs, runs int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM task_bindings WHERE task_id=?`, id).Scan(&bindings)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM pull_requests WHERE task_id=?`, id).Scan(&prs)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE task_id=?`, id).Scan(&runs)
+	if bindings > 0 || prs > 0 || runs > 0 {
+		return errf(http.StatusConflict, "TASK_NOT_DELETABLE", "已绑定 Issue / 已产生 run 的任务不可删除")
+	}
+	if _, err := s.DB.Exec(`DELETE FROM tasks WHERE id=?`, id); err != nil {
+		return err
+	}
+	s.addSystemComment("requirement", reqID, fmt.Sprintf("%s 删除草稿任务「%s」(未绑定仓库;audit task.delete)。", s.actorName(), title))
+	s.audit("task.delete", "task", id, map[string]any{"title": title})
+	s.Hub.Publish("task.updated", map[string]any{"task_id": id, "requirement_id": reqID, "action": "deleted"})
+	return nil
+}
+
+func (s *Service) ListTasksCompact() ([]model.TaskCompact, error) {
+	rows, err := s.DB.Query(`SELECT t.id,t.title,t.requirement_id,r.title,t.status FROM tasks t JOIN requirements r ON r.id=t.requirement_id ORDER BY t.rowid DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var all []model.TaskCompact
+	for rows.Next() {
+		var t model.TaskCompact
+		var stored string
+		if err := rows.Scan(&t.ID, &t.Title, &t.RequirementID, &t.RequirementTitle, &stored); err == nil {
+			all = append(all, t)
+		}
+	}
+	rows.Close()
+	out := []model.TaskCompact{}
+	for _, t := range all {
+		cur, _ := s.GetTask(t.ID)
+		t.Status = cur.Status
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// ---------- bindings ----------
+type BindingConfirmItem struct {
+	TaskID        string   `json:"task_id"`
+	RepositoryIDs []string `json:"repository_ids"`
+}
+
+type BindingConfirmResult struct {
+	Bindings []model.BindingDetail `json:"bindings"`
+	Comment  *model.Comment        `json:"comment,omitempty"`
+}
+
+type createdBinding struct {
+	ID     string
+	TaskID string
+	RepoID string
+}
+
+func (s *Service) ConfirmBindings(reqID string, items []BindingConfirmItem) (BindingConfirmResult, error) {
+	if _, err := s.GetRequirement(reqID); err != nil {
+		return BindingConfirmResult{}, err
+	}
+	var created []createdBinding
+	for _, it := range items {
+		if it.TaskID == "" {
+			continue
+		}
+		var taskReq string
+		err := s.DB.QueryRow(`SELECT requirement_id FROM tasks WHERE id=?`, it.TaskID).Scan(&taskReq)
+		if err != nil || taskReq != reqID {
+			return BindingConfirmResult{}, errf(http.StatusBadRequest, "INVALID_TASK", "任务不存在或不属于该需求")
+		}
+		for _, repoID := range it.RepositoryIDs {
+			if _, err := s.getRepo(repoID); err != nil {
+				return BindingConfirmResult{}, errf(http.StatusBadRequest, "INVALID_REPO", "仓库不存在")
+			}
+			var exists int
+			_ = s.DB.QueryRow(`SELECT count(*) FROM task_bindings WHERE task_id=? AND repository_id=?`, it.TaskID, repoID).Scan(&exists)
+			if exists > 0 {
+				continue
+			}
+			id := s.nextID("b")
+			_, err := s.DB.Exec(`INSERT INTO task_bindings(id,task_id,repository_id,issue_state,created_at) VALUES(?,?,?,?,?)`,
+				id, it.TaskID, repoID, model.IssueCreating, nowRFC())
+			if err != nil {
+				return BindingConfirmResult{}, err
+			}
+			created = append(created, createdBinding{ID: id, TaskID: it.TaskID, RepoID: repoID})
+		}
+	}
+	if len(created) == 0 {
+		return BindingConfirmResult{}, errf(http.StatusBadRequest, "NO_NEW_BINDINGS", "没有新的绑定需要创建")
+	}
+	c := s.addSystemComment("requirement", reqID, fmt.Sprintf("已确认 %d 条任务×仓库绑定:Issue 创建中(issue_state=creating,outbox 异步调 Gitea CreateIssue)...", len(created)))
+	for _, cb := range created {
+		s.Hub.Publish("binding.updated", map[string]any{"binding_id": cb.ID, "task_id": cb.TaskID, "requirement_id": reqID, "issue_state": model.IssueCreating})
+		s.Hub.Publish("task.updated", map[string]any{"task_id": cb.TaskID, "requirement_id": reqID, "action": "binding_creating"})
+	}
+	s.audit("binding.confirm", "requirement", reqID, map[string]any{"count": len(created)})
+	go s.completeIssueCreation(reqID, created, 0)
+	// return creating bindings
+	res := BindingConfirmResult{Comment: &c}
+	detail, _ := s.GetRequirement(reqID)
+	for _, t := range detail.Tasks {
+		for _, b := range t.Bindings {
+			for _, cb := range created {
+				if b.ID == cb.ID {
+					res.Bindings = append(res.Bindings, b)
+				}
+			}
+		}
+	}
+	if res.Bindings == nil {
+		res.Bindings = []model.BindingDetail{}
+	}
+	return res, nil
+}
+
+func (s *Service) completeIssueCreation(reqID string, created []createdBinding, delay time.Duration) {
+	if delay == 0 {
+		delay = 700 * time.Millisecond
+	}
+	time.Sleep(delay)
+	createdLabels := []string{}
+	for _, cb := range created {
+		var state string
+		if err := s.DB.QueryRow(`SELECT issue_state FROM task_bindings WHERE id=?`, cb.ID).Scan(&state); err != nil || state != model.IssueCreating {
+			continue
+		}
+		issueNo := s.nextCounter("next_issue_number")
+		_, _ = s.DB.Exec(`UPDATE task_bindings SET issue_number=?, issue_external_id=?, issue_state=?, issue_created_at=?, issue_sync_error='' WHERE id=?`,
+			issueNo, fmt.Sprintf("gitea-issue-%d", issueNo), model.IssueOpen, nowRFC(), cb.ID)
+		repoName := cb.RepoID
+		_ = s.DB.QueryRow(`SELECT name FROM repositories WHERE id=?`, cb.RepoID).Scan(&repoName)
+		createdLabels = append(createdLabels, fmt.Sprintf("%s#%d", repoName, issueNo))
+		s.Hub.Publish("binding.updated", map[string]any{"binding_id": cb.ID, "task_id": cb.TaskID, "requirement_id": reqID, "issue_state": model.IssueOpen, "issue_number": issueNo})
+		s.Hub.Publish("task.updated", map[string]any{"task_id": cb.TaskID, "requirement_id": reqID, "action": "issue_created"})
+	}
+	if len(createdLabels) > 0 {
+		s.addSystemComment("requirement", reqID, fmt.Sprintf("Outbox 已创建 Issue:%s(Gitea CreateIssue 完成,binding issue_state=open)。", strings.Join(createdLabels, "、")))
+		s.addNotification("run_finished", fmt.Sprintf("已创建 %d 个 Issue:%s", len(createdLabels), strings.Join(createdLabels, "、")), "/requirements/"+reqID)
+		s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": reqID})
+	}
+}
+
+func (s *Service) SyncTaskIssues(taskID string) (TaskResult, error) {
+	task, err := s.GetTask(taskID)
+	if err != nil {
+		return TaskResult{}, err
+	}
+	var failed []createdBinding
+	for _, b := range task.Bindings {
+		if b.IssueState == model.IssueFailed {
+			_, _ = s.DB.Exec(`UPDATE task_bindings SET issue_state=?, issue_sync_error='' WHERE id=?`, model.IssueCreating, b.ID)
+			failed = append(failed, createdBinding{ID: b.ID, TaskID: taskID, RepoID: b.RepositoryID})
+		}
+	}
+	if len(failed) == 0 {
+		return TaskResult{}, errf(http.StatusConflict, "NO_FAILED_BINDINGS", "没有需要重试的 Issue")
+	}
+	c := s.addSystemComment("requirement", task.RequirementID, "重试同步 Issue(issue_state=failed -> creating,重发 outbox issue.create_requested)...")
+	go s.completeIssueCreation(task.RequirementID, failed, 650*time.Millisecond)
+	s.Hub.Publish("task.updated", map[string]any{"task_id": taskID, "requirement_id": task.RequirementID, "action": "issue_sync_retry"})
+	cur, _ := s.GetTask(taskID)
+	return TaskResult{Task: cur, Comment: &c}, nil
+}
+
+// ---------- comments ----------
+type CommentQuery struct {
+	RequirementID string
+	ScopeType     string
+	ScopeID       string
+}
+
+type CommentCreateResult struct {
+	Comment            model.Comment  `json:"comment"`
+	Run                *model.Run     `json:"run,omitempty"`
+	PlaceholderComment *model.Comment `json:"placeholder_comment,omitempty"`
+}
+
+func commentExcerpt(payload map[string]any) string {
+	if payload == nil {
+		return ""
+	}
+	if b, ok := payload["body"].(string); ok && b != "" {
+		return truncateRunes(strings.Join(strings.Fields(b), " "), 54)
+	}
+	if t, _ := payload["type"].(string); t != "" {
+		return "(结构化内容)"
+	}
+	return ""
+}
+
+func (s *Service) ListComments(q CommentQuery) ([]model.Comment, error) {
+	var rows *sql.Rows
+	var err error
+	if q.RequirementID != "" {
+		rows, err = s.DB.Query(`SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments
+			WHERE (scope_type='requirement' AND scope_id=?) OR (scope_type='task' AND scope_id IN (SELECT id FROM tasks WHERE requirement_id=?))
+			ORDER BY rowid ASC`, q.RequirementID, q.RequirementID)
+	} else {
+		rows, err = s.DB.Query(`SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments
+			WHERE scope_type=? AND scope_id=? ORDER BY rowid ASC`, q.ScopeType, q.ScopeID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	comments := []model.Comment{}
+	for rows.Next() {
+		var c model.Comment
+		var authorType, authorKey, authorName, authorBot, state, runID, replyToID, payload, created string
+		if err := rows.Scan(&c.ID, &c.ScopeType, &c.ScopeID, &authorType, &authorKey, &authorName, &authorBot, &state, &runID, &replyToID, &payload, &created); err != nil {
+			return nil, err
+		}
+		c.Author = model.CommentAuthor{Type: authorType, Key: authorKey, Name: authorName, Bot: authorBot, IsBot: authorType == "assistant"}
+		if authorType == "human" && c.Author.Username == "" {
+			c.Author.Username = authorName
+		}
+		c.State = state
+		c.RunID = runID
+		c.ReplyToID = replyToID
+		c.CreatedAt = created
+		_ = json.Unmarshal([]byte(payload), &c.Payload)
+		if c.Payload == nil {
+			c.Payload = map[string]any{}
+		}
+		comments = append(comments, c)
+	}
+	rows.Close()
+	byID := map[string]model.Comment{}
+	for _, c := range comments {
+		byID[c.ID] = c
+	}
+	// enrich replies, decomposition payload, run summaries
+	var qinfo map[string]queueInfo
+	if hasQueuedRun(comments) {
+		qinfo = s.queueSnapshot()
+	}
+	for i := range comments {
+		c := &comments[i]
+		if c.ReplyToID != "" {
+			if t, ok := byID[c.ReplyToID]; ok {
+				c.ReplyTo = &model.ReplySnapshot{ID: t.ID, AuthorName: t.Author.Name, Excerpt: commentExcerpt(t.Payload), CreatedAt: t.CreatedAt}
+			}
+		}
+		s.enrichCommentPayload(c)
+		if c.RunID != "" {
+			c.RunSummary = s.runSummaryForComment(c.RunID, qinfo)
+		}
+		if c.RunSummary != nil {
+			if t, ok := c.Payload["type"].(string); ok && t == "stream" {
+				if qs, ok := c.Payload["queue"].(map[string]any); ok {
+					_ = qs
+				}
+			}
+		}
+	}
+	return comments, nil
+}
+
+func (s *Service) enrichCommentPayload(c *model.Comment) {
+	t, _ := c.Payload["type"].(string)
+	if t != "decomposition" {
+		return
+	}
+	raw, ok := c.Payload["tasks"].([]any)
+	if !ok {
+		return
+	}
+	live := []map[string]any{}
+	for _, item := range raw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := m["task_id"].(string)
+		if id == "" {
+			id, _ = m["id"].(string)
+		}
+		if id == "" {
+			continue
+		}
+		var title, summary, source string
+		var humanEdited int
+		err := s.DB.QueryRow(`SELECT title,summary,source,human_edited FROM tasks WHERE id=?`, id).Scan(&title, &summary, &source, &humanEdited)
+		if err != nil {
+			continue // task deleted
+		}
+		m["task_id"] = id
+		m["id"] = id
+		m["title"] = title
+		m["summary"] = summary
+		m["source"] = source
+		m["human_edited"] = i2b(humanEdited)
+		live = append(live, m)
+	}
+	c.Payload["tasks"] = live
+}
+
+func (s *Service) getCommentByRun(runID string) *model.Comment {
+	rows, err := s.DB.Query(`SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments WHERE run_id=? AND payload LIKE '%"type":"stream"%' LIMIT 1`, runID)
+	_ = rows
+	_ = err
+	return nil
+}
+
+func (s *Service) loadComment(id string) (*model.Comment, error) {
+	var c model.Comment
+	var authorType, authorKey, authorName, authorBot, state, runID, replyToID, payload, created string
+	err := s.DB.QueryRow(`SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments WHERE id=?`, id).
+		Scan(&c.ID, &c.ScopeType, &c.ScopeID, &authorType, &authorKey, &authorName, &authorBot, &state, &runID, &replyToID, &payload, &created)
+	if err != nil {
+		return nil, err
+	}
+	c.Author = model.CommentAuthor{Type: authorType, Key: authorKey, Name: authorName, Bot: authorBot, IsBot: authorType == "assistant"}
+	c.State = state
+	c.RunID = runID
+	c.ReplyToID = replyToID
+	c.CreatedAt = created
+	_ = json.Unmarshal([]byte(payload), &c.Payload)
+	return &c, nil
+}
+
+var repoParamRe = regexp.MustCompile(`(?:repo|仓库)\s*[=:：]\s*([A-Za-z0-9_\-./]+)`)
+
+func (s *Service) CreateComment(scopeType, scopeID, bodyMD, replyToID string) (CommentCreateResult, error) {
+	bodyMD = strings.TrimSpace(bodyMD)
+	if bodyMD == "" {
+		return CommentCreateResult{}, errf(http.StatusBadRequest, "EMPTY_COMMENT", "请输入评论内容")
+	}
+	if utf8.RuneCountInString(bodyMD) > 4000 {
+		return CommentCreateResult{}, errf(http.StatusBadRequest, "COMMENT_TOO_LONG", "评论不超过 4000 字")
+	}
+	// validate scope exists
+	switch scopeType {
+	case "requirement":
+		if _, err := s.GetRequirement(scopeID); err != nil {
+			return CommentCreateResult{}, err
+		}
+	case "task":
+		if _, err := s.GetTask(scopeID); err != nil {
+			return CommentCreateResult{}, err
+		}
+	case "pull_request":
+		var n int
+		_ = s.DB.QueryRow(`SELECT count(*) FROM pull_requests WHERE id=?`, scopeID).Scan(&n)
+		if n == 0 {
+			return CommentCreateResult{}, errf(http.StatusNotFound, "PR_NOT_FOUND", "PR 不存在")
+		}
+	default:
+		return CommentCreateResult{}, errf(http.StatusBadRequest, "INVALID_SCOPE", "无效的评论 scope")
+	}
+	u := s.currentUser()
+	c := model.Comment{
+		ID: s.nextID("c"), ScopeType: scopeType, ScopeID: scopeID,
+		Author:    model.CommentAuthor{Type: "human", Username: u.Username, Name: u.DisplayName},
+		ReplyToID: replyToID,
+		Payload:   map[string]any{"version": 1, "type": "text", "body": bodyMD},
+		CreatedAt: nowRFC(),
+	}
+	s.insertComment(c)
+	s.Hub.Publish("comment.created", map[string]any{
+		"comment_id": c.ID, "scope_type": scopeType, "scope_id": scopeID,
+		"requirement_id": s.requirementIDForScope(scopeType, scopeID),
+	})
+	res := CommentCreateResult{Comment: c}
+	lower := strings.ToLower(bodyMD)
+	switch scopeType {
+	case "requirement":
+		if strings.Contains(bodyMD, "需求助手") || strings.Contains(lower, "bot-requirement") || strings.Contains(lower, "/decompose") {
+			tasks, _ := s.tasksForRequirement(scopeID)
+			if len(tasks) > 0 {
+				g := s.addAssistantText(scopeType, scopeID, "req", "该需求已有任务,本轮不重复创建。请在任务卡片中编辑 / 删除草稿任务、手动新增任务,或调整仓库绑定。", c.ID)
+				_ = g
+				return res, nil
+			}
+			run, placeholder, err := s.enqueueRun(enqueueOpts{
+				Kind: model.RunKindDecompose, RequirementID: scopeID, TriggerCommentID: c.ID,
+				Summary: "需求拆解", ScopeType: scopeType, ScopeID: scopeID,
+			})
+			if err != nil {
+				g := s.addAssistantText(scopeType, scopeID, "req", "需求助手已在执行中,请等待本轮拆解完成。", c.ID)
+				_ = g
+				return res, nil
+			}
+			res.Run = &run
+			res.PlaceholderComment = placeholder
+		} else if strings.Contains(bodyMD, "开发助手") || strings.Contains(lower, "bot-dev") {
+			s.addAssistantText(scopeType, scopeID, "dev", "请在任务卡片选择绑定仓库后再派发 @开发助手;需求页时间线会聚合展示任务 scope 的 run。", c.ID)
+		} else if strings.Contains(bodyMD, "评审助手") || strings.Contains(lower, "bot-review") {
+			s.addAssistantText(scopeType, scopeID, "review", "请在具体 PR 页面 @评审助手 发起评审(review_result 需绑定 PR 与 head_sha)。", c.ID)
+		} else if strings.Contains(bodyMD, "运维助手") || strings.Contains(lower, "bot-ops") {
+			s.addAssistantText(scopeType, scopeID, "ops", "请在 PR 页面 @运维助手 诊断 CI 失败。", c.ID)
+		}
+	case "task":
+		if strings.Contains(bodyMD, "开发助手") || strings.Contains(lower, "bot-dev") {
+			task, err := s.GetTask(scopeID)
+			if err != nil {
+				return res, err
+			}
+			var chosen *model.BindingDetail
+			m := repoParamRe.FindStringSubmatch(bodyMD)
+			if len(m) > 1 {
+				param := m[1]
+				for i := range task.Bindings {
+					b := &task.Bindings[i]
+					if b.RepositoryID == param || b.RepositoryName == param || b.FullName == param {
+						chosen = b
+						break
+					}
+				}
+			} else if len(task.Bindings) == 1 {
+				chosen = &task.Bindings[0]
+			}
+			if chosen == nil {
+				s.addAssistantText(scopeType, scopeID, "dev", "请指定仓库(例如 `repo=repo-api`)或使用任务卡片的「派发 @开发助手」。", c.ID)
+				return res, nil
+			}
+			if chosen.IssueState != model.IssueOpen {
+				s.addAssistantText(scopeType, scopeID, "dev", "Issue 尚未创建完成或已关闭,当前不能派发。", c.ID)
+				return res, nil
+			}
+			run, placeholder, err := s.DispatchImplement(scopeType, scopeID, task, chosen.RepositoryID, &c, bodyMD)
+			if err != nil {
+				var ae *APIError
+				if ok := asAPIError(err, &ae); ok {
+					s.addAssistantText(scopeType, scopeID, "dev", ae.Message, c.ID)
+					return res, nil
+				}
+				return res, err
+			}
+			res.Run = &run
+			res.PlaceholderComment = placeholder
+		}
+	case "pull_request":
+		if strings.Contains(bodyMD, "评审助手") || strings.Contains(lower, "bot-review") {
+			run, placeholder, err := s.enqueueRun(enqueueOpts{
+				Kind: model.RunKindReview, PullRequestID: scopeID, TriggerCommentID: c.ID,
+				Summary: "PR 评审", ScopeType: scopeType, ScopeID: scopeID,
+			})
+			if err != nil {
+				s.addAssistantText(scopeType, scopeID, "review", err.(*APIError).Message, c.ID)
+				return res, nil
+			}
+			res.Run = &run
+			res.PlaceholderComment = placeholder
+		} else if strings.Contains(bodyMD, "运维助手") || strings.Contains(lower, "bot-ops") {
+			run, placeholder, err := s.enqueueRun(enqueueOpts{
+				Kind: model.RunKindDiagnose, PullRequestID: scopeID, TriggerCommentID: c.ID,
+				Summary: "CI 诊断", ScopeType: scopeType, ScopeID: scopeID,
+			})
+			if err != nil {
+				s.addAssistantText(scopeType, scopeID, "ops", err.(*APIError).Message, c.ID)
+				return res, nil
+			}
+			res.Run = &run
+			res.PlaceholderComment = placeholder
+		} else if strings.Contains(bodyMD, "开发助手") || strings.Contains(lower, "bot-dev") {
+			s.addAssistantText(scopeType, scopeID, "dev", "PR 上的修改请使用「接受审查建议修复」;这里可 @评审助手 评审 PR,或 @运维助手 诊断 CI。", c.ID)
+		}
+	}
+	return res, nil
+}
+
+func (s *Service) addAssistantText(scopeType, scopeID, assistantKey, body, replyToID string) model.Comment {
+	key := assistantKey
+	c := model.Comment{
+		ID: s.nextID("c"), ScopeType: scopeType, ScopeID: scopeID,
+		Author:    model.CommentAuthor{Type: "assistant", Key: key, Name: assistantName(key), Bot: assistantBot(key), IsBot: true},
+		ReplyToID: replyToID,
+		Payload:   map[string]any{"version": 1, "type": "text", "body": body},
+		CreatedAt: nowRFC(),
+	}
+	s.insertComment(c)
+	s.Hub.Publish("comment.created", map[string]any{
+		"comment_id": c.ID, "scope_type": scopeType, "scope_id": scopeID,
+		"requirement_id": s.requirementIDForScope(scopeType, scopeID),
+	})
+	return c
+}
+
+func asAPIError(err error, out **APIError) bool {
+	if ae, ok := err.(*APIError); ok {
+		*out = ae
+		return true
+	}
+	return false
+}
