@@ -62,6 +62,10 @@ func (s *Service) llmConfigured() bool {
 		return true
 	}
 	var n int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM assistant_profiles WHERE username=? AND api_key<>''`, s.actorUsername()).Scan(&n)
+	if n > 0 {
+		return true
+	}
 	_ = s.DB.QueryRow(`SELECT count(*) FROM assistants WHERE api_key<>''`).Scan(&n)
 	return n > 0
 }

@@ -84,7 +84,7 @@ func (s *Service) completeDecompose(run model.Run) error {
 	payloadTasks := []map[string]any{}
 	created := 0
 	if existing == 0 {
-		asst, aerr := s.getAssistant("req")
+		asst, aerr := s.getAssistantForUser("req", run.Requester)
 		if aerr != nil {
 			return aerr
 		}
@@ -405,7 +405,7 @@ func (s *Service) completeImplement(run model.Run) error {
 	if err != nil {
 		return err
 	}
-	asst, err := s.getAssistant("dev")
+	asst, err := s.getAssistantForUser("dev", run.Requester)
 	if err != nil {
 		return err
 	}
@@ -529,7 +529,7 @@ func (s *Service) completeReview(run model.Run) error {
 	if err != nil {
 		return err
 	}
-	asst, err := s.getAssistant("review")
+	asst, err := s.getAssistantForUser("review", run.Requester)
 	if err != nil {
 		return err
 	}
@@ -696,7 +696,7 @@ func (s *Service) completeDiagnose(run model.Run) error {
 			},
 		}
 	} else {
-		asst, aerr := s.getAssistant("ops")
+		asst, aerr := s.getAssistantForUser("ops", run.Requester)
 		if aerr != nil {
 			return aerr
 		}
@@ -768,7 +768,7 @@ func (s *Service) completeFixFindings(run model.Run) error {
 	if err != nil {
 		return err
 	}
-	asst, err := s.getAssistant("dev")
+	asst, err := s.getAssistantForUser("dev", run.Requester)
 	if err != nil {
 		return err
 	}

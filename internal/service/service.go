@@ -106,7 +106,60 @@ func New(st *store.Store, cfg Config) *Service {
 		lastHB:  time.Now().UTC(),
 		wakeCh:  make(chan struct{}, 1),
 	}
+	s.migrateLegacyAssistantProfiles()
 	return s
+}
+
+// migrateLegacyAssistantProfiles moves pre-profile global assistant edits into
+// the profile of the user who made them and restores built-in defaults, so
+// personal model/key settings are never shared across users.
+func (s *Service) migrateLegacyAssistantProfiles() {
+	type defaults struct {
+		provider, model, prompt string
+		vision                  bool
+	}
+	seed := map[string]defaults{
+		"asst-req":    {"DeepSeek", "deepseek-chat", "你是需求分析助手:阅读需求、附件与仓库元数据,输出结构化草稿任务与仓库建议,不直接创建 Issue。", true},
+		"asst-dev":    {"DeepSeek", "deepseek-chat", "你是开发助手:在无凭证沙箱中修改代码、运行测试并提交变更;受保护路径必须人类确认;禁止合并 PR。", false},
+		"asst-review": {"DeepSeek", "deepseek-reasoner", "你是代码评审助手:仅基于 diff 输出结构化 findings(blocker/major/minor/nit),不能 merge、不能 resolve。", false},
+		"asst-ops":    {"DeepSeek", "deepseek-chat", "你是 CI 运维助手:读取失败检查与日志、定位根因并给出建议;你没有 rerun 工具,重跑必须由人类触发。", false},
+	}
+	rows, err := s.DB.Query(`SELECT id,provider,model,base_url,api_key,supports_vision,prompt,version,updated_at FROM assistants WHERE version>1 OR base_url<>'' OR api_key<>''`)
+	if err != nil {
+		return
+	}
+	type legacy struct {
+		id, provider, model, baseURL, apiKey, prompt, updatedAt string
+		vision                                                 int
+		version                                                int
+	}
+	var todo []legacy
+	for rows.Next() {
+		var l legacy
+		if rows.Scan(&l.id, &l.provider, &l.model, &l.baseURL, &l.apiKey, &l.vision, &l.prompt, &l.version, &l.updatedAt) == nil {
+			todo = append(todo, l)
+		}
+	}
+	rows.Close()
+	for _, l := range todo {
+		d, ok := seed[l.id]
+		if !ok {
+			continue
+		}
+		actor := ""
+		_ = s.DB.QueryRow(`SELECT actor FROM audit_log WHERE action='assistant.update' AND target_id=? ORDER BY rowid DESC LIMIT 1`, l.id).Scan(&actor)
+		if actor == "" {
+			_ = s.DB.QueryRow(`SELECT username FROM users WHERE role='admin' ORDER BY rowid LIMIT 1`).Scan(&actor)
+		}
+		if actor != "" {
+			_, _ = s.DB.Exec(`INSERT INTO assistant_profiles(username,assistant_id,provider,model,base_url,api_key,supports_vision,prompt,version,updated_at)
+				VALUES(?,?,?,?,?,?,?,?,?,?)
+				ON CONFLICT(username, assistant_id) DO NOTHING`,
+				actor, l.id, l.provider, l.model, l.baseURL, l.apiKey, l.vision, l.prompt, l.version, l.updatedAt)
+		}
+		_, _ = s.DB.Exec(`UPDATE assistants SET provider=?,model=?,base_url='',api_key='',supports_vision=?,prompt=?,version=1,updated_at=? WHERE id=?`,
+			d.provider, d.model, b2i(d.vision), d.prompt, l.updatedAt, l.id)
+	}
 }
 
 // Start launches the scheduler loop and heartbeat updater.
@@ -440,8 +493,9 @@ func (s *Service) ListAssistants() ([]model.Assistant, error) {
 		all = append(all, a)
 	}
 	rows.Close()
+	username := s.actorUsername()
 	for i := range all {
-		all[i].Skills = s.skillsForAssistant(all[i].ID)
+		all[i] = s.effectiveAssistant(all[i], username)
 	}
 	if all == nil {
 		all = []model.Assistant{}
@@ -468,7 +522,7 @@ func scanAssistant(sc interface{ Scan(...any) error }) (model.Assistant, error) 
 	return a, nil
 }
 
-func (s *Service) getAssistant(idOrKey string) (model.Assistant, error) {
+func (s *Service) getAssistantBase(idOrKey string) (model.Assistant, error) {
 	a, err := scanAssistant(s.DB.QueryRow(`SELECT id,key,kind,name,bot,provider,model,supports_vision,enabled,prompt,tools,max_steps,version,updated_at,base_url,api_key FROM assistants WHERE id=? OR key=?`, idOrKey, idOrKey))
 	if err == sql.ErrNoRows {
 		return a, errf(http.StatusNotFound, "ASSISTANT_NOT_FOUND", "助手不存在")
@@ -476,12 +530,38 @@ func (s *Service) getAssistant(idOrKey string) (model.Assistant, error) {
 	if err != nil {
 		return a, err
 	}
-	a.Skills = s.skillsForAssistant(a.ID)
 	return a, nil
 }
 
-func (s *Service) skillsForAssistant(asstID string) []model.Skill {
-	rows, err := s.DB.Query(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills WHERE assistant_id=? ORDER BY rowid`, asstID)
+// effectiveAssistant overlays the user's personal profile onto the shared
+// assistant definition. Skills are also scoped per user.
+func (s *Service) effectiveAssistant(base model.Assistant, username string) model.Assistant {
+	a := base
+	var vision int
+	err := s.DB.QueryRow(`SELECT provider,model,base_url,api_key,supports_vision,prompt,version,updated_at FROM assistant_profiles WHERE username=? AND assistant_id=?`, username, base.ID).
+		Scan(&a.Provider, &a.Model, &a.BaseURL, &a.APIKey, &vision, &a.Prompt, &a.Version, &a.UpdatedAt)
+	if err == nil {
+		a.SupportsVision = i2b(vision)
+	}
+	a.HasAPIKey = strings.TrimSpace(a.APIKey) != ""
+	a.Skills = s.skillsForAssistant(a.ID, username)
+	return a
+}
+
+func (s *Service) getAssistantForUser(idOrKey, username string) (model.Assistant, error) {
+	base, err := s.getAssistantBase(idOrKey)
+	if err != nil {
+		return base, err
+	}
+	return s.effectiveAssistant(base, username), nil
+}
+
+func (s *Service) getAssistant(idOrKey string) (model.Assistant, error) {
+	return s.getAssistantForUser(idOrKey, s.actorUsername())
+}
+
+func (s *Service) skillsForAssistant(asstID, owner string) []model.Skill {
+	rows, err := s.DB.Query(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills WHERE assistant_id=? AND owner=? ORDER BY rowid`, asstID, owner)
 	if err != nil {
 		return []model.Skill{}
 	}
@@ -549,12 +629,19 @@ func (s *Service) AssistantModels(id string, in AssistantModelsInput) ([]string,
 }
 
 func (s *Service) PatchAssistant(id string, p AssistantPatch) (model.Assistant, error) {
+	username := s.actorUsername()
 	cur, err := s.getAssistant(id)
 	if err != nil {
 		return cur, err
 	}
-	if p.Version != nil && *p.Version != cur.Version {
-		return cur, errf(http.StatusConflict, "VERSION_CONFLICT", "助手配置已被其他人修改,请刷新后重试")
+	var profileVersion int
+	hasProfile := s.DB.QueryRow(`SELECT version FROM assistant_profiles WHERE username=? AND assistant_id=?`, username, cur.ID).Scan(&profileVersion) == nil
+	expectedVersion := cur.Version
+	if hasProfile {
+		expectedVersion = profileVersion
+	}
+	if p.Version != nil && *p.Version != expectedVersion {
+		return cur, errf(http.StatusConflict, "VERSION_CONFLICT", "助手配置已被修改,请刷新后重试")
 	}
 	if p.Provider != "" || p.ProviderID != "" {
 		pid := p.ProviderID
@@ -600,20 +687,24 @@ func (s *Service) PatchAssistant(id string, p AssistantPatch) (model.Assistant, 
 		}
 		cur.Prompt = strings.TrimSpace(prompt)
 	}
-	cur.Version++
+	cur.Version = expectedVersion + 1
 	cur.UpdatedAt = nowRFC()
-	_, err = s.DB.Exec(`UPDATE assistants SET provider=?,model=?,base_url=?,api_key=?,supports_vision=?,prompt=?,version=?,updated_at=? WHERE id=?`,
-		cur.Provider, cur.Model, cur.BaseURL, cur.APIKey, b2i(cur.SupportsVision), cur.Prompt, cur.Version, cur.UpdatedAt, cur.ID)
+	_, err = s.DB.Exec(`INSERT INTO assistant_profiles(username,assistant_id,provider,model,base_url,api_key,supports_vision,prompt,version,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(username, assistant_id) DO UPDATE SET provider=excluded.provider, model=excluded.model,
+		base_url=excluded.base_url, api_key=excluded.api_key, supports_vision=excluded.supports_vision,
+		prompt=excluded.prompt, version=excluded.version, updated_at=excluded.updated_at`,
+		username, cur.ID, cur.Provider, cur.Model, cur.BaseURL, cur.APIKey, b2i(cur.SupportsVision), cur.Prompt, cur.Version, cur.UpdatedAt)
 	if err != nil {
 		return cur, err
 	}
-	s.audit("assistant.update", "assistant", cur.ID, map[string]any{"version": cur.Version})
-	cur.Skills = s.skillsForAssistant(cur.ID)
+	s.audit("assistant.update", "assistant", cur.ID, map[string]any{"version": cur.Version, "username": username})
+	cur.Skills = s.skillsForAssistant(cur.ID, username)
 	return cur, nil
 }
 
 func (s *Service) ListSkills() ([]model.Skill, error) {
-	rows, err := s.DB.Query(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills ORDER BY rowid`)
+	rows, err := s.DB.Query(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills WHERE owner=? ORDER BY rowid`, s.actorUsername())
 	if err != nil {
 		return nil, err
 	}
@@ -670,8 +761,8 @@ func (s *Service) CreateSkill(in SkillInput) (model.Skill, error) {
 		ID: s.nextID("sk"), AssistantID: asstID, Name: name, Description: strings.TrimSpace(in.Description),
 		AppliesTo: in.AppliesTo, ContentMD: in.ContentMD, Version: 1, CreatedAt: nowRFC(), UpdatedAt: nowRFC(),
 	}
-	_, err := s.DB.Exec(`INSERT INTO skills(id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)`,
-		k.ID, k.AssistantID, k.Name, k.Description, k.AppliesTo, k.ContentMD, k.CreatedAt, k.UpdatedAt)
+	_, err := s.DB.Exec(`INSERT INTO skills(id,assistant_id,owner,name,description,applies_to,content_md,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,?,?)`,
+		k.ID, k.AssistantID, s.actorUsername(), k.Name, k.Description, k.AppliesTo, k.ContentMD, k.CreatedAt, k.UpdatedAt)
 	if err != nil {
 		return k, err
 	}
@@ -681,7 +772,8 @@ func (s *Service) CreateSkill(in SkillInput) (model.Skill, error) {
 
 func (s *Service) NewSkillVersion(id string, in SkillInput) (model.Skill, error) {
 	var k model.Skill
-	err := s.DB.QueryRow(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills WHERE id=?`, id).
+	owner := s.actorUsername()
+	err := s.DB.QueryRow(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills WHERE id=? AND owner=?`, id, owner).
 		Scan(&k.ID, &k.AssistantID, &k.Name, &k.Description, &k.AppliesTo, &k.ContentMD, &k.Version, &k.CreatedAt, &k.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return k, errf(http.StatusNotFound, "SKILL_NOT_FOUND", "Skill 不存在")
@@ -709,8 +801,8 @@ func (s *Service) NewSkillVersion(id string, in SkillInput) (model.Skill, error)
 	}
 	k.Version++
 	k.UpdatedAt = nowRFC()
-	_, err = s.DB.Exec(`UPDATE skills SET name=?,description=?,applies_to=?,content_md=?,version=?,updated_at=? WHERE id=?`,
-		k.Name, k.Description, k.AppliesTo, k.ContentMD, k.Version, k.UpdatedAt, k.ID)
+	_, err = s.DB.Exec(`UPDATE skills SET name=?,description=?,applies_to=?,content_md=?,version=?,updated_at=? WHERE id=? AND owner=?`,
+		k.Name, k.Description, k.AppliesTo, k.ContentMD, k.Version, k.UpdatedAt, k.ID, owner)
 	if err != nil {
 		return k, err
 	}

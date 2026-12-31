@@ -177,7 +177,7 @@ export type Skill = {
 };
 export type Assistant = {
   id: string; key: string; kind: string; name: string; bot: string; provider: string; model: string;
-  base_url: string; has_api_key: boolean;
+  base_url: string; api_key?: string; has_api_key: boolean;
   supports_vision: boolean; enabled: boolean; prompt: string; tools: string[]; max_steps: number;
   version: number; updated_at?: string; skills: Skill[];
 };

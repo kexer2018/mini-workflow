@@ -397,7 +397,8 @@ function AssistantConfigModal({
   const [modelsBusy, setModelsBusy] = useState(false);
   const [modelError, setModelError] = useState('');
   const [baseUrl, setBaseUrl] = useState(assistant.base_url || '');
-  const [apiKey, setApiKey] = useState('');
+  const [apiKey, setApiKey] = useState(assistant.api_key || '');
+  const [showKey, setShowKey] = useState(false);
   const [clearKey, setClearKey] = useState(false);
   const [vision, setVision] = useState(assistant.supports_vision);
   const [prompt, setPrompt] = useState(assistant.prompt);
@@ -456,12 +457,11 @@ function AssistantConfigModal({
           supports_vision: vision,
           system_prompt: prompt,
           version: assistant.version,
-          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-          ...(clearKey ? { clear_api_key: true } : {}),
+          ...(apiKey.trim() ? { api_key: apiKey.trim() } : (assistant.has_api_key || clearKey ? { clear_api_key: true } : {})),
         },
         idempotencyKey: uidempotencyKey(),
       });
-      toast.success('助手配置已保存,仅 admin 可修改,新 run 生效');
+      toast.success('助手配置已保存,仅对当前账号生效,新 run 生效');
       await onSaved();
     } catch (err) {
       setError(errorText(err));
@@ -475,102 +475,162 @@ function AssistantConfigModal({
       onClose={onClose}
       onSubmit={submit}
       error={error}
+      className="modal-assistant"
       footer={
         <>
+          <span className="modal-foot-note">仅对当前账号生效，保存后新 run 使用此配置</span>
           <button type="button" className="btn" onClick={onClose}>取消</button>
           <button type="submit" className="btn primary" disabled={busy}>{busy ? '保存中...' : '保存配置'}</button>
         </>
       }
     >
-      <div className="asst-head">
+      <div className="asst-profile">
         <span className={`avatar lg ${AVATAR_BY_KEY[assistant.key] || 'av-req'}`}>{assistant.name.slice(0, 1)}</span>
-        <div><h3>{assistant.name}</h3><div className="muted mono small">@{assistant.bot}</div></div>
-        <Badge color="slate">内置业务账号</Badge>
-      </div>
-      <div className="field">
-        <label>Provider</label>
-        <select
-          value={providerId}
-          onChange={(e) => {
-            const nextId = e.target.value;
-            setProviderId(nextId);
-            setModels(providers.find((p) => p.id === nextId)?.models || []);
-            setModelError('');
-          }}
-        >
-          {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select>
-      </div>
-      <div className="field">
-        <label>Base URL<HelpTip text="每个助手可单独覆盖 Provider 默认地址;自定义 Provider 必填,按 OpenAI 兼容协议调用 /chat/completions" /></label>
-        <input
-          value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
-          placeholder={isCustom ? 'https://your-host/v1' : '留空使用官方地址'}
-          autoComplete="off"
-          spellCheck={false}
-        />
-        {isCustom ? <div className="muted small">自定义 Provider 按 OpenAI 兼容的 <span className="mono">/chat/completions</span> 协议调用。</div> : null}
-      </div>
-      <div className="field">
-        <label>API Key<HelpTip text="每个助手可配置独立 Key;仅保存在本机数据库,接口不会回传明文" /></label>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <input
-            type="password"
-            value={apiKey}
-            onChange={(e) => { setApiKey(e.target.value); if (e.target.value) setClearKey(false); }}
-            placeholder={assistant.has_api_key ? '已保存，留空保持不变' : '输入该助手的 API Key'}
-            autoComplete="new-password"
-          />
-          {assistant.has_api_key && !clearKey ? (
-            <button type="button" className="btn small ghost" onClick={() => { setClearKey(true); setApiKey(''); }}>清除</button>
-          ) : null}
-        </div>
-        {clearKey ? (
-          <div className="muted small">
-            保存后将清除已保存的 API Key。
-            <button type="button" className="link-btn" onClick={() => setClearKey(false)}>撤销</button>
+        <div className="asst-profile-info">
+          <div className="asst-profile-name">
+            <h3>{assistant.name}</h3>
+            <Badge color="slate">内置业务账号</Badge>
           </div>
-        ) : null}
-      </div>
-      <div className="field">
-        <label>Model<HelpTip text="点击右侧刷新按钮从 Provider 的 /models 接口拉取可用模型后选择" /></label>
-        <div className="model-picker">
-          {models.length > 0 ? (
-            <select value={model} onChange={(e) => setModel(e.target.value)}>
-              {model && !models.includes(model) ? <option value={model}>{model}（当前）</option> : null}
-              {!model ? <option value="">请选择模型</option> : null}
-              {models.map((m) => <option key={m} value={m}>{m}</option>)}
-            </select>
-          ) : (
-            <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="输入模型名称，或点击右侧刷新获取" spellCheck={false} />
-          )}
-          <button
-            type="button"
-            className="btn small icon-btn"
-            onClick={refreshModels}
-            disabled={modelsBusy}
-            title="刷新模型列表"
-            aria-label="刷新模型列表"
-          >
-            <Icon name="refresh" />
-          </button>
+          <div className="muted mono small">@{assistant.bot}</div>
         </div>
-        {modelError ? <div className="error-text">{modelError}</div> : null}
+        <span className="asst-scope-pill"><Icon name="key" />个人配置</span>
       </div>
-      <div className="field">
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <input type="checkbox" checked={vision} onChange={(e) => setVision(e.target.checked)} style={{ width: 'auto' }} />
-          支持 vision 图片输入<HelpTip text="开启后助手可接收图片附件(supports_vision)" />
-        </label>
-      </div>
-      <div className="field">
-        <label>System Prompt</label>
-        <textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
-      </div>
-      <div className="field">
-        <label>工具白名单</label>
-        <div className="chips">{assistant.tools.map((t) => <span className="chip mono" key={t}>{t}</span>)}</div>
+      <div className="asst-config">
+        <section className="asst-section">
+          <div className="asst-section-head">
+            <div>
+              <h3>模型接入</h3>
+              <p>选择服务商并配置模型与凭据，刷新按钮可从服务商拉取可用模型。</p>
+            </div>
+            <span className="asst-state">{isCustom ? '自定义 · OpenAI 兼容' : provider?.name || '未选择'}</span>
+          </div>
+          <div className="form-row">
+            <div className="field">
+              <label>Provider</label>
+              <select
+                value={providerId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setProviderId(nextId);
+                  setModels(providers.find((p) => p.id === nextId)?.models || []);
+                  setModelError('');
+                }}
+              >
+                {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </div>
+            <div className="field">
+              <label>Model<HelpTip text="点击右侧刷新按钮从 Provider 的 /models 接口拉取可用模型后选择" /></label>
+              <div className="model-picker">
+                {models.length > 0 ? (
+                  <select value={model} onChange={(e) => setModel(e.target.value)}>
+                    {model && !models.includes(model) ? <option value={model}>{model}（当前）</option> : null}
+                    {!model ? <option value="">请选择模型</option> : null}
+                    {models.map((m) => <option key={m} value={m}>{m}</option>)}
+                  </select>
+                ) : (
+                  <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="输入模型名称，或刷新获取" spellCheck={false} />
+                )}
+                <button
+                  type="button"
+                  className="btn small icon-btn model-refresh"
+                  onClick={refreshModels}
+                  disabled={modelsBusy}
+                  title="刷新模型列表"
+                  aria-label="刷新模型列表"
+                >
+                  <Icon name="refresh" />
+                </button>
+              </div>
+              {modelError ? <div className="error-text">{modelError}</div> : null}
+            </div>
+          </div>
+          <div className="field">
+            <label>Base URL<HelpTip text="每个助手可单独覆盖 Provider 默认地址；自定义 Provider 必填，按 OpenAI 兼容协议调用 /chat/completions" /></label>
+            <input
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder={isCustom ? 'https://your-host/v1' : '留空使用服务商官方地址'}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <div className="field-hint">
+              {isCustom
+                ? <>按 OpenAI 兼容协议调用 <span className="mono">{baseUrl.trim().replace(/\/+$/, '') || 'https://your-host/v1'}/chat/completions</span></>
+                : '留空使用服务商默认地址；也可填写兼容网关地址。'}
+            </div>
+          </div>
+          <div className="field">
+            <div className="field-label-row">
+              <label>API Key<HelpTip text="每个助手可配置独立 Key；仅保存在本机数据库，只对当前账号可见" /></label>
+              {assistant.has_api_key ? (
+                clearKey ? (
+                  <button type="button" className="btn small ghost asst-clear-btn" onClick={() => setClearKey(false)}>
+                    <Icon name="undo" />Undo
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn small ghost asst-clear-btn danger"
+                    onClick={() => { setClearKey(true); setApiKey(''); setShowKey(false); }}
+                  >
+                    <Icon name="trash" />Clear
+                  </button>
+                )
+              ) : null}
+            </div>
+            <div className="secret-input">
+              <input
+                type={showKey ? 'text' : 'password'}
+                value={apiKey}
+                onChange={(e) => { setApiKey(e.target.value); if (e.target.value) setClearKey(false); }}
+                placeholder={clearKey ? '保存后将清除 API Key' : '输入该助手的 API Key'}
+                autoComplete="new-password"
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="secret-eye"
+                onClick={() => setShowKey((v) => !v)}
+                title={showKey ? '隐藏 API Key' : '显示 API Key'}
+                aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}
+              >
+                <Icon name={showKey ? 'eyeOff' : 'eye'} />
+              </button>
+            </div>
+            <div className="field-hint">
+              {clearKey ? '保存后将清除已保存的 API Key。' : '仅当前账号可见；留空保存会清除已保存的 Key。'}
+            </div>
+          </div>
+          <label className="asst-toggle">
+            <input type="checkbox" checked={vision} onChange={(e) => setVision(e.target.checked)} />
+            <span className="asst-toggle-text">
+              <strong>支持 vision 图片输入</strong>
+              <small>开启后助手可接收图片附件（supports_vision）</small>
+            </span>
+          </label>
+        </section>
+        <section className="asst-section">
+          <div className="asst-section-head">
+            <div>
+              <h3>行为配置</h3>
+              <p>定义助手的角色设定与可调用的工具范围。</p>
+            </div>
+          </div>
+          <div className="field">
+            <div className="field-label-row">
+              <label>System Prompt</label>
+              <span className="field-count">{prompt.length.toLocaleString()} / 20,000</span>
+            </div>
+            <textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>工具白名单<HelpTip text="服务端强制，助手只能使用这些工具" /></label>
+            <div className="asst-tools">
+              {assistant.tools.map((t) => <span className="chip mono" key={t}>{t}</span>)}
+            </div>
+          </div>
+        </section>
       </div>
     </Modal>
   );

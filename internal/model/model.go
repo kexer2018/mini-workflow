@@ -584,7 +584,7 @@ type Assistant struct {
 	Provider       string   `json:"provider"`
 	Model          string   `json:"model"`
 	BaseURL        string   `json:"base_url"`
-	APIKey         string   `json:"-"`
+	APIKey         string   `json:"api_key"`
 	HasAPIKey      bool     `json:"has_api_key"`
 	SupportsVision bool     `json:"supports_vision"`
 	Enabled        bool     `json:"enabled"`

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"mini-workflow/internal/model"
 	"mini-workflow/internal/service"
 )
 
@@ -778,7 +777,7 @@ func (s *Server) handleListAssistants(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "providers": s.svc.Providers(), "can_edit": s.svc.Me().Role == model.RoleAdmin})
+	writeJSON(w, 200, map[string]any{"items": items, "providers": s.svc.Providers(), "can_edit": true})
 }
 
 func (s *Server) handlePatchAssistant(w http.ResponseWriter, r *http.Request) {

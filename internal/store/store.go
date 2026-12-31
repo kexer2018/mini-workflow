@@ -151,9 +151,15 @@ func (s *Store) ensureSchema() error {
 			max_steps INTEGER NOT NULL DEFAULT 8, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL,
 			base_url TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS skills(
-			id TEXT PRIMARY KEY, assistant_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+			id TEXT PRIMARY KEY, assistant_id TEXT NOT NULL, owner TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
 			applies_to TEXT NOT NULL, content_md TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1,
 			created_at TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE IF NOT EXISTS assistant_profiles(
+			username TEXT NOT NULL, assistant_id TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+			base_url TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '',
+			supports_vision INTEGER NOT NULL DEFAULT 0, prompt TEXT NOT NULL DEFAULT '',
+			version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL,
+			PRIMARY KEY(username, assistant_id))`,
 		`CREATE TABLE IF NOT EXISTS ssh_keys(
 			id TEXT PRIMARY KEY, title TEXT NOT NULL, public_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
 			gitea_key_id INTEGER NOT NULL, created_at TEXT NOT NULL)`,
@@ -216,6 +222,9 @@ func (s *Store) ensureSchema() error {
 		return err
 	}
 	if err := s.ensureColumn("assistants", "api_key", "api_key TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("skills", "owner", "owner TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	return nil
