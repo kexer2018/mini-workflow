@@ -6,6 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"path"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,12 +57,13 @@ func (s *Service) runEmitSucceeded(run model.Run, extra map[string]any) {
 	s.Wake()
 }
 
+// ---------- decompose ----------
+
 func (s *Service) completeDecompose(run model.Run) error {
 	var reqTitle, reqBody string
 	if err := s.DB.QueryRow(`SELECT title,body_md FROM requirements WHERE id=?`, run.RequirementID).Scan(&reqTitle, &reqBody); err != nil {
 		return err
 	}
-	// 只在用户创建需求时绑定的仓库里匹配;旧需求没有绑定记录时回退到全部仓库。
 	repos, _ := s.requirementRepos(run.RequirementID)
 	if len(repos) == 0 {
 		repos, _ = s.ListRepos("", false, false)
@@ -79,7 +84,25 @@ func (s *Service) completeDecompose(run model.Run) error {
 	payloadTasks := []map[string]any{}
 	created := 0
 	if existing == 0 {
-		drafts := DecomposeDrafts(reqTitle, reqBody, repos, filesByRepo)
+		asst, aerr := s.getAssistant("req")
+		if aerr != nil {
+			return aerr
+		}
+		llm, lerr := s.newLLMClient(asst)
+		var drafts []decomposeDraft
+		if lerr == nil {
+			drafts, lerr = s.llmDecompose(llm, asst, reqTitle, reqBody, repos, filesByRepo)
+			if lerr != nil {
+				return lerr
+			}
+		} else {
+			var ae *APIError
+			if errorsAs(lerr, &ae) && ae.Code == "LLM_NOT_CONFIGURED" {
+				drafts = DecomposeDrafts(reqTitle, reqBody, repos, filesByRepo)
+			} else {
+				return lerr
+			}
+		}
 		repoNames := map[string]string{}
 		for _, r := range repos {
 			repoNames[r.ID] = r.Name
@@ -122,6 +145,253 @@ func (s *Service) completeDecompose(run model.Run) error {
 	return nil
 }
 
+type llmDecomposeResult struct {
+	Tasks []struct {
+		Title   string `json:"title"`
+		Summary string `json:"summary"`
+		RepoID  string `json:"repo_id"`
+		Reason  string `json:"reason"`
+	} `json:"tasks"`
+}
+
+func (s *Service) llmDecompose(llm *llmClient, asst model.Assistant, reqTitle, reqBody string, repos []model.Repository, filesByRepo map[string][]RepoSnapshotFile) ([]decomposeDraft, error) {
+	var b strings.Builder
+	b.WriteString("候选仓库(任务只能分配给这些仓库):\n")
+	for _, r := range repos {
+		b.WriteString(fmt.Sprintf("- repo_id=%s name=%s full_name=%s lang=%s default_branch=%s description=%s\n",
+			r.ID, r.Name, r.FullName, r.Lang, r.DefaultBranch, r.Description))
+		if r.ReadmeSummary != "" {
+			b.WriteString("  readme: " + truncateRunes(r.ReadmeSummary, 300) + "\n")
+		}
+		for _, f := range filesByRepo[r.ID] {
+			line := fmt.Sprintf("  - %s [%s] %s", f.Path, f.Kind, truncateRunes(f.Summary, 160))
+			if len(f.Symbols) > 0 {
+				line += " symbols: " + strings.Join(f.Symbols, ",")
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+	user := fmt.Sprintf("需求标题: %s\n\n需求正文:\n%s\n\n%s", reqTitle, reqBody, b.String())
+	system := s.assistantSystemPrompt(asst, "decompose")
+	system += "\n\n只输出 JSON 对象,不要输出多余文字。格式: {\"tasks\":[{\"title\":\"任务标题\",\"summary\":\"任务说明\",\"repo_id\":\"仓库 repo_id\",\"reason\":\"建议理由\"}]}。最多 8 个任务。"
+	reply, err := llm.complete(system, user)
+	if err != nil {
+		return nil, err
+	}
+	var parsed llmDecomposeResult
+	if err := json.Unmarshal([]byte(extractJSON(reply)), &parsed); err != nil {
+		return nil, errf(http.StatusBadGateway, "LLM_BAD_JSON", "LLM 返回的任务拆解不是合法 JSON: "+err.Error())
+	}
+	repoAlias := map[string]model.Repository{}
+	for _, r := range repos {
+		repoAlias[strings.ToLower(r.ID)] = r
+		repoAlias[strings.ToLower(r.Name)] = r
+		repoAlias[strings.ToLower(r.FullName)] = r
+	}
+	out := []decomposeDraft{}
+	for _, t := range parsed.Tasks {
+		title := strings.TrimSpace(t.Title)
+		summary := strings.TrimSpace(t.Summary)
+		if title == "" || summary == "" {
+			continue
+		}
+		if len([]rune(title)) > 120 {
+			title = string([]rune(title)[:120])
+		}
+		if len([]rune(summary)) > 500 {
+			summary = string([]rune(summary)[:500])
+		}
+		repoID := ""
+		if r, ok := repoAlias[strings.ToLower(strings.TrimSpace(t.RepoID))]; ok {
+			repoID = r.ID
+		}
+		score := 0.5
+		if repoID != "" {
+			score = 0.85
+		}
+		reason := strings.TrimSpace(t.Reason)
+		if reason == "" {
+			reason = "模型建议"
+		}
+		out = append(out, decomposeDraft{Title: title, Summary: summary, RepoID: repoID, Score: score, Reason: reason})
+		if len(out) >= 8 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("LLM 未返回有效的任务拆解结果")
+	}
+	return out, nil
+}
+
+// ---------- repo context helpers for LLM ----------
+
+func (s *Service) branchForRequirementRepo(reqID, repoID, fallback string) string {
+	if reqID != "" {
+		if repos, err := s.requirementRepos(reqID); err == nil {
+			for _, r := range repos {
+				if r.ID == repoID && len(r.BoundBranches) > 0 {
+					return r.BoundBranches[0]
+				}
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "main"
+}
+
+// collectRepoContext fetches a bounded tree listing and relevant file contents
+// from Gitea for LLM prompting.
+func (s *Service) collectRepoContext(c *giteaClient, repo model.Repository, branch, query string, maxFiles, maxBytes int) (treeText, filesText string, err error) {
+	owner, name, err := splitRepoFullName(repo.FullName)
+	if err != nil {
+		return "", "", err
+	}
+	br, err := c.getBranch(owner, name, branch)
+	if err != nil {
+		return "", "", giteaToAPIError(err)
+	}
+	entries, err := c.listTree(owner, name, br.Commit.ID)
+	if err != nil {
+		return "", "", giteaToAPIError(err)
+	}
+	terms := requirementTerms(query)
+	allPaths := make([]string, 0, len(entries))
+	type candidate struct {
+		path  string
+		score int
+	}
+	var cands []candidate
+	for _, e := range entries {
+		if e.Type != "blob" || !isIndexablePath(e.Path) || e.Size > 512<<10 {
+			continue
+		}
+		allPaths = append(allPaths, e.Path)
+		pri := indexFilePriority(e.Path)
+		if pri > 5 {
+			continue
+		}
+		score := (5 - pri) * 10
+		lp := strings.ToLower(e.Path)
+		for _, t := range terms {
+			if strings.Contains(lp, t) {
+				score += 5
+			}
+		}
+		cands = append(cands, candidate{path: e.Path, score: score})
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].score == cands[j].score {
+			return cands[i].path < cands[j].path
+		}
+		return cands[i].score > cands[j].score
+	})
+	if len(allPaths) > 300 {
+		allPaths = allPaths[:300]
+	}
+	treeText = strings.Join(allPaths, "\n")
+	var fb strings.Builder
+	total := 0
+	used := 0
+	for _, cand := range cands {
+		if used >= maxFiles || total >= maxBytes {
+			break
+		}
+		raw, rerr := c.getRawFile(owner, name, br.Commit.ID, cand.path)
+		if rerr != nil || len(raw) == 0 {
+			continue
+		}
+		if len(raw) > 48<<10 {
+			raw = raw[:48<<10]
+		}
+		if total+len(raw) > maxBytes {
+			raw = raw[:maxBytes-total]
+		}
+		fb.WriteString("### " + cand.path + "\n```\n" + string(raw) + "\n```\n\n")
+		total += len(raw)
+		used++
+	}
+	return treeText, fb.String(), nil
+}
+
+type llmFileChange struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+type llmCodeResult struct {
+	Summary string          `json:"summary"`
+	PRBody  string          `json:"pr_body"`
+	Tests   string          `json:"tests"`
+	Changes []llmFileChange `json:"changes"`
+	Deletes []string        `json:"deletes"`
+}
+
+func cleanRepoRelativePath(p string) (string, error) {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	p = strings.TrimPrefix(p, "./")
+	if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "..") {
+		return "", fmt.Errorf("非法文件路径: %q", p)
+	}
+	return p, nil
+}
+
+func applyGiteaChanges(c *giteaClient, owner, repo, branch, message string, res llmCodeResult) (int, error) {
+	if len(res.Changes) > 100 {
+		return 0, fmt.Errorf("模型返回的变更文件过多(%d)", len(res.Changes))
+	}
+	applied := 0
+	for _, ch := range res.Changes {
+		p, err := cleanRepoRelativePath(ch.Path)
+		if err != nil {
+			return applied, err
+		}
+		if len(ch.Content) > 512<<10 {
+			return applied, fmt.Errorf("文件 %s 超过 512KB 上限", p)
+		}
+		sha, exists, err := c.getContent(owner, repo, branch, p)
+		if err != nil {
+			return applied, giteaToAPIError(err)
+		}
+		useSHA := ""
+		if exists {
+			useSHA = sha
+		}
+		if err := c.putFile(owner, repo, branch, p, message, []byte(ch.Content), useSHA); err != nil {
+			return applied, giteaToAPIError(err)
+		}
+		applied++
+	}
+	for _, d := range res.Deletes {
+		p, err := cleanRepoRelativePath(d)
+		if err != nil {
+			return applied, err
+		}
+		sha, exists, err := c.getContent(owner, repo, branch, p)
+		if err != nil {
+			return applied, giteaToAPIError(err)
+		}
+		if !exists {
+			continue
+		}
+		if err := c.deleteFile(owner, repo, branch, p, message, sha); err != nil {
+			return applied, giteaToAPIError(err)
+		}
+		applied++
+	}
+	return applied, nil
+}
+
+func llmCodeSchemaHint() string {
+	return "\n\n你必须只输出 JSON 对象,不要输出多余文字。格式:\n" +
+		`{"summary":"改动摘要","pr_body":"PR 描述(markdown)","tests":"已运行/建议的测试说明","changes":[{"path":"相对路径","content":"完整的文件新内容"}],"deletes":["相对路径"]}` +
+		"\nchanges 中给出文件的完整内容;不要修改二进制文件;最多 20 个文件。"
+}
+
+// ---------- implement ----------
+
 func (s *Service) completeImplement(run model.Run) error {
 	task, err := s.GetTask(run.TaskID)
 	if err != nil {
@@ -131,13 +401,51 @@ func (s *Service) completeImplement(run model.Run) error {
 	if err != nil {
 		return err
 	}
-	files, script := BuildArtifact(repo.ID, task.Title, task.RequirementTitle)
-	prNumber := s.nextCounter("next_pr_number")
-	prID := fmt.Sprintf("pr-%d", prNumber)
-	head := randHex(7)
-	base := randHex(7)
-	branch := fmt.Sprintf("req-%s/task-%s-r%s", shortReq(task.RequirementID), shortID(task.ID), randHex(8))
-	protected := protectedHits(files, repo.ProtectedPaths)
+	c, err := s.giteaForRepo(run.Requester, repo)
+	if err != nil {
+		return err
+	}
+	asst, err := s.getAssistant("dev")
+	if err != nil {
+		return err
+	}
+	llm, err := s.newLLMClient(asst)
+	if err != nil {
+		return err
+	}
+	baseBranch := s.branchForRequirementRepo(task.RequirementID, repo.ID, repo.DefaultBranch)
+	owner, name, err := splitRepoFullName(repo.FullName)
+	if err != nil {
+		return err
+	}
+	var reqTitle, reqBody string
+	_ = s.DB.QueryRow(`SELECT title,body_md FROM requirements WHERE id=?`, task.RequirementID).Scan(&reqTitle, &reqBody)
+	treeText, filesText, err := s.collectRepoContext(c, repo, baseBranch, task.Title+" "+task.Summary, 20, 80<<10)
+	if err != nil {
+		return err
+	}
+	user := fmt.Sprintf("仓库: %s\n基准分支: %s\n\n需求: %s\n%s\n\n任务: %s\n任务说明: %s\n任务正文:\n%s\n\n仓库文件树:\n%s\n\n相关文件内容:\n%s",
+		repo.FullName, baseBranch, reqTitle, truncateRunes(reqBody, 4000), task.Title, task.Summary, task.BodyMD, treeText, filesText)
+	system := s.assistantSystemPrompt(asst, "implement") + llmCodeSchemaHint()
+	reply, err := llm.complete(system, user)
+	if err != nil {
+		return err
+	}
+	var res llmCodeResult
+	if err := json.Unmarshal([]byte(extractJSON(reply)), &res); err != nil {
+		return errf(http.StatusBadGateway, "LLM_BAD_JSON", "LLM 返回的代码变更不是合法 JSON: "+err.Error())
+	}
+	if len(res.Changes) == 0 && len(res.Deletes) == 0 {
+		return fmt.Errorf("模型未返回任何文件变更")
+	}
+	branch := fmt.Sprintf("req-%s/task-%s-%s", shortReq(task.RequirementID), shortID(task.ID), randHex(8))
+	if err := c.createBranch(owner, name, branch, baseBranch); err != nil {
+		return giteaToAPIError(err)
+	}
+	applied, err := applyGiteaChanges(c, owner, name, branch, "feat: "+task.Title, res)
+	if err != nil {
+		return err
+	}
 	issueNo := 0
 	for _, b := range task.Bindings {
 		if b.RepositoryID == repo.ID {
@@ -145,33 +453,40 @@ func (s *Service) completeImplement(run model.Run) error {
 			break
 		}
 	}
-	body := fmt.Sprintf("Closes #%d\n\n%s", issueNo, script.PRBody)
-	now := nowRFC()
-	_, err = s.DB.Exec(`INSERT INTO pull_requests(id,number,repository_id,task_id,title,body_md,head_ref,base_ref,head_sha,base_sha,state,mergeable,source,author_name,author_is_bot,protected_hits,created_at,updated_at,files,script)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		prID, prNumber, repo.ID, task.ID, "feat: "+task.Title, body, branch, repo.DefaultBranch, head, base,
-		model.PRStateOpen, 1, "agent", "bot-dev", 1, jstr(protected), now, now, jstr(files), jstr(script))
-	if err != nil {
-		return err
+	prBody := strings.TrimSpace(res.PRBody)
+	if prBody == "" {
+		prBody = strings.TrimSpace(res.Summary)
 	}
-	s.createChecksForPR(prID, repo, head, prNumber)
-	go s.simulateCI(prID, head, script.CIWillFail, 1100*time.Millisecond)
+	if issueNo > 0 {
+		prBody = fmt.Sprintf("Closes #%d\n\n%s", issueNo, prBody)
+	}
+	gp, err := c.createPull(owner, name, branch, baseBranch, "feat: "+task.Title, prBody)
+	if err != nil {
+		return giteaToAPIError(err)
+	}
+	prID := prIDFor(repo.ID, gp.Number)
+	s.upsertGiteaPR(repo, gp, task.ID, "agent")
+	_, gp, files, serr := s.syncPullFull(c, repo, gp.Number)
+	if serr != nil {
+		return serr
+	}
+	base, _ := s.loadPRBase(prID)
 	payload := map[string]any{
 		"version": 1, "type": "dev_result", "is_fix": false,
-		"summary": script.Summary, "pr_id": prID, "pr_number": prNumber, "repo_name": repo.Name,
-		"branch": branch, "files_count": len(files), "tests": script.Tests, "issue_number": issueNo,
-		"protected_hits": protected,
+		"summary": res.Summary, "pr_id": prID, "pr_number": gp.Number, "repo_name": repo.Name,
+		"branch": branch, "files_count": len(files), "tests": res.Tests, "issue_number": issueNo,
+		"protected_hits": base.ProtectedHits,
 	}
 	if run.PlaceholderCommentID != "" {
 		s.finishComment(run.PlaceholderCommentID, payload)
 		s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "done", "requirement_id": run.RequirementID, "pull_request_id": prID})
 	}
-	s.addSystemComment("pull_request", prID, fmt.Sprintf("开发助手已创建 PR #%d(%s -> %s),分类:agent 实现。", prNumber, branch, repo.DefaultBranch))
-	s.addNotification("run_finished", fmt.Sprintf("开发助手完成实现:%s -> PR #%d", task.Title, prNumber), "/pulls/"+prID)
-	s.Hub.Publish("pull.updated", map[string]any{"pull_request_id": prID, "repository_id": repo.ID, "task_id": task.ID, "state": model.PRStateOpen, "head_sha": head})
+	s.addSystemComment("pull_request", prID, fmt.Sprintf("开发助手已在 Gitea 创建 PR #%d(%s -> %s),变更 %d 个文件。", gp.Number, branch, baseBranch, applied))
+	s.addNotification("run_finished", fmt.Sprintf("开发助手完成实现:%s -> PR #%d", task.Title, gp.Number), "/pulls/"+prID)
+	s.Hub.Publish("pull.updated", map[string]any{"pull_request_id": prID, "repository_id": repo.ID, "task_id": task.ID, "state": model.PRStateOpen, "head_sha": gp.Head.SHA})
 	s.Hub.Publish("task.updated", map[string]any{"task_id": task.ID, "requirement_id": task.RequirementID, "action": "pr_created"})
 	s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": task.RequirementID})
-	s.audit("pull_request.create", "pull_request", prID, map[string]any{"source": "agent", "run_id": run.ID})
+	s.audit("pull_request.create", "pull_request", prID, map[string]any{"source": "agent", "run_id": run.ID, "gitea_pr": gp.Number})
 	s.runEmitSucceeded(run, map[string]any{"pull_request_id": prID})
 	return nil
 }
@@ -180,138 +495,136 @@ func shortReq(id string) string {
 	return strings.TrimPrefix(id, "req-")
 }
 
-func (s *Service) createChecksForPR(prID string, repo model.Repository, head string, prNumber int) {
-	now := nowRFC()
-	for i, name := range repo.RequiredChecks {
-		id := s.nextID("chk")
-		_, _ = s.DB.Exec(`INSERT INTO check_runs(id,pr_id,name,head_sha,status,conclusion,external_id,run_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,?,?)`,
-			id, prID, name, head, "in_progress", "", fmt.Sprintf("run-%d-%d", 100+prNumber, i+1), now, now)
-		s.Hub.Publish("check.updated", map[string]any{"check_id": id, "pull_request_id": prID, "head_sha": head, "status": "in_progress"})
-	}
-	if len(repo.RequiredChecks) == 0 {
-		s.addSystemComment("pull_request", prID, "CI:该仓库未配置 required checks,跳过门禁检查。")
-	}
+// ---------- review ----------
+
+type llmFinding struct {
+	File       string `json:"file"`
+	LineStart  int    `json:"line_start"`
+	LineEnd    int    `json:"line_end"`
+	Severity   string `json:"severity"`
+	Body       string `json:"body"`
+	Suggestion string `json:"suggestion"`
 }
 
-func (s *Service) simulateCI(prID, head string, fail bool, delay time.Duration) {
-	if delay <= 0 {
-		delay = 900 * time.Millisecond
-	}
-	time.Sleep(delay)
-	var state string
-	if err := s.DB.QueryRow(`SELECT state FROM pull_requests WHERE id=?`, prID).Scan(&state); err != nil || state != model.PRStateOpen {
-		return
-	}
-	var number int
-	var repoID string
-	_ = s.DB.QueryRow(`SELECT number,repository_id FROM pull_requests WHERE id=?`, prID).Scan(&number, &repoID)
-	repoName := repoID
-	_ = s.DB.QueryRow(`SELECT name FROM repositories WHERE id=?`, repoID).Scan(&repoName)
-	rows, err := s.DB.Query(`SELECT id,name FROM check_runs WHERE pr_id=? AND head_sha=? AND status IN ('in_progress','queued')`, prID, head)
-	if err != nil {
-		return
-	}
-	type ck struct{ id, name string }
-	var checks []ck
-	for rows.Next() {
-		var c ck
-		if rows.Scan(&c.id, &c.name) == nil {
-			checks = append(checks, c)
-		}
-	}
-	rows.Close()
-	if len(checks) == 0 {
-		return
-	}
-	parts := []string{}
-	failed := []string{}
-	for _, c := range checks {
-		conclusion := "success"
-		if fail && c.name == "unit-test" {
-			conclusion = "failure"
-			failed = append(failed, c.name)
-		}
-		_, _ = s.DB.Exec(`UPDATE check_runs SET status='completed', conclusion=?, updated_at=? WHERE id=?`, conclusion, nowRFC(), c.id)
-		s.Hub.Publish("check.updated", map[string]any{"check_id": c.id, "pull_request_id": prID, "head_sha": head, "status": "completed", "conclusion": conclusion})
-		if conclusion == "success" {
-			parts = append(parts, c.name+" 成功")
-		} else {
-			parts = append(parts, c.name+" 失败")
-		}
-	}
-	s.Hub.Publish("pull.updated", map[string]any{"pull_request_id": prID, "head_sha": head, "checks_completed": true})
-	if len(failed) > 0 {
-		s.addSystemComment("pull_request", prID, fmt.Sprintf("CI 运行完成:%s(run #%d)", strings.Join(parts, " / "), 100+number))
-		s.addNotification("ci_result", fmt.Sprintf("CI 失败:%s #%d · %s 未通过", repoName, number, strings.Join(failed, ", ")), "/pulls/"+prID)
-	} else {
-		s.addSystemComment("pull_request", prID, fmt.Sprintf("CI 运行完成:全部检查通过 %s(run #%d)", strings.Join(parts, " / "), 100+number))
-	}
+type llmReviewResult struct {
+	Verdict  string       `json:"verdict"`
+	Summary  string       `json:"summary"`
+	Findings []llmFinding `json:"findings"`
 }
 
 func (s *Service) completeReview(run model.Run) error {
-	var number int
-	var repoID, taskID, head string
-	var filesJSON, scriptJSON string
-	err := s.DB.QueryRow(`SELECT number,repository_id,task_id,head_sha,files,script FROM pull_requests WHERE id=?`, run.PullRequestID).Scan(&number, &repoID, &taskID, &head, &filesJSON, &scriptJSON)
-	if err == sql.ErrNoRows {
-		return fmt.Errorf("PR 不存在")
-	}
+	base, err := s.loadPRBase(run.PullRequestID)
 	if err != nil {
 		return err
 	}
-	var script PRScript
-	_ = json.Unmarshal([]byte(scriptJSON), &script)
-	rv := script.Review
-	if rv.Verdict == "" {
-		rv = ReviewScript{Verdict: model.ReviewApproved, Summary: "未发现阻断问题。", Findings: []ScriptFinding{}}
+	repo, err := s.getRepo(base.RepositoryID)
+	if err != nil {
+		return err
 	}
-	// normalize verdict for review_result
-	verdict := rv.Verdict
-	if verdict == "" {
+	c, err := s.giteaForRepo(run.Requester, repo)
+	if err != nil {
+		return err
+	}
+	_, gp, files, err := s.syncPullFull(c, repo, base.Number)
+	if err != nil {
+		return err
+	}
+	asst, err := s.getAssistant("review")
+	if err != nil {
+		return err
+	}
+	llm, err := s.newLLMClient(asst)
+	if err != nil {
+		return err
+	}
+	owner, name, err := splitRepoFullName(repo.FullName)
+	if err != nil {
+		return err
+	}
+	diffBytes, derr := c.getPullDiff(owner, name, base.Number)
+	if derr != nil {
+		return giteaToAPIError(derr)
+	}
+	diffText := string(diffBytes)
+	if len(diffText) > 80<<10 {
+		diffText = diffText[:80<<10] + "\n... (diff 已截断)"
+	}
+	changed := make([]string, 0, len(files))
+	for _, f := range files {
+		changed = append(changed, f.Path)
+	}
+	user := fmt.Sprintf("仓库: %s\nPR #%d: %s\nPR 描述:\n%s\n\n变更文件:\n%s\n\nUnified Diff:\n```diff\n%s\n```",
+		repo.FullName, base.Number, gp.Title, gp.Body, strings.Join(changed, "\n"), diffText)
+	system := s.assistantSystemPrompt(asst, "review")
+	system += "\n\n只输出 JSON 对象,不要输出多余文字。格式: {\"verdict\":\"approved|changes_requested\",\"summary\":\"评审摘要\",\"findings\":[{\"file\":\"变更文件路径\",\"line_start\":1,\"line_end\":1,\"severity\":\"blocker|major|minor|nit\",\"body\":\"问题描述\",\"suggestion\":\"修复建议\"}]}。file 必须是变更文件之一。"
+	reply, err := llm.complete(system, user)
+	if err != nil {
+		return err
+	}
+	var rv llmReviewResult
+	if err := json.Unmarshal([]byte(extractJSON(reply)), &rv); err != nil {
+		return errf(http.StatusBadGateway, "LLM_BAD_JSON", "LLM 返回的评审结果不是合法 JSON: "+err.Error())
+	}
+	changedSet := map[string]bool{}
+	for _, f := range files {
+		changedSet[f.Path] = true
+	}
+	verdict := strings.ToLower(strings.TrimSpace(rv.Verdict))
+	if verdict != model.ReviewApproved && verdict != model.ReviewChangesRequested {
 		verdict = model.ReviewApproved
 	}
 	reviewID := fmt.Sprintf("rr-%d", s.nextCounter("next_review_number"))
 	now := nowRFC()
-	_, err = s.DB.Exec(`INSERT INTO review_results(id,pr_id,run_id,head_sha,verdict,chunked,skipped_files,summary_md,created_at) VALUES(?,?,?,?,?,0,'[]',?,?)`,
-		reviewID, run.PullRequestID, run.ID, head, verdict, rv.Summary, now)
-	if err != nil {
+	head := gp.Head.SHA
+	if _, err := s.DB.Exec(`INSERT INTO review_results(id,pr_id,run_id,head_sha,verdict,chunked,skipped_files,summary_md,created_at) VALUES(?,?,?,?,?,0,'[]',?,?)`,
+		reviewID, run.PullRequestID, run.ID, head, verdict, rv.Summary, now); err != nil {
 		return err
 	}
 	counts := map[string]int{"blocker": 0, "major": 0, "minor": 0, "nit": 0}
-	for i, f := range rv.Findings {
-		fid := s.nextID("f")
-		lineEnd := f.LineEnd
-		if lineEnd == 0 {
-			lineEnd = f.LineStart
+	idx := 0
+	for _, f := range rv.Findings {
+		if !changedSet[f.File] {
+			continue
 		}
-		_, err = s.DB.Exec(`INSERT INTO findings(id,pr_id,review_result_id,severity,file_path,line_start,line_end,body_md,suggestion,status,src_index,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			fid, run.PullRequestID, reviewID, f.Severity, f.File, f.LineStart, lineEnd, f.Body, f.Suggestion, model.FindingOpen, i, now, now)
-		if err != nil {
+		sev := strings.ToLower(strings.TrimSpace(f.Severity))
+		if _, ok := counts[sev]; !ok {
+			sev = "minor"
+		}
+		lineStart := f.LineStart
+		if lineStart <= 0 {
+			lineStart = 1
+		}
+		lineEnd := f.LineEnd
+		if lineEnd < lineStart {
+			lineEnd = lineStart
+		}
+		fid := s.nextID("f")
+		if _, err := s.DB.Exec(`INSERT INTO findings(id,pr_id,review_result_id,severity,file_path,line_start,line_end,body_md,suggestion,status,src_index,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			fid, run.PullRequestID, reviewID, sev, f.File, lineStart, lineEnd, f.Body, f.Suggestion, model.FindingOpen, idx, now, now); err != nil {
 			return err
 		}
-		counts[f.Severity]++
+		idx++
+		counts[sev]++
 		s.Hub.Publish("finding.updated", map[string]any{"finding_id": fid, "pr_id": run.PullRequestID, "status": model.FindingOpen})
 	}
-	fileCount := 0
-	var files []model.DiffFile
-	if json.Unmarshal([]byte(filesJSON), &files) == nil {
-		fileCount = len(files)
+	if counts["blocker"] > 0 || counts["major"] > 0 {
+		verdict = model.ReviewChangesRequested
+		_, _ = s.DB.Exec(`UPDATE review_results SET verdict=? WHERE id=?`, verdict, reviewID)
 	}
 	payload := map[string]any{
 		"version": 1, "type": "review", "review_id": reviewID, "verdict": verdict,
-		"counts": counts, "summary": rv.Summary, "head_sha": head, "files_count": fileCount,
+		"counts": counts, "summary": rv.Summary, "head_sha": head, "files_count": len(files),
 		"chunked": false, "skipped_files": []string{}, "review_run": run.ID,
 	}
 	if run.PlaceholderCommentID != "" {
 		s.finishComment(run.PlaceholderCommentID, payload)
 		s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "done", "pull_request_id": run.PullRequestID})
 	}
-	repoName := repoID
-	_ = s.DB.QueryRow(`SELECT name FROM repositories WHERE id=?`, repoID).Scan(&repoName)
+	repoName := repo.Name
 	if counts["blocker"] > 0 {
-		s.addNotification("review_blocker", fmt.Sprintf("评审完成:%s #%d 有 %d 个 blocker", repoName, number, counts["blocker"]), "/pulls/"+run.PullRequestID)
+		s.addNotification("review_blocker", fmt.Sprintf("评审完成:%s #%d 有 %d 个 blocker", repoName, base.Number, counts["blocker"]), "/pulls/"+run.PullRequestID)
 	} else {
-		s.addNotification("run_finished", fmt.Sprintf("评审完成:%s #%d 评审通过", repoName, number), "/pulls/"+run.PullRequestID)
+		s.addNotification("run_finished", fmt.Sprintf("评审完成:%s #%d %s", repoName, base.Number, verdict), "/pulls/"+run.PullRequestID)
 	}
 	s.Hub.Publish("pull.updated", map[string]any{"pull_request_id": run.PullRequestID, "head_sha": head, "review_id": reviewID, "verdict": verdict})
 	s.audit("review.complete", "pull_request", run.PullRequestID, map[string]any{"review_id": reviewID, "verdict": verdict})
@@ -319,173 +632,243 @@ func (s *Service) completeReview(run model.Run) error {
 	return nil
 }
 
+// ---------- diagnose ----------
+
+type llmDiagnoseResult struct {
+	Summary     string   `json:"summary"`
+	RootCause   string   `json:"root_cause"`
+	Evidence    []string `json:"evidence"`
+	Suggestions []string `json:"suggestions"`
+}
+
 func (s *Service) completeDiagnose(run model.Run) error {
-	var number int
-	var repoID string
-	if err := s.DB.QueryRow(`SELECT number,repository_id FROM pull_requests WHERE id=?`, run.PullRequestID).Scan(&number, &repoID); err != nil {
+	base, err := s.loadPRBase(run.PullRequestID)
+	if err != nil {
 		return err
 	}
-	repoName := repoID
-	_ = s.DB.QueryRow(`SELECT name FROM repositories WHERE id=?`, repoID).Scan(&repoName)
-	var checkName, conclusion string
-	err := s.DB.QueryRow(`SELECT name,conclusion FROM check_runs WHERE pr_id=? AND status='completed' AND conclusion!='success' ORDER BY rowid DESC LIMIT 1`, run.PullRequestID).Scan(&checkName, &conclusion)
-	check := "无失败检查"
-	summary := "当前没有失败的 CI 检查;若存在偶发失败,请人工确认后重跑。"
-	rootCause := "未发现失败 job;无需修复。"
-	evidence := []string{}
-	suggestions := []string{"等待 CI 完成或刷新检查状态", "若确有失败,请人类点击重跑或修复代码"}
-	if err == nil {
-		check = checkName
-		summary = "失败与代码逻辑无关:测试依赖下载阶段被缓存代理重置连接。"
-		rootCause = "`go test` 在拉取依赖时连接缓存代理被重置(dial tcp 10.0.8.21:8081: connection reset by peer),测试进程以退出码 1 中断。"
-		evidence = []string{
-			"GOPROXY=http://proxy.wb:8081(容器 egress 唯一出口)",
-			"12:04:17 dial tcp 10.0.8.21:8081: connection reset by peer",
-			"go test ./..." + checkName + ": exit status 1",
-		}
-		suggestions = []string{
-			"由人类点击「人工重跑」重跑失败检查(该失败与代码无关,重跑预期通过)",
-			"若连续失败:检查 runner 到缓存代理的连通性与代理并发容量",
-			"运维助手没有 rerun 工具,重跑必须由人类触发并写审计",
+	repo, err := s.getRepo(base.RepositoryID)
+	if err != nil {
+		return err
+	}
+	c, err := s.giteaForRepo(run.Requester, repo)
+	if err != nil {
+		return err
+	}
+	owner, name, err := splitRepoFullName(repo.FullName)
+	if err != nil {
+		return err
+	}
+	gp, err := c.getPull(owner, name, base.Number)
+	if err != nil {
+		return giteaToAPIError(err)
+	}
+	head := gp.Head.SHA
+	checks := s.giteaChecks(c, repo, head)
+	type failedCheck struct {
+		Name        string
+		Description string
+		URL         string
+	}
+	var failed []failedCheck
+	allNames := []string{}
+	for _, ck := range checks {
+		allNames = append(allNames, ck.Name+"="+ck.Conclusion)
+		if ck.Status == "completed" && ck.Conclusion != "success" && ck.Conclusion != "neutral" {
+			failed = append(failed, failedCheck{Name: ck.Name, URL: ck.URL})
 		}
 	}
-	payload := map[string]any{
-		"version": 1, "type": "diagnose", "check": check, "run_id": fmt.Sprintf("run #%d", 100+number),
-		"summary": summary, "root_cause": rootCause, "evidence": evidence, "suggestions": suggestions,
+	var payload map[string]any
+	if len(failed) == 0 {
+		evidence := []string{"commit " + head}
+		if len(allNames) == 0 {
+			evidence = append(evidence, "Gitea 未上报任何 commit status")
+		} else {
+			evidence = append(evidence, "commit statuses: "+strings.Join(allNames, ", "))
+		}
+		payload = map[string]any{
+			"version": 1, "type": "diagnose", "check": "无失败检查", "run_id": "gitea-commit " + shortSHA(head),
+			"summary":    "当前 head 没有失败的 Gitea commit status 检查。",
+			"root_cause": "未发现失败检查。",
+			"evidence":   evidence,
+			"suggestions": []string{
+				"若 CI 尚未触发,请在 Gitea 中确认工作流是否已运行",
+				"检查完成后在 PR 页面点击刷新",
+			},
+		}
+	} else {
+		asst, aerr := s.getAssistant("ops")
+		if aerr != nil {
+			return aerr
+		}
+		llm, lerr := s.newLLMClient(asst)
+		if lerr != nil {
+			return lerr
+		}
+		diffBytes, _ := c.getPullDiff(owner, name, base.Number)
+		diffText := string(diffBytes)
+		if len(diffText) > 40<<10 {
+			diffText = diffText[:40<<10] + "\n... (diff 已截断)"
+		}
+		names := []string{}
+		for _, f := range failed {
+			names = append(names, f.Name)
+		}
+		user := fmt.Sprintf("仓库: %s\nPR #%d: %s\nhead_sha: %s\n失败检查: %s\n全部检查: %s\n\nPR Diff:\n```diff\n%s\n```",
+			repo.FullName, base.Number, gp.Title, head, strings.Join(names, ", "), strings.Join(allNames, ", "), diffText)
+		system := s.assistantSystemPrompt(asst, "diagnose")
+		system += "\n\n只输出 JSON 对象: {\"summary\":\"诊断摘要\",\"root_cause\":\"根因\",\"evidence\":[\"...\"],\"suggestions\":[\"...\"]}"
+		reply, lerr := llm.complete(system, user)
+		if lerr != nil {
+			return lerr
+		}
+		var dr llmDiagnoseResult
+		if err := json.Unmarshal([]byte(extractJSON(reply)), &dr); err != nil {
+			return errf(http.StatusBadGateway, "LLM_BAD_JSON", "LLM 返回的诊断结果不是合法 JSON: "+err.Error())
+		}
+		if dr.Evidence == nil {
+			dr.Evidence = []string{}
+		}
+		if dr.Suggestions == nil {
+			dr.Suggestions = []string{}
+		}
+		payload = map[string]any{
+			"version": 1, "type": "diagnose", "check": strings.Join(names, ", "), "run_id": "gitea-commit " + shortSHA(head),
+			"summary": dr.Summary, "root_cause": dr.RootCause, "evidence": dr.Evidence, "suggestions": dr.Suggestions,
+		}
 	}
 	if run.PlaceholderCommentID != "" {
 		s.finishComment(run.PlaceholderCommentID, payload)
 		s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "done", "pull_request_id": run.PullRequestID})
 	}
-	s.addNotification("run_finished", fmt.Sprintf("运维助手完成 CI 诊断:%s #%d", repoName, number), "/pulls/"+run.PullRequestID)
+	s.addNotification("run_finished", fmt.Sprintf("运维助手完成 CI 诊断:%s #%d", repo.Name, base.Number), "/pulls/"+run.PullRequestID)
 	s.Hub.Publish("pull.updated", map[string]any{"pull_request_id": run.PullRequestID})
 	s.runEmitSucceeded(run, nil)
 	return nil
 }
 
+// ---------- fix findings ----------
+
 func (s *Service) completeFixFindings(run model.Run) error {
-	var number int
-	var repoID, taskID, head, baseRef, filesJSON, scriptJSON, state string
-	err := s.DB.QueryRow(`SELECT number,repository_id,task_id,head_sha,base_ref,files,script,state FROM pull_requests WHERE id=?`, run.PullRequestID).Scan(&number, &repoID, &taskID, &head, &baseRef, &filesJSON, &scriptJSON, &state)
-	if err == sql.ErrNoRows {
-		return fmt.Errorf("PR 不存在")
-	}
+	base, err := s.loadPRBase(run.PullRequestID)
 	if err != nil {
 		return err
 	}
-	if state != model.PRStateOpen {
+	if base.State != model.PRStateOpen {
 		return fmt.Errorf("PR 已关闭,无法追加修复提交")
 	}
-	var files []model.DiffFile
-	_ = json.Unmarshal([]byte(filesJSON), &files)
-	var script PRScript
-	_ = json.Unmarshal([]byte(scriptJSON), &script)
-	// load fixing findings
-	rows, err := s.DB.Query(`SELECT id,severity,file_path,line_start,line_end,src_index FROM findings WHERE fix_run_id=? AND status=? ORDER BY rowid`, run.ID, model.FindingFixing)
+	repo, err := s.getRepo(base.RepositoryID)
+	if err != nil {
+		return err
+	}
+	c, err := s.giteaForRepo(run.Requester, repo)
+	if err != nil {
+		return err
+	}
+	owner, name, err := splitRepoFullName(repo.FullName)
+	if err != nil {
+		return err
+	}
+	asst, err := s.getAssistant("dev")
+	if err != nil {
+		return err
+	}
+	llm, err := s.newLLMClient(asst)
+	if err != nil {
+		return err
+	}
+	rows, err := s.DB.Query(`SELECT id,severity,file_path,line_start,line_end,body_md,suggestion FROM findings WHERE fix_run_id=? AND status=? ORDER BY rowid`, run.ID, model.FindingFixing)
 	if err != nil {
 		return err
 	}
 	type fixF struct {
-		id, severity, file string
-		lineStart, lineEnd int
-		srcIndex           int
+		id, severity, file, body, suggestion string
+		lineStart, lineEnd                   int
 	}
 	var selected []fixF
-	srcIdx := map[int]bool{}
+	fileSet := map[string]bool{}
 	for rows.Next() {
 		var f fixF
-		if rows.Scan(&f.id, &f.severity, &f.file, &f.lineStart, &f.lineEnd, &f.srcIndex) == nil {
+		if rows.Scan(&f.id, &f.severity, &f.file, &f.lineStart, &f.lineEnd, &f.body, &f.suggestion) == nil {
 			selected = append(selected, f)
-			srcIdx[f.srcIndex] = true
+			fileSet[f.file] = true
 		}
 	}
 	rows.Close()
 	if len(selected) == 0 {
 		return fmt.Errorf("没有处于 fixing 状态的审查意见")
 	}
-	newHead := randHex(7)
-	// append fix marker lines to touched files (mock patch)
-	touched := map[string]bool{}
+	var findingsText strings.Builder
 	for _, f := range selected {
-		if touched[f.file] {
+		findingsText.WriteString(fmt.Sprintf("- [%s] %s:%d-%d %s\n  建议: %s\n", f.severity, f.file, f.lineStart, f.lineEnd, f.body, f.suggestion))
+	}
+	var filesText strings.Builder
+	for fp := range fileSet {
+		raw, rerr := c.getRawFile(owner, name, base.HeadRef, fp)
+		if rerr != nil {
 			continue
 		}
-		touched[f.file] = true
-		for i := range files {
-			if files[i].Path != f.file {
-				continue
-			}
-			maxN := 0
-			for _, l := range files[i].Lines {
-				if l.N != nil && *l.N > maxN {
-					maxN = *l.N
-				}
-			}
-			n := maxN + 1
-			files[i].Lines = append(files[i].Lines, model.DiffLine{T: "add", N: &n, X: fmt.Sprintf("// wb-fix: apply accepted review suggestion at %s:%d (%s)", f.file, f.lineStart, f.id)})
-			files[i].Additions++
+		if len(raw) > 64<<10 {
+			raw = raw[:64<<10]
 		}
+		filesText.WriteString("### " + fp + "\n```\n" + string(raw) + "\n```\n\n")
 	}
-	remaining := []ScriptFinding{}
-	remainingCounts := map[string]int{"blocker": 0, "major": 0, "minor": 0, "nit": 0}
-	for i, sf := range script.Review.Findings {
-		if srcIdx[i] {
-			continue
-		}
-		remaining = append(remaining, sf)
-		remainingCounts[sf.Severity]++
-	}
-	verdict := model.ReviewChangesRequested
-	if remainingCounts["blocker"] == 0 {
-		verdict = model.ReviewApproved
-	}
-	summary := "已按接受建议修复;未发现 blocker"
-	if len(remaining) > 0 {
-		summary = fmt.Sprintf("已按接受建议修复;未发现 blocker,仍有 %d 条非阻断建议。", len(remaining))
-	} else {
-		summary = "已按接受建议修复全部问题;未发现剩余问题。"
-	}
-	script.Review = ReviewScript{Verdict: verdict, Summary: summary, Findings: remaining}
-	script.CIWillFail = false
-	script.Tests = "go test ./... 通过(沙箱内)"
-	var repo model.Repository
-	repo, _ = s.getRepo(repoID)
-	protected := protectedHits(files, repo.ProtectedPaths)
-	now := nowRFC()
-	_, err = s.DB.Exec(`UPDATE pull_requests SET head_sha=?, files=?, script=?, protected_hits=?, updated_at=? WHERE id=?`,
-		newHead, jstr(files), jstr(script), jstr(protected), now, run.PullRequestID)
+	user := fmt.Sprintf("仓库: %s\nPR #%d 当前分支: %s\n\n需要修复的审查意见:\n%s\n当前文件内容:\n%s",
+		repo.FullName, base.Number, base.HeadRef, findingsText.String(), filesText.String())
+	system := s.assistantSystemPrompt(asst, "implement") + llmCodeSchemaHint()
+	reply, err := llm.complete(system, user)
 	if err != nil {
 		return err
 	}
+	var res llmCodeResult
+	if err := json.Unmarshal([]byte(extractJSON(reply)), &res); err != nil {
+		return errf(http.StatusBadGateway, "LLM_BAD_JSON", "LLM 返回的修复变更不是合法 JSON: "+err.Error())
+	}
+	if len(res.Changes) == 0 && len(res.Deletes) == 0 {
+		return fmt.Errorf("模型未返回任何修复变更")
+	}
+	applied, err := applyGiteaChanges(c, owner, name, base.HeadRef, "fix: apply accepted review suggestions", res)
+	if err != nil {
+		return err
+	}
+	gp, err := c.getPull(owner, name, base.Number)
+	if err != nil {
+		return giteaToAPIError(err)
+	}
+	newHead := gp.Head.SHA
+	now := nowRFC()
 	for _, f := range selected {
 		_, _ = s.DB.Exec(`UPDATE findings SET status=?, fixed_commit_sha=?, accepted_by=?, accepted_at=?, resolved_by=?, resolved_at=?, updated_at=? WHERE id=?`,
 			model.FindingAccepted, newHead, s.actorUsername(), now, s.actorUsername(), now, now, f.id)
 		s.Hub.Publish("finding.updated", map[string]any{"finding_id": f.id, "pr_id": run.PullRequestID, "status": model.FindingAccepted})
 	}
-	// new checks for new head, CI passes after fix
-	s.createChecksForPR(run.PullRequestID, repo, newHead, number)
-	go s.simulateCI(run.PullRequestID, newHead, false, 1000*time.Millisecond)
-	branch := ""
-	_ = s.DB.QueryRow(`SELECT head_ref FROM pull_requests WHERE id=?`, run.PullRequestID).Scan(&branch)
+	_, gp, files, serr := s.syncPullFull(c, repo, base.Number)
+	if serr != nil {
+		return serr
+	}
+	loaded, _ := s.loadPRBase(run.PullRequestID)
 	payload := map[string]any{
 		"version": 1, "type": "dev_result", "is_fix": true,
-		"summary": fmt.Sprintf("已按 %d 项审查建议应用修改,并在当前 PR 分支追加提交 %s(未新建 PR)。", len(selected), newHead),
-		"pr_id":   run.PullRequestID, "pr_number": number, "repo_name": repo.Name, "branch": branch,
-		"files_count": len(files), "tests": script.Tests, "fixed_findings": len(selected), "issue_number": nil,
-		"protected_hits": protected,
+		"summary": fmt.Sprintf("已按 %d 项审查建议在 Gitea 追加提交 %s(未新建 PR)。", len(selected), shortSHA(newHead)),
+		"pr_id":   run.PullRequestID, "pr_number": gp.Number, "repo_name": repo.Name, "branch": base.HeadRef,
+		"files_count": len(files), "tests": res.Tests, "fixed_findings": len(selected), "applied": applied,
+		"issue_number": nil, "protected_hits": loaded.ProtectedHits,
 	}
 	if run.PlaceholderCommentID != "" {
 		s.finishComment(run.PlaceholderCommentID, payload)
 		s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "done", "pull_request_id": run.PullRequestID})
 	}
-	s.addSystemComment("pull_request", run.PullRequestID, fmt.Sprintf("开发助手已按审查建议推送修复提交 fix commit %s(基于 %s,追加到当前 PR 分支,未新建 PR);旧评审已过期,请手动唤起评审助手重新评审", newHead, head))
-	s.addNotification("run_finished", fmt.Sprintf("修复提交已推送:%s #%d · 请手动重新评审", repo.Name, number), "/pulls/"+run.PullRequestID)
-	s.Hub.Publish("pull.updated", map[string]any{"pull_request_id": run.PullRequestID, "head_sha": newHead, "repository_id": repoID, "task_id": taskID})
-	if taskID != "" {
-		s.Hub.Publish("task.updated", map[string]any{"task_id": taskID, "action": "fix_pushed"})
-	}
-	s.audit("fix_findings.complete", "pull_request", run.PullRequestID, map[string]any{"new_head": newHead, "findings": len(selected)})
-	_ = baseRef
-	s.runEmitSucceeded(run, map[string]any{"pull_request_id": run.PullRequestID, "new_head_sha": newHead})
+	s.addNotification("run_finished", fmt.Sprintf("开发助手已修复 %d 项审查建议:%s #%d", len(selected), repo.Name, base.Number), "/pulls/"+run.PullRequestID)
+	s.Hub.Publish("pull.updated", map[string]any{"pull_request_id": run.PullRequestID, "head_sha": newHead})
+	s.Hub.Publish("finding.updated", map[string]any{"pr_id": run.PullRequestID})
+	s.audit("fix_findings.complete", "pull_request", run.PullRequestID, map[string]any{"run_id": run.ID, "head_sha": newHead, "findings": len(selected)})
+	s.runEmitSucceeded(run, nil)
 	return nil
 }
+
+// keep imports used while file evolves
+var (
+	_ = sql.ErrNoRows
+	_ = path.Clean
+	_ = strconv.Itoa
+	_ = time.Second
+)

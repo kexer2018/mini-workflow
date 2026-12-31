@@ -137,8 +137,8 @@ export type Repository = {
   id: string; name: string; full_name: string; lang: string; description: string; default_branch: string;
   tags?: string[]; readme_summary?: string; top_files?: string[]; bound_branches?: string[];
   required_checks: string[]; protected_paths: string[]; allow_partial_review: boolean;
-  protected_ack_min_role: string; branches?: string[]; ssh_url: string; clone_command?: string;
-  prs?: PRListRef[];
+  protected_ack_min_role: string; branches?: string[]; ssh_url: string; clone_url?: string; clone_command?: string;
+  prs?: PRListRef[]; created_at?: string; updated_at?: string;
 };
 export type DiffLine = { t: 'ctx' | 'add' | 'del' | string; o: number | null; n: number | null; x: string };
 export type DiffFile = { path: string; status: string; additions: number; deletions: number; binary: boolean; lines: DiffLine[] };
@@ -177,6 +177,7 @@ export type Skill = {
 };
 export type Assistant = {
   id: string; key: string; kind: string; name: string; bot: string; provider: string; model: string;
+  base_url: string; has_api_key: boolean;
   supports_vision: boolean; enabled: boolean; prompt: string; tools: string[]; max_steps: number;
   version: number; updated_at?: string; skills: Skill[];
 };

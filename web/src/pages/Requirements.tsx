@@ -278,14 +278,6 @@ function RequirementFormModal({
     addFiles(added);
     toast.info(`已添加粘贴图片(${added.length} 张)`);
   };
-  const addMockImage = () => {
-    const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-    setFiles((prev) => {
-      const n = prev.filter((f) => f.name.startsWith('截图-')).length + 1;
-      return [...prev, new File([bytes], `截图-${n}.png`, { type: 'image/png' })];
-    });
-    toast.info('已添加模拟图片(粘贴)');
-  };
   const submit = async () => {
     if (!title.trim()) {
       setError('请填写需求标题');
@@ -357,7 +349,7 @@ function RequirementFormModal({
               </span>
             );
           })}
-          <button type="button" className="btn small" onClick={() => setAssocOpen(true)}>添加关联项</button>
+          <button type="button" className="btn small" onClick={() => setAssocOpen(true)}>选择仓库与分支</button>
         </div>
       </div>
       <div className="field">
@@ -368,7 +360,6 @@ function RequirementFormModal({
         <label>附件与图片<HelpTip text="支持 .md / .pdf / .docx / png / jpg,单个文件不超过 20MB" /></label>
         <div className="att-inputs">
           <button type="button" className="btn small" onClick={() => fileRef.current?.click()}>上传文档 / 图片</button>
-          <button type="button" className="btn small" onClick={addMockImage}>添加图片</button>
           <input
             ref={fileRef}
             type="file"
@@ -442,12 +433,12 @@ function RepoAssociationModal({
   const [activeId, setActiveId] = useState(value[0]?.repo_id || repos[0]?.id || '');
   const [repoQuery, setRepoQuery] = useState('');
   const [branchQuery, setBranchQuery] = useState('');
-  const activeRepo = repos.find((r) => r.id === activeId) || repos[0] || null;
   const repoList = useMemo(() => {
     const kw = repoQuery.trim().toLowerCase();
     if (!kw) return repos;
     return repos.filter((r) => `${r.name} ${r.full_name} ${r.description} ${r.lang}`.toLowerCase().includes(kw));
   }, [repoQuery, repos]);
+  const activeRepo = repoList.find((r) => r.id === activeId) || repoList[0] || null;
   const current = activeRepo ? draft.find((s) => s.repo_id === activeRepo.id) : undefined;
   const branches = useMemo(() => {
     const list = activeRepo?.branches || [];
@@ -455,117 +446,159 @@ function RepoAssociationModal({
     return kw ? list.filter((b) => b.toLowerCase().includes(kw)) : list;
   }, [activeRepo, branchQuery]);
   const selectedCount = draft.reduce((n, s) => n + s.branches.length, 0);
+  const selectedIn = (repoId: string) => draft.find((s) => s.repo_id === repoId)?.branches || [];
+  const setRepoBranches = (repoId: string, next: string[]) => {
+    setDraft((prev) => {
+      if (next.length === 0) return prev.filter((s) => s.repo_id !== repoId);
+      return prev.some((s) => s.repo_id === repoId)
+        ? prev.map((s) => (s.repo_id === repoId ? { repo_id: repoId, branches: next } : s))
+        : [...prev, { repo_id: repoId, branches: next }];
+    });
+  };
   const toggleBranch = (repoId: string, branch: string) => {
-    const cur = draft.find((s) => s.repo_id === repoId);
-    const nextBranches = cur
-      ? cur.branches.includes(branch)
-        ? cur.branches.filter((b) => b !== branch)
-        : [...cur.branches, branch]
-      : [branch];
-    if (nextBranches.length === 0) setDraft(draft.filter((s) => s.repo_id !== repoId));
-    else setDraft([...draft.filter((s) => s.repo_id !== repoId), { repo_id: repoId, branches: nextBranches }]);
+    const picked = selectedIn(repoId);
+    setRepoBranches(repoId, picked.includes(branch) ? picked.filter((b) => b !== branch) : [...picked, branch]);
+  };
+  const allVisibleSelected = !!activeRepo && branches.length > 0 && branches.every((b) => selectedIn(activeRepo.id).includes(b));
+  const toggleAllVisible = () => {
+    if (!activeRepo) return;
+    const picked = selectedIn(activeRepo.id);
+    setRepoBranches(activeRepo.id, allVisibleSelected ? picked.filter((b) => !branches.includes(b)) : [...picked, ...branches.filter((b) => !picked.includes(b))]);
   };
   return (
     <Modal
-      title="添加关联项"
+      title="关联代码仓库"
       onClose={onClose}
       wide
       footer={
         <>
-          <div className="assoc-foot-picked">
-            <span className="assoc-foot-count">已选 {selectedCount} 项</span>
-            {draft.length > 0 ? (
-              <div className="assoc-chips">
-                {draft.flatMap((s) =>
-                  s.branches.map((br) => {
-                    const repo = repos.find((r) => r.id === s.repo_id);
-                    return (
-                      <span className="repo-pick-chip" key={`${s.repo_id}-${br}`}>
-                        <span className="mono">{repo?.name || s.repo_id} · {br}</span>
-                        <button type="button" className="chip-x" title="移除" onClick={() => toggleBranch(s.repo_id, br)}>×</button>
-                      </span>
-                    );
-                  }),
-                )}
-              </div>
-            ) : null}
-          </div>
           <button type="button" className="btn" onClick={onClose}>取消</button>
-          <button type="button" className="btn primary" disabled={selectedCount === 0} onClick={() => onConfirm(draft)}>添加</button>
+          <button type="button" className="btn primary" disabled={selectedCount === 0} onClick={() => onConfirm(draft)}>
+            添加{selectedCount > 0 ? ` ${selectedCount} 项` : ''}
+          </button>
         </>
       }
     >
       <div className="assoc-layout">
-        <div className="assoc-nav">
-          <button type="button" className="assoc-nav-item active">
-            <Icon name="repo" />代码仓库
-          </button>
-        </div>
-        <div className="assoc-col">
-          <div className="assoc-search">
-            <input value={repoQuery} onChange={(e) => setRepoQuery(e.target.value)} placeholder="请输入代码仓库名称查找" aria-label="搜索代码仓库" />
-            <button type="button" className="btn small icon-btn" onClick={onRefresh} title="刷新仓库列表" aria-label="刷新仓库列表">
+        <div className="assoc-pane assoc-repos">
+          <div className="assoc-toolbar">
+            <div className="assoc-search-box">
+              <Icon name="search" />
+              <input value={repoQuery} onChange={(e) => setRepoQuery(e.target.value)} placeholder="搜索代码仓库" aria-label="搜索代码仓库" autoFocus />
+            </div>
+            <button type="button" className="btn small icon-btn" onClick={onRefresh} title="刷新仓库与分支" aria-label="刷新仓库与分支">
               <Icon name="refresh" />
             </button>
           </div>
           <div className="assoc-list">
             {repoList.length === 0 ? (
-              <div className="empty small">没有匹配的代码仓库</div>
+              <div className="assoc-empty">
+                <Icon name="repo" />
+                <span>{repos.length === 0 ? '暂无可关联的代码仓库，请先在 Gitea 创建仓库后刷新' : '没有匹配的代码仓库'}</span>
+              </div>
             ) : (
               repoList.map((r) => {
-                const sel = draft.find((s) => s.repo_id === r.id);
+                const picked = selectedIn(r.id).length;
                 const active = activeRepo?.id === r.id;
                 return (
                   <button
                     type="button"
                     key={r.id}
-                    className={`assoc-row ${active ? 'active' : ''}`}
+                    className={`assoc-repo ${active ? 'active' : ''}`}
+                    aria-pressed={active}
                     onClick={() => {
                       setActiveId(r.id);
                       setBranchQuery('');
                     }}
                   >
-                    <span className="assoc-row-main">
-                      <span className="mono">{r.full_name}</span>
-                      <span className="assoc-sub">{r.description}</span>
+                    <span className="assoc-repo-icon"><Icon name="repo" /></span>
+                    <span className="assoc-repo-info">
+                      <span className="assoc-repo-name mono">{r.name}</span>
+                      <span className="assoc-repo-desc">{r.description || r.full_name}</span>
                     </span>
-                    {sel ? <span className="assoc-picked">{sel.branches.join(', ')}</span> : null}
-                    {active ? <span className="assoc-tick">✓</span> : null}
+                    {picked > 0 ? <span className="assoc-repo-count" title={`已选 ${picked} 个分支`}>{picked}</span> : null}
                   </button>
                 );
               })
             )}
           </div>
         </div>
-        <div className="assoc-col">
-          <div className="assoc-search">
-            <input value={branchQuery} onChange={(e) => setBranchQuery(e.target.value)} placeholder="请输入分支 / 标签名称查找" aria-label="搜索分支或标签" />
-            <button type="button" className="btn small icon-btn" onClick={onRefresh} title="刷新分支列表" aria-label="刷新分支列表">
-              <Icon name="refresh" />
-            </button>
-          </div>
-          <div className="assoc-list">
-            {!activeRepo ? (
-              <div className="empty small">请先选择代码仓库</div>
-            ) : (
-              <>
-                {branches.map((br) => (
-                  <label key={br} className="assoc-row">
-                    <input
-                      type="checkbox"
-                      className="assoc-check"
-                      checked={!!current && current.branches.includes(br)}
-                      onChange={() => toggleBranch(activeRepo.id, br)}
-                    />
+        <div className="assoc-pane assoc-branches">
+          {!activeRepo ? (
+            <div className="assoc-empty">
+              <Icon name="branch" />
+              <strong>先选择一个代码仓库</strong>
+              <span>在左侧选择仓库后，挑选要关联的分支或标签</span>
+            </div>
+          ) : (
+            <>
+              <div className="assoc-pane-head">
+                <div className="assoc-pane-title">
+                  <h3 className="mono">{activeRepo.name}</h3>
+                  {activeRepo.lang ? <Badge color="blue">{activeRepo.lang}</Badge> : null}
+                  <span className="mono muted small">{activeRepo.full_name}</span>
+                </div>
+                {activeRepo.description ? <p className="assoc-pane-desc">{activeRepo.description}</p> : null}
+              </div>
+              <div className="assoc-branch-bar">
+                <div className="assoc-search-box">
+                  <Icon name="search" />
+                  <input value={branchQuery} onChange={(e) => setBranchQuery(e.target.value)} placeholder="搜索分支 / 标签" aria-label="搜索分支或标签" />
+                </div>
+                {branches.length > 0 ? (
+                  <button type="button" className="assoc-link-btn" onClick={toggleAllVisible}>
+                    {allVisibleSelected ? '取消全选' : '全选'}
+                  </button>
+                ) : null}
+              </div>
+              <div className="assoc-list">
+                {branches.length === 0 ? (
+                  <div className="assoc-empty">
                     <Icon name="branch" />
-                    <span className="mono">{br}</span>
-                  </label>
-                ))}
-                {branches.length === 0 ? <div className="empty small">没有匹配的分支 / 标签</div> : null}
-              </>
+                    <span>没有匹配的分支 / 标签</span>
+                  </div>
+                ) : (
+                  branches.map((br) => {
+                    const on = selectedIn(activeRepo.id).includes(br);
+                    return (
+                      <label key={br} className={`assoc-branch ${on ? 'on' : ''}`}>
+                        <input type="checkbox" className="assoc-check" checked={on} onChange={() => toggleBranch(activeRepo.id, br)} />
+                        <Icon name="branch" />
+                        <span className="assoc-branch-name mono">{br}</span>
+                        {br === activeRepo.default_branch ? <span className="assoc-default">默认</span> : null}
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+      <div className="assoc-tray">
+        <div className="assoc-tray-head">
+          <span className="assoc-tray-title">已选 <strong>{selectedCount}</strong> 项</span>
+          {selectedCount > 0 ? (
+            <button type="button" className="assoc-link-btn" onClick={() => setDraft([])}>清空</button>
+          ) : null}
+        </div>
+        {selectedCount === 0 ? (
+          <span className="assoc-tray-hint">从右侧勾选要关联的分支或标签，可跨多个仓库选择</span>
+        ) : (
+          <div className="assoc-chips">
+            {draft.flatMap((s) =>
+              s.branches.map((br) => {
+                const repo = repos.find((r) => r.id === s.repo_id);
+                return (
+                  <span className="repo-pick-chip" key={`${s.repo_id}-${br}`}>
+                    <span className="mono">{repo?.name || s.repo_id} · {br}</span>
+                    <button type="button" className="chip-x" title="移除" aria-label={`移除 ${repo?.name || s.repo_id} ${br}`} onClick={() => toggleBranch(s.repo_id, br)}>×</button>
+                  </span>
+                );
+              }),
             )}
           </div>
-        </div>
+        )}
       </div>
     </Modal>
   );

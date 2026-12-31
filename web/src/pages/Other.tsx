@@ -19,64 +19,109 @@ function pullStateInfo(state: string): [string, string] {
 export function ReposPage() {
   const [cloneRepo, setCloneRepo] = useState<Repository | null>(null);
   const [prRepo, setPrRepo] = useState<Repository | null>(null);
-  const { data, isLoading } = useQuery({
+  const [searchInput, setSearchInput] = useState('');
+  const [query, setQuery] = useState('');
+  const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ['repos'],
     queryFn: () => api<ReposResponse>('/api/repos?include=branches,prs'),
   });
-  const repos = data?.items || [];
+  useEffect(() => {
+    const t = window.setTimeout(() => setQuery(searchInput.trim().toLowerCase()), 200);
+    return () => window.clearTimeout(t);
+  }, [searchInput]);
+  const allRepos = data?.items || [];
+  const repos = query
+    ? allRepos.filter((r) => `${r.name} ${r.full_name} ${r.description} ${r.lang}`.toLowerCase().includes(query))
+    : allRepos;
   return (
     <>
       <PageHead title="代码仓库" />
+      <div className="req-toolbar">
+        <div className="req-search">
+          <Icon name="search" />
+          <input
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="搜索仓库名称 / 描述 / 语言"
+            aria-label="搜索代码仓库"
+          />
+          {searchInput ? (
+            <button type="button" className="req-search-clear" onClick={() => setSearchInput('')} aria-label="清空搜索">✕</button>
+          ) : null}
+        </div>
+        <button type="button" className="btn small" onClick={() => setSearchInput('')} disabled={!searchInput}>重置</button>
+        <button type="button" className="btn small icon-btn" onClick={() => refetch()} disabled={isFetching} title="刷新" aria-label="刷新">
+          <Icon name="refresh" />
+        </button>
+      </div>
       {isLoading ? (
         <div className="card empty">加载仓库中...</div>
+      ) : repos.length === 0 ? (
+        <div className="card empty">{query ? `没有匹配「${query}」的代码仓库` : '当前 Gitea 账号下没有可访问的代码仓库。'}</div>
       ) : (
-        <div className="repo-grid">
+        <div className="repo-list">
           {repos.map((r) => (
-            <div className="card repo-card" key={r.id}>
-              <div className="repo-head">
-                <div>
-                  <h3>{r.name}</h3>
-                  <div className="muted mono small">{r.full_name}</div>
+            <div className="card repo-row" key={r.id}>
+              <div className="repo-row-main">
+                <div className="repo-row-head">
+                  <span className="repo-avatar" aria-hidden="true"><Icon name="repo" /></span>
+                  <div className="repo-row-titles">
+                    <div className="repo-row-title">
+                      <h3>{r.name}</h3>
+                      <span className="mono muted small">{r.full_name}</span>
+                      {r.lang ? <Badge color="blue">{r.lang}</Badge> : null}
+                    </div>
+                    <p className="repo-row-desc">{r.description || '暂无描述'}</p>
+                  </div>
                 </div>
-                <Badge color="blue">{r.lang}</Badge>
+                <div className="repo-row-meta">
+                  <span className="repo-meta-item">
+                    <span className="lbl">默认分支</span>
+                    <span className="chip mono">{r.default_branch}</span>
+                  </span>
+                  <span className="repo-meta-item">
+                    <span className="lbl">必过检查</span>
+                    {r.required_checks.length ? (
+                      r.required_checks.map((c) => <span className="chip mono" key={c}>{c}</span>)
+                    ) : (
+                      <span className="muted small">未配置 required checks</span>
+                    )}
+                  </span>
+                  {(r.branches || []).length ? (
+                    <span className="repo-meta-item">
+                      <span className="lbl">分支</span>
+                      {(r.branches || []).map((b) => <span className="chip mono" key={b}>{b}</span>)}
+                    </span>
+                  ) : null}
+                  {r.protected_paths.length ? (
+                    <span className="repo-meta-item">
+                      <span className="lbl">受保护路径</span>
+                      {r.protected_paths.map((p) => <span className="chip mono" key={p}>{p}</span>)}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="repo-row-prs">
+                  <span className="lbl">PR</span>
+                  {r.prs && r.prs.length ? (
+                    r.prs.map((p) => (
+                      <Link className="repo-pr-link" to={`/pulls/${p.id}`} key={p.id}>
+                        <span className="mono">#{p.number}</span> {p.title} <Badge color={pullStateInfo(p.state)[1]}>{pullStateInfo(p.state)[0]}</Badge>
+                      </Link>
+                    ))
+                  ) : (
+                    <span className="muted small">暂无 PR</span>
+                  )}
+                </div>
               </div>
-              <p className="repo-desc">{r.description}</p>
-              <div className="clone-row">
-                <code className="mono clone-url">{r.ssh_url}</code>
-                <button type="button" className="btn small" onClick={() => setCloneRepo(r)}>复制 / 查看</button>
-              </div>
-              <div className="repo-kv">
-                <span className="lbl">默认分支</span><span className="mono">{r.default_branch}</span>
-                <span className="lbl">必过检查</span>
-                {r.required_checks.length ? (
-                  r.required_checks.map((c) => <span className="chip mono" key={c}>{c}</span>)
-                ) : (
-                  <span className="muted small">未配置 required checks</span>
-                )}
-              </div>
-              <div className="repo-kv">
-                <span className="lbl">受保护路径</span>
-                {r.protected_paths.map((p) => <span className="chip mono" key={p}>{p}</span>)}
-              </div>
-              <div className="repo-kv">
-                <span className="lbl">分支</span>
-                {(r.branches || []).map((b) => <span className="chip mono" key={b}>{b}</span>)}
-              </div>
-              <div className="repo-prs">
-                <span className="lbl">PR</span>
-                {r.prs && r.prs.length ? (
-                  r.prs.map((p) => (
-                    <Link className="repo-pr-link" to={`/pulls/${p.id}`} key={p.id}>
-                      <span className="mono">#{p.number}</span> {p.title} <Badge color={pullStateInfo(p.state)[1]}>{pullStateInfo(p.state)[0]}</Badge>
-                    </Link>
-                  ))
-                ) : (
-                  <span className="muted small">暂无 PR</span>
-                )}
-              </div>
-              <div className="repo-foot">
-                <span className="muted small">失败可重试<HelpTip text="分支加载或创建 PR 失败时会展示错误原因与重试入口" /></span>
-                <button type="button" className="btn small primary" onClick={() => setPrRepo(r)}>从分支创建 PR</button>
+              <div className="repo-row-side">
+                <div className="repo-row-side-top">
+                  <span className="req-row-time">{r.updated_at || r.created_at ? `更新于 ${fmtDateTime(r.updated_at || r.created_at || '')}` : ''}</span>
+                  <span className="mono req-row-id">{r.ssh_url}</span>
+                </div>
+                <div className="req-row-actions">
+                  <button type="button" className="btn small ghost" onClick={() => setCloneRepo(r)}>复制 / 查看</button>
+                  <button type="button" className="btn small primary" onClick={() => setPrRepo(r)}>从分支创建 PR</button>
+                </div>
               </div>
             </div>
           ))}
@@ -269,6 +314,8 @@ export function AssistantsPage() {
                 <span className="lbl">Provider / Model</span>
                 <span className="mono">{a.provider} · {a.model}</span>
                 {a.supports_vision ? <Badge color="blue">vision</Badge> : null}
+                {a.base_url ? <span className="mono muted small" title="Base URL">{a.base_url}</span> : null}
+                {a.has_api_key ? <Badge color="green">独立 Key</Badge> : null}
               </div>
               <div className="asst-field">
                 <span className="lbl">工具白名单<HelpTip text="服务端强制,助手只能使用这些工具" /></span>
@@ -338,17 +385,63 @@ function AssistantConfigModal({
   onClose: () => void;
   onSaved: () => void | Promise<void>;
 }) {
-  const initialProvider = providers.find((p) => p.name.toLowerCase() === assistant.provider.toLowerCase())?.id || providers[0]?.id || 'deepseek';
+  const initialProvider =
+    providers.find((p) => p.id === assistant.provider.toLowerCase() || p.name.toLowerCase() === assistant.provider.toLowerCase())?.id ||
+    providers[0]?.id ||
+    'deepseek';
   const [providerId, setProviderId] = useState(initialProvider);
   const [model, setModel] = useState(assistant.model);
+  const [models, setModels] = useState<string[]>(
+    () => providers.find((p) => p.id === initialProvider)?.models || [],
+  );
+  const [modelsBusy, setModelsBusy] = useState(false);
+  const [modelError, setModelError] = useState('');
+  const [baseUrl, setBaseUrl] = useState(assistant.base_url || '');
+  const [apiKey, setApiKey] = useState('');
+  const [clearKey, setClearKey] = useState(false);
   const [vision, setVision] = useState(assistant.supports_vision);
   const [prompt, setPrompt] = useState(assistant.prompt);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const provider = providers.find((p) => p.id === providerId);
+  const isCustom = provider?.id === 'custom';
+  const refreshModels = async () => {
+    setModelsBusy(true);
+    setModelError('');
+    try {
+      const res = await api<{ models: string[] }>(`/api/assistants/${assistant.id}/models`, {
+        method: 'POST',
+        body: {
+          provider_id: providerId,
+          base_url: baseUrl.trim() || undefined,
+          api_key: apiKey.trim() || undefined,
+        },
+        idempotencyKey: uidempotencyKey(),
+      });
+      setModels(res.models);
+      if (res.models.length === 0) {
+        setModelError('接口未返回任何模型，可手动填写模型名称');
+      } else {
+        if (!model.trim() || (isCustom && !res.models.includes(model))) setModel(res.models[0]);
+        toast.success(`已刷新模型列表（${res.models.length} 个）`);
+      }
+    } catch (err) {
+      setModelError(errorText(err));
+    } finally {
+      setModelsBusy(false);
+    }
+  };
   const submit = async () => {
     if (!model.trim()) {
       setError('请填写模型名称');
+      return;
+    }
+    if (baseUrl.trim() && !/^https?:\/\//i.test(baseUrl.trim())) {
+      setError('Base URL 必须以 http:// 或 https:// 开头');
+      return;
+    }
+    if (isCustom && !baseUrl.trim()) {
+      setError('自定义 Provider 需要填写 Base URL');
       return;
     }
     setBusy(true);
@@ -356,7 +449,16 @@ function AssistantConfigModal({
     try {
       await api(`/api/assistants/${assistant.id}`, {
         method: 'PATCH',
-        body: { provider_id: providerId, model: model.trim(), supports_vision: vision, system_prompt: prompt, version: assistant.version },
+        body: {
+          provider_id: providerId,
+          model: model.trim(),
+          base_url: baseUrl.trim(),
+          supports_vision: vision,
+          system_prompt: prompt,
+          version: assistant.version,
+          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+          ...(clearKey ? { clear_api_key: true } : {}),
+        },
         idempotencyKey: uidempotencyKey(),
       });
       toast.success('助手配置已保存,仅 admin 可修改,新 run 生效');
@@ -387,16 +489,74 @@ function AssistantConfigModal({
       </div>
       <div className="field">
         <label>Provider</label>
-        <select value={providerId} onChange={(e) => setProviderId(e.target.value)}>
+        <select
+          value={providerId}
+          onChange={(e) => {
+            const nextId = e.target.value;
+            setProviderId(nextId);
+            setModels(providers.find((p) => p.id === nextId)?.models || []);
+            setModelError('');
+          }}
+        >
           {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
       </div>
       <div className="field">
-        <label>Model</label>
-        <input list="wb-model-options" value={model} onChange={(e) => setModel(e.target.value)} />
-        <datalist id="wb-model-options">
-          {(provider?.models || []).map((m) => <option key={m} value={m} />)}
-        </datalist>
+        <label>Base URL<HelpTip text="每个助手可单独覆盖 Provider 默认地址;自定义 Provider 必填,按 OpenAI 兼容协议调用 /chat/completions" /></label>
+        <input
+          value={baseUrl}
+          onChange={(e) => setBaseUrl(e.target.value)}
+          placeholder={isCustom ? 'https://your-host/v1' : '留空使用官方地址'}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        {isCustom ? <div className="muted small">自定义 Provider 按 OpenAI 兼容的 <span className="mono">/chat/completions</span> 协议调用。</div> : null}
+      </div>
+      <div className="field">
+        <label>API Key<HelpTip text="每个助手可配置独立 Key;仅保存在本机数据库,接口不会回传明文" /></label>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input
+            type="password"
+            value={apiKey}
+            onChange={(e) => { setApiKey(e.target.value); if (e.target.value) setClearKey(false); }}
+            placeholder={assistant.has_api_key ? '已保存，留空保持不变' : '输入该助手的 API Key'}
+            autoComplete="new-password"
+          />
+          {assistant.has_api_key && !clearKey ? (
+            <button type="button" className="btn small ghost" onClick={() => { setClearKey(true); setApiKey(''); }}>清除</button>
+          ) : null}
+        </div>
+        {clearKey ? (
+          <div className="muted small">
+            保存后将清除已保存的 API Key。
+            <button type="button" className="link-btn" onClick={() => setClearKey(false)}>撤销</button>
+          </div>
+        ) : null}
+      </div>
+      <div className="field">
+        <label>Model<HelpTip text="点击右侧刷新按钮从 Provider 的 /models 接口拉取可用模型后选择" /></label>
+        <div className="model-picker">
+          {models.length > 0 ? (
+            <select value={model} onChange={(e) => setModel(e.target.value)}>
+              {model && !models.includes(model) ? <option value={model}>{model}（当前）</option> : null}
+              {!model ? <option value="">请选择模型</option> : null}
+              {models.map((m) => <option key={m} value={m}>{m}</option>)}
+            </select>
+          ) : (
+            <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="输入模型名称，或点击右侧刷新获取" spellCheck={false} />
+          )}
+          <button
+            type="button"
+            className="btn small icon-btn"
+            onClick={refreshModels}
+            disabled={modelsBusy}
+            title="刷新模型列表"
+            aria-label="刷新模型列表"
+          >
+            <Icon name="refresh" />
+          </button>
+        </div>
+        {modelError ? <div className="error-text">{modelError}</div> : null}
       </div>
       <div className="field">
         <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

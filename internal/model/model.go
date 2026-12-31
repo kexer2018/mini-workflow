@@ -386,9 +386,12 @@ type Repository struct {
 	ProtectedAckMinRole string      `json:"protected_ack_min_role"`
 	Branches            []string    `json:"branches,omitempty"`
 	SSHURL              string      `json:"ssh_url"`
+	CloneURL            string      `json:"clone_url,omitempty"`
+	GiteaURL            string      `json:"gitea_url,omitempty"`
 	CloneCommand        string      `json:"clone_command,omitempty"`
 	PRs                 []PRListRef `json:"prs,omitempty"`
 	CreatedAt           string      `json:"created_at,omitempty"`
+	UpdatedAt           string      `json:"updated_at,omitempty"`
 }
 
 type PRListRef struct {
@@ -580,6 +583,9 @@ type Assistant struct {
 	Bot            string   `json:"bot"`
 	Provider       string   `json:"provider"`
 	Model          string   `json:"model"`
+	BaseURL        string   `json:"base_url"`
+	APIKey         string   `json:"-"`
+	HasAPIKey      bool     `json:"has_api_key"`
 	SupportsVision bool     `json:"supports_vision"`
 	Enabled        bool     `json:"enabled"`
 	Prompt         string   `json:"prompt"`

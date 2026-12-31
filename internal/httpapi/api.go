@@ -128,6 +128,7 @@ func (s *Server) routes() {
 	// assistants / skills
 	s.mux.HandleFunc("GET /api/assistants", s.handleListAssistants)
 	s.mux.HandleFunc("PATCH /api/assistants/{id}", s.handlePatchAssistant)
+	s.mux.HandleFunc("POST /api/assistants/{id}/models", s.handleAssistantModels)
 	s.mux.HandleFunc("GET /api/skills", s.handleListSkills)
 	s.mux.HandleFunc("POST /api/skills", s.handleCreateSkill)
 	s.mux.HandleFunc("POST /api/skills/{id}/versions", s.handleSkillVersion)
@@ -587,6 +588,10 @@ func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
 
 // ---------- pulls / findings / checks ----------
 func (s *Server) handleListPulls(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.SyncAllPulls(); err != nil {
+		writeError(w, err)
+		return
+	}
 	q := r.URL.Query()
 	items, err := s.svc.ListPullRequests(q.Get("state"), q.Get("repo_id"), q.Get("task_id"))
 	if err != nil {
@@ -722,6 +727,10 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 	inc := q.Get("include")
 	includeBranches := strings.Contains(inc, "branches") || inc == ""
 	includePRs := strings.Contains(inc, "prs") || inc == ""
+	if err := s.svc.SyncRepos(); err != nil {
+		writeError(w, err)
+		return
+	}
 	items, err := s.svc.ListRepos(q.Get("q"), includeBranches, includePRs)
 	if err != nil {
 		writeError(w, err)
@@ -784,6 +793,20 @@ func (s *Server) handlePatchAssistant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"assistant": a})
+}
+
+func (s *Server) handleAssistantModels(w http.ResponseWriter, r *http.Request) {
+	var in service.AssistantModelsInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, err)
+		return
+	}
+	models, err := s.svc.AssistantModels(r.PathValue("id"), in)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"models": models})
 }
 
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {

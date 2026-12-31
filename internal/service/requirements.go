@@ -1,13 +1,15 @@
 package service
 
 import (
+	"archive/zip"
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"mini-workflow/internal/model"
@@ -491,7 +493,7 @@ func (s *Service) CreateRequirement(title, body string, repoBindings []RepoBindi
 		_, _ = s.DB.Exec(`INSERT INTO attachments(id,requirement_id,kind,filename,size_bytes,mime_type,parse_status,parse_error,parsed_at,created_at,content) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 			attID, id, kind, f.Filename, f.Size, f.MimeType, parseStatus, "", "", now, f.Content)
 		if parseStatus == "pending" {
-			go s.simulateAttachmentParse(id, attID, f.Filename)
+			go s.parseAttachmentAsync(id, attID, f.Filename, kind, f.Content)
 		}
 	}
 	s.audit("requirement.create", "requirement", id, map[string]any{"attachments": len(files), "repos": bindings})
@@ -692,7 +694,7 @@ func (s *Service) UpdateRequirement(id string, p RequirementPatch) (RequirementD
 	}
 	for _, pa := range newAttachments {
 		if pa.parseStatus == "pending" {
-			go s.simulateAttachmentParse(id, pa.id, pa.filename)
+				go s.parseAttachmentAsync(id, pa.id, pa.filename, "", nil)
 		}
 	}
 	auditMeta := map[string]any{"title": title, "attachments_added": len(p.Files), "attachments_removed": len(p.RemoveAttachmentIDs)}
@@ -753,18 +755,79 @@ func (s *Service) GetAttachmentContent(id string) (model.Attachment, []byte, err
 	return a, data, nil
 }
 
-func (s *Service) simulateAttachmentParse(reqID, attID, filename string) {
-	time.Sleep(350 * time.Millisecond)
-	if strings.Contains(strings.ToLower(filename), "fail") {
-		_, _ = s.DB.Exec(`UPDATE attachments SET parse_status='failed', parse_error=? WHERE id=?`, "解析失败:文件格式损坏或超时(演示)", attID)
-		s.Hub.Publish("attachment.updated", map[string]any{"attachment_id": attID, "requirement_id": reqID, "parse_status": "failed"})
-		return
-	}
+// parseAttachmentAsync inspects the stored attachment bytes for text/docx and
+// records a real parse status (no simulated outcomes).
+func (s *Service) parseAttachmentAsync(reqID, attID, filename, kind string, content []byte) {
 	_, _ = s.DB.Exec(`UPDATE attachments SET parse_status='parsing' WHERE id=?`, attID)
 	s.Hub.Publish("attachment.updated", map[string]any{"attachment_id": attID, "requirement_id": reqID, "parse_status": "parsing"})
-	time.Sleep(900 * time.Millisecond)
-	_, _ = s.DB.Exec(`UPDATE attachments SET parse_status='ready', parsed_at=? WHERE id=?`, nowRFC(), attID)
+	var data []byte
+	if len(content) == 0 {
+		if kind == "" {
+			_ = s.DB.QueryRow(`SELECT content, kind FROM attachments WHERE id=?`, attID).Scan(&data, &kind)
+		} else {
+			_ = s.DB.QueryRow(`SELECT content FROM attachments WHERE id=?`, attID).Scan(&data)
+		}
+	}
+	result := parseAttachmentData(filename, kind, data)
+	if result != "" {
+		_, _ = s.DB.Exec(`UPDATE attachments SET parse_status='failed', parse_error=? WHERE id=?`, result, attID)
+		s.Hub.Publish("attachment.updated", map[string]any{"attachment_id": attID, "requirement_id": reqID, "parse_status": "failed", "parse_error": result})
+		return
+	}
+	_, _ = s.DB.Exec(`UPDATE attachments SET parse_status='ready', parse_error='', parsed_at=? WHERE id=?`, nowRFC(), attID)
 	s.Hub.Publish("attachment.updated", map[string]any{"attachment_id": attID, "requirement_id": reqID, "parse_status": "ready"})
+}
+
+func parseAttachmentData(filename, kind string, data []byte) string {
+	if len(data) == 0 {
+		return "附件内容为空"
+	}
+	switch {
+	case kind == "md" || kind == "txt" || strings.HasSuffix(strings.ToLower(filename), ".md") || strings.HasSuffix(strings.ToLower(filename), ".txt"):
+		if !utf8.Valid(data) {
+			return "文本文件不是合法 UTF-8"
+		}
+		return ""
+	case kind == "docx" || strings.HasSuffix(strings.ToLower(filename), ".docx"):
+		zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return "docx 文件损坏: " + err.Error()
+		}
+		for _, f := range zr.File {
+			if f.Name == "word/document.xml" {
+				rc, err := f.Open()
+				if err != nil {
+					return "无法读取 docx 正文"
+				}
+				xmlBytes, _ := io.ReadAll(io.LimitReader(rc, 8<<20))
+				rc.Close()
+				text := stripXMLTags(string(xmlBytes))
+				if strings.TrimSpace(text) == "" {
+					return "docx 中未找到文本内容"
+				}
+				return ""
+			}
+		}
+		return "docx 缺少 word/document.xml"
+	case kind == "png" || strings.HasPrefix(kind, "image"):
+		return ""
+	case kind == "pdf":
+		return "暂不支持 PDF 文本解析"
+	default:
+		if utf8.Valid(data) {
+			return ""
+		}
+		return "不支持解析该文件类型: " + kind
+	}
+}
+
+var xmlTagRe = regexp.MustCompile(`<[^>]+>`)
+
+func stripXMLTags(s string) string {
+	s = strings.ReplaceAll(s, "&amp;", "&")
+	s = strings.ReplaceAll(s, "&lt;", "<")
+	s = strings.ReplaceAll(s, "&gt;", ">")
+	return xmlTagRe.ReplaceAllString(s, " ")
 }
 
 // ---------- tasks ----------
@@ -900,8 +963,41 @@ func (s *Service) UpdateTask(id string, p TaskPatch) (TaskResult, error) {
 	if oldTitle == title {
 		msg = fmt.Sprintf("%s 编辑任务「%s」:标题/说明已更新", s.actorName(), title)
 	}
+	// 同步更新 Gitea 中已创建的 Issue
+	syncErrors := []string{}
+	for _, b := range cur.Bindings {
+		if b.IssueState != model.IssueOpen || b.IssueNumber == 0 {
+			continue
+		}
+		repo, rerr := s.getRepo(b.RepositoryID)
+		if rerr != nil {
+			continue
+		}
+		c, cerr := s.giteaForRepo(s.actorUsername(), repo)
+		if cerr != nil {
+			syncErrors = append(syncErrors, b.RepositoryName+": "+apiErrText(cerr))
+			continue
+		}
+		owner, name, serr := splitRepoFullName(repo.FullName)
+		if serr != nil {
+			syncErrors = append(syncErrors, b.RepositoryName+": "+apiErrText(serr))
+			continue
+		}
+		issueBody := s.buildIssueBody(reqID, id, body, summary)
+		if err := c.editIssue(owner, name, b.IssueNumber, map[string]any{"title": title, "body": issueBody}); err != nil {
+			msg2 := apiErrText(giteaToAPIError(err))
+			syncErrors = append(syncErrors, b.RepositoryName+": "+msg2)
+			_, _ = s.DB.Exec(`UPDATE task_bindings SET issue_sync_error=? WHERE id=?`, msg2, b.ID)
+		} else {
+			_, _ = s.DB.Exec(`UPDATE task_bindings SET issue_sync_error='' WHERE id=?`, b.ID)
+		}
+	}
 	if bound {
-		msg += ";已投递 outbox issue.update_requested 同步关联 Gitea Issue(模拟)"
+		if len(syncErrors) > 0 {
+			msg += ";Gitea Issue 同步失败:" + strings.Join(syncErrors, ";")
+		} else {
+			msg += ";已同步更新 Gitea Issue"
+		}
 	}
 	msg += "。"
 	c := s.addSystemComment("requirement", reqID, msg)
@@ -1013,13 +1109,13 @@ func (s *Service) ConfirmBindings(reqID string, items []BindingConfirmItem) (Bin
 	if len(created) == 0 {
 		return BindingConfirmResult{}, errf(http.StatusBadRequest, "NO_NEW_BINDINGS", "没有新的绑定需要创建")
 	}
-	c := s.addSystemComment("requirement", reqID, fmt.Sprintf("已确认 %d 条任务×仓库绑定:Issue 创建中(issue_state=creating,outbox 异步调 Gitea CreateIssue)...", len(created)))
+	c := s.addSystemComment("requirement", reqID, fmt.Sprintf("已确认 %d 条任务×仓库绑定:正在 Gitea 中创建 Issue(issue_state=creating)...", len(created)))
 	for _, cb := range created {
 		s.Hub.Publish("binding.updated", map[string]any{"binding_id": cb.ID, "task_id": cb.TaskID, "requirement_id": reqID, "issue_state": model.IssueCreating})
 		s.Hub.Publish("task.updated", map[string]any{"task_id": cb.TaskID, "requirement_id": reqID, "action": "binding_creating"})
 	}
 	s.audit("binding.confirm", "requirement", reqID, map[string]any{"count": len(created)})
-	go s.completeIssueCreation(reqID, created, 0)
+	go s.completeIssueCreation(reqID, created, s.actorUsername())
 	// return creating bindings
 	res := BindingConfirmResult{Comment: &c}
 	detail, _ := s.GetRequirement(reqID)
@@ -1038,31 +1134,92 @@ func (s *Service) ConfirmBindings(reqID string, items []BindingConfirmItem) (Bin
 	return res, nil
 }
 
-func (s *Service) completeIssueCreation(reqID string, created []createdBinding, delay time.Duration) {
-	if delay == 0 {
-		delay = 700 * time.Millisecond
+func apiErrText(err error) string {
+	if err == nil {
+		return ""
 	}
-	time.Sleep(delay)
+	if ae, ok := err.(*APIError); ok {
+		return ae.Message
+	}
+	return err.Error()
+}
+
+func (s *Service) buildIssueBody(reqID, taskID, body, summary string) string {
+	base := strings.TrimSpace(body)
+	if base == "" {
+		base = strings.TrimSpace(summary)
+	}
+	var reqTitle string
+	_ = s.DB.QueryRow(`SELECT title FROM requirements WHERE id=?`, reqID).Scan(&reqTitle)
+	parts := []string{}
+	if base != "" {
+		parts = append(parts, base)
+	}
+	meta := []string{}
+	if reqTitle != "" {
+		meta = append(meta, "需求: "+reqTitle+" ("+reqID+")")
+	}
+	if taskID != "" {
+		meta = append(meta, "任务: "+taskID)
+	}
+	meta = append(meta, "由 Mini Workflow 创建")
+	if len(meta) > 0 {
+		parts = append(parts, "---\n"+strings.Join(meta, "\n"))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// completeIssueCreation creates the real Gitea issues for newly confirmed task
+// bindings and records success/failure on each binding.
+func (s *Service) completeIssueCreation(reqID string, created []createdBinding, actorUsername string) {
 	createdLabels := []string{}
 	for _, cb := range created {
 		var state string
 		if err := s.DB.QueryRow(`SELECT issue_state FROM task_bindings WHERE id=?`, cb.ID).Scan(&state); err != nil || state != model.IssueCreating {
 			continue
 		}
-		issueNo := s.nextCounter("next_issue_number")
+		var title, body, summary, taskID string
+		if err := s.DB.QueryRow(`SELECT t.id,t.title,t.body_md,t.summary FROM tasks t WHERE t.id=?`, cb.TaskID).Scan(&taskID, &title, &body, &summary); err != nil {
+			continue
+		}
+		repo, rerr := s.getRepo(cb.RepoID)
+		if rerr != nil {
+			s.failBindingIssue(cb, reqID, "仓库不存在")
+			continue
+		}
+		c, cerr := s.giteaForRepo(actorUsername, repo)
+		if cerr != nil {
+			s.failBindingIssue(cb, reqID, apiErrText(cerr))
+			continue
+		}
+		owner, name, serr := splitRepoFullName(repo.FullName)
+		if serr != nil {
+			s.failBindingIssue(cb, reqID, apiErrText(serr))
+			continue
+		}
+		issueBody := s.buildIssueBody(reqID, taskID, body, summary)
+		issue, ierr := c.createIssue(owner, name, title, issueBody)
+		if ierr != nil {
+			s.failBindingIssue(cb, reqID, apiErrText(giteaToAPIError(ierr)))
+			continue
+		}
 		_, _ = s.DB.Exec(`UPDATE task_bindings SET issue_number=?, issue_external_id=?, issue_state=?, issue_created_at=?, issue_sync_error='' WHERE id=?`,
-			issueNo, fmt.Sprintf("gitea-issue-%d", issueNo), model.IssueOpen, nowRFC(), cb.ID)
-		repoName := cb.RepoID
-		_ = s.DB.QueryRow(`SELECT name FROM repositories WHERE id=?`, cb.RepoID).Scan(&repoName)
-		createdLabels = append(createdLabels, fmt.Sprintf("%s#%d", repoName, issueNo))
-		s.Hub.Publish("binding.updated", map[string]any{"binding_id": cb.ID, "task_id": cb.TaskID, "requirement_id": reqID, "issue_state": model.IssueOpen, "issue_number": issueNo})
+			issue.Number, fmt.Sprintf("%d", issue.ID), model.IssueOpen, nowRFC(), cb.ID)
+		createdLabels = append(createdLabels, fmt.Sprintf("%s#%d", repo.Name, issue.Number))
+		s.Hub.Publish("binding.updated", map[string]any{"binding_id": cb.ID, "task_id": cb.TaskID, "requirement_id": reqID, "issue_state": model.IssueOpen, "issue_number": issue.Number})
 		s.Hub.Publish("task.updated", map[string]any{"task_id": cb.TaskID, "requirement_id": reqID, "action": "issue_created"})
 	}
 	if len(createdLabels) > 0 {
-		s.addSystemComment("requirement", reqID, fmt.Sprintf("Outbox 已创建 Issue:%s(Gitea CreateIssue 完成,binding issue_state=open)。", strings.Join(createdLabels, "、")))
+		s.addSystemComment("requirement", reqID, fmt.Sprintf("已在 Gitea 创建 Issue:%s。", strings.Join(createdLabels, "、")))
 		s.addNotification("run_finished", fmt.Sprintf("已创建 %d 个 Issue:%s", len(createdLabels), strings.Join(createdLabels, "、")), "/requirements/"+reqID)
 		s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": reqID})
 	}
+}
+
+func (s *Service) failBindingIssue(cb createdBinding, reqID, msg string) {
+	_, _ = s.DB.Exec(`UPDATE task_bindings SET issue_state=?, issue_sync_error=? WHERE id=?`, model.IssueFailed, msg, cb.ID)
+	s.Hub.Publish("binding.updated", map[string]any{"binding_id": cb.ID, "task_id": cb.TaskID, "requirement_id": reqID, "issue_state": model.IssueFailed, "issue_sync_error": msg})
+	s.Hub.Publish("task.updated", map[string]any{"task_id": cb.TaskID, "requirement_id": reqID, "action": "issue_failed"})
 }
 
 func (s *Service) SyncTaskIssues(taskID string) (TaskResult, error) {
@@ -1080,8 +1237,8 @@ func (s *Service) SyncTaskIssues(taskID string) (TaskResult, error) {
 	if len(failed) == 0 {
 		return TaskResult{}, errf(http.StatusConflict, "NO_FAILED_BINDINGS", "没有需要重试的 Issue")
 	}
-	c := s.addSystemComment("requirement", task.RequirementID, "重试同步 Issue(issue_state=failed -> creating,重发 outbox issue.create_requested)...")
-	go s.completeIssueCreation(task.RequirementID, failed, 650*time.Millisecond)
+	c := s.addSystemComment("requirement", task.RequirementID, "重试同步 Issue(issue_state=failed -> creating,重新调用 Gitea CreateIssue)...")
+	go s.completeIssueCreation(task.RequirementID, failed, s.actorUsername())
 	s.Hub.Publish("task.updated", map[string]any{"task_id": taskID, "requirement_id": task.RequirementID, "action": "issue_sync_retry"})
 	cur, _ := s.GetTask(taskID)
 	return TaskResult{Task: cur, Comment: &c}, nil

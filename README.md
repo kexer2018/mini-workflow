@@ -95,16 +95,16 @@ Go HTTP Server（net/http 路由 + 鉴权/CSRF 中间件 + 静态 SPA 托管）
 | 前端 | React 19 + TypeScript + Vite + TanStack Query + React Router | 同左；Diff 库、组件化方案见 `docs/frontend-implementation.md` |
 | 后端 | Go 1.25、标准库 `net/http`、模块化 service | 同左 + `cmd/worker`、`test/arch` 依赖约束 |
 | 存储 | SQLite 文件（`data/mini-workflow.db`） | PostgreSQL 16 + outbox + 槽位租约 |
-| AI | MockProvider（脚本化执行） | OpenAI-compatible / 可扩展 Provider + 工具 loop + Docker 沙箱 |
-| SCM | Mock 仓库/Issue/PR/CI（内置种子数据） | Gitea Adapter（后续 GitHub/GitLab） |
+| AI | OpenAI-compatible / Anthropic Messages Provider（`WB_LLM_API_KEY` 等环境变量），未配置时运行失败并提示；需求拆解未配置模型时使用关键词匹配兜底 | OpenAI-compatible / 可扩展 Provider + 工具 loop + Docker 沙箱 |
+| SCM | Gitea REST API：仓库/分支同步、仓库文件索引、Issue 创建/更新、分支提交与 PR 创建/评审 diff/合并、commit status 检查、SSH key | Gitea Adapter（后续 GitHub/GitLab） |
 | 实时 | SSE + 轮询兜底 | Nginx SSE 调优 + 多 worker 扩展 |
 | 登录 | GitHub 访问令牌 / 自建 Gitea 实例地址 + 用户名密码（各调自身 User API 校验或本地 PBKDF2 账号） | 多 SCM 平台（GitLab/Gitee/自建 GitLab）、可选 OAuth2 Authorization Code + 会话安全加固 |
 
-> **当前实现与生产文档的差异**：为了在没有 Docker / PostgreSQL / Gitea 的开发机上一键运行，当前仓库使用 **SQLite 文件存储 + 进程内 SSE broker + Mock Provider/SCM/Sandbox**。API 契约、状态机、资源调度、门禁、accept-fix、SSE 事件与前端页面按文档落地；后续可按 `docs/tech-implementation.md` 替换为 PostgreSQL、真 Gitea Adapter 与 Docker 沙箱。目标架构详见文档。
+> **当前实现与生产文档的差异**：当前仓库使用 **SQLite 文件存储 + 进程内 SSE broker + 真实 Gitea Adapter + 真实 LLM Provider 调用**，不再内置演示仓库/需求/Issue/PR 种子数据。代码变更由 LLM 通过 Gitea Contents API 直接提交到真实分支；未配置 LLM 凭据时 implement/review/fix/diagnose 运行会失败并提示缺失配置。后续可按 `docs/tech-implementation.md` 替换为 PostgreSQL 与 Docker 沙箱。目标架构详见文档。
 
 ## 界面截图
 
-以下截图均来自本地实际运行的生产构建（`http://localhost:8080`，Go + SQLite + MockProvider；登录页使用开发兜底演示登录）。
+以下截图来自早期版本的本地运行构建（`http://localhost:8080`，Go + SQLite）；部分界面文案可能已随真实 Gitea 对接调整。
 
 ### 登录页（选择 GitHub / Gitea，再填用户名与密码或访问令牌，支持注册）
 
@@ -153,14 +153,15 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 | `WB_ADDR` | `:8080` | HTTP 监听地址 |
 | `WB_DB` | `data/mini-workflow.db` | SQLite 数据文件 |
 | `WB_DIST` | `web/dist` | 前端构建产物目录 |
-| `WB_ALLOW_DEV_FALLBACK` | `1` | 当 Gitea 不可达时允许演示登录兜底；设为 `0` 关闭（生产建议关闭） |
-| `WB_GITEA_ADMIN_TOKEN` | 空 | 可选。配置后 `/api/auth/register` 会调用 Gitea Admin API `POST /api/v1/admin/users` 同步创建 Gitea 用户；不配置则仅创建工作台本地账号 |
+| `WB_GITEA_ADMIN_TOKEN` | 空 | 可选。配置后 `/api/auth/register` 会调用 Gitea Admin API `POST /api/v1/admin/users` 同步创建 Gitea 用户并生成其访问令牌；不配置则仅创建工作台本地账号（无法调用 Gitea 仓库/Issue/PR 接口） |
+| `WB_LLM_API_KEY` | 空 | OpenAI-compatible / Anthropic LLM 凭据（或按 Provider 设置 `WB_DEEPSEEK_API_KEY` / `WB_OPENAI_API_KEY` / `WB_ANTHROPIC_API_KEY`）。未配置时 implement / review / fix_findings / CI 诊断 run 会失败 |
+| `WB_LLM_BASE_URL` | 按 Provider 默认 | 可选，覆盖 LLM API Base URL（用于私有网关 / 本地 compatible 服务） |
 
 ### 3. 登录与注册
 
 打开 `http://localhost:8080`，未登录会跳转 `/login`（页面提供「立即注册」入口 -> `/register`）。
 
-**Gitea 网址说明**：登录页（选 Gitea 平台时）与注册页需要填写**服务端可访问的**自建 Gitea 地址，例如 `https://git.example.com`；Docker Compose 内可填 `http://gitea:3000`。浏览器不需要直接访问该地址，因为工作台后端会调用它校验/注册。必须含 `http://` 或 `https://`，不要带 `/api` 或仓库路径。
+**Gitea 网址说明**：登录页（选 Gitea 平台时）与注册页需要填写**服务端可访问的**自建 Gitea 地址，例如 `https://git.example.com`；本地 Docker Compose 可填 `http://localhost:3000`（见 `docker-compose.gitea.yml`）。浏览器不需要直接访问该地址，因为工作台后端会调用它校验/注册、同步仓库并创建 Issue/PR。必须含 `http://` 或 `https://`，不要带 `/api` 或仓库路径。
 
 **登录 `/login`**：
 
@@ -168,8 +169,8 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 - GitHub：填写 GitHub 用户名 + Personal Access Token（需 `read:user` 权限，GitHub 已不支持账号密码调 API），服务端调用 `GET https://api.github.com/user` 校验；
 - Gitea：填写自建 Gitea 实例地址（含 `http://` 或 `https://`）、用户名 + 密码，服务端调用 `GET {gitea_url}/api/v1/user`（HTTP Basic Auth，4s 超时）校验；
 - 若用户名是已注册的本地账号：服务端校验 PBKDF2-SHA256 密码哈希，不调用托管平台，登录后 `auth_method=local`；
-- 平台返回 401/403 直接提示凭据错误，不会兜底；
-- 平台不可达且 `WB_ALLOW_DEV_FALLBACK=1` 时进入演示登录（`demo_fallback=true`），任意非空用户名/密码可进入（推荐 `kexer` 获取 admin 演示权限）；生产建议设 `WB_ALLOW_DEV_FALLBACK=0`；
+- 平台返回 401/403 直接提示凭据错误；平台不可达返回 `SCM_UNREACHABLE`，不再有演示登录兜底；
+- Gitea 登录成功后，服务端用同一用户名/密码调用 Gitea Token API（`POST /api/v1/users/{username}/tokens`）创建（并替换旧的）`mini-workflow` 访问令牌，保存到本地 `users.gitea_token`，后续仓库同步、Issue、PR、SSH key 操作均使用该令牌；
 - 成功后写入 HttpOnly `wb_session` Cookie 与 session 级 CSRF token；所有 `/api/*`（除 `/api/auth/*`）都需要会话，非 GET 需要 `X-CSRF-Token`。
 
 **注册 `/register`**：
@@ -177,9 +178,9 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 - 字段：Gitea 网址、用户名（3-32 位字母/数字/下划线/连字符）、邮箱、显示名称（可选）、密码（≥8 位）、确认密码；
 - 后端 `POST /api/auth/register` 创建本地账号（只存密码哈希，不存明文），并自动登录；
 - 若配置了 `WB_GITEA_ADMIN_TOKEN`，会额外调用 `POST {gitea_url}/api/v1/admin/users` 尝试在 Gitea 中创建同名用户（成功返回 `gitea_linked=true`；Gitea 返回 401/403/409/422 会原样报错并回滚本地创建）；
-- 未配置 Admin Token 时仅创建工作台本地账号（`local_only=true`），并提示未同步创建 Gitea 用户；
-- Gitea 不可达且开发兜底开启时，创建本地演示账号（`demo_fallback=true`）；
-- 本地账号在 Gitea 中不存在时，后续 SSH / PR / 仓库操作仍受工作台本地数据支持；真正联调 Gitea 的仓库同步/SSH 绑定需在 Gitea 侧有对应用户或配置 Admin Token。
+- 未配置 Admin Token 时仅创建工作台本地账号（`local_only=true`）；该账号没有 Gitea 访问令牌，仓库/Issue/PR 操作会返回 `GITEA_NOT_LINKED`，需使用 Gitea 账号登录；
+- Gitea 不可达时直接返回 `GITEA_UNREACHABLE`，不再创建本地演示账号；
+- 本地账号登录时，若该账号已关联 Gitea（`gitea_linked=true`）且填写的地址与关联地址一致，会用相同密码尝试换取 Gitea 访问令牌。
 
 ### 4. 前端开发模式（可选）
 
@@ -188,14 +189,14 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 cd web && bun run dev      # http://127.0.0.1:5173，自动代理 /api -> :8080
 ```
 
-### 5. 重置演示数据
+### 5. 数据与仓库同步
 
 ```bash
-# 停止服务后
+# 全新本地库（停止服务后）
 rm -f data/mini-workflow.db*
 ```
 
-首次启动会写入种子数据：需求 `req-1`、3 个仓库（shop-api / shop-web / shop-infra）、4 个助手与示例 Skill、示例 SSH key、1 条通知。
+首次启动只写入 4 个助手配置与计数器 meta，不包含任何演示需求/仓库/Issue/PR/Skill 种子；旧版演示库在启动时会自动清理精确匹配的演示记录与悬空投影。代码仓库列表在 `GET /api/repos` 时从 Gitea `/api/v1/user/repos` 实时同步（含分支与保护分支 required checks）。
 
 ## 黄金路径（演示步骤）
 

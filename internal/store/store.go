@@ -46,7 +46,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := st.backfillSeedData(); err != nil {
+	if err := st.cleanupLegacyDemoData(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -148,7 +148,8 @@ func (s *Store) ensureSchema() error {
 			id TEXT PRIMARY KEY, key TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, bot TEXT NOT NULL,
 			provider TEXT NOT NULL, model TEXT NOT NULL, supports_vision INTEGER NOT NULL DEFAULT 0,
 			enabled INTEGER NOT NULL DEFAULT 1, prompt TEXT NOT NULL DEFAULT '', tools TEXT NOT NULL DEFAULT '[]',
-			max_steps INTEGER NOT NULL DEFAULT 8, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)`,
+			max_steps INTEGER NOT NULL DEFAULT 8, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL,
+			base_url TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS skills(
 			id TEXT PRIMARY KEY, assistant_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
 			applies_to TEXT NOT NULL, content_md TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1,
@@ -198,6 +199,25 @@ func (s *Store) ensureSchema() error {
 	if err := s.ensureColumn("requirement_repos", "branches", "branches TEXT NOT NULL DEFAULT '[]'"); err != nil {
 		return err
 	}
+	// 真实 Gitea 集成：仓库标识/克隆地址与用户访问令牌
+	if err := s.ensureColumn("repositories", "clone_url", "clone_url TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("repositories", "gitea_url", "gitea_url TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("repositories", "updated_at", "updated_at TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("users", "gitea_token", "gitea_token TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("assistants", "base_url", "base_url TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("assistants", "api_key", "api_key TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -225,56 +245,39 @@ func (s *Store) ensureColumn(table, column, ddl string) error {
 	return nil
 }
 
-type repoSeed struct {
-	id, name, full, lang, desc, branch string
-	checks, protected, branches        []string
-	tags                               []string
-	readme                             string
-	topFiles                           []string
-}
-
-// seedRepos 同时提供演示种子与旧库的仓库上下文回填数据。
-var seedRepos = []repoSeed{
-	{
-		"repo-api", "shop-api", "acme/shop-api", "Go", "Go 后端:订单、库存、退款 API", "main",
-		[]string{"lint", "unit-test"}, []string{".gitea/workflows/**", "go.mod", "Makefile"}, []string{"main"},
-		[]string{"go", "后端", "api", "订单", "库存", "退款", "支付", "并发"},
-		"Go HTTP 服务,提供订单、库存、退款与支付相关 API;金额以分(int64)存储,数据库事务与行锁保证并发一致性。internal/service 按领域拆分 order/refund/inventory,入口 cmd/server,接口文档 docs/api.md。",
-		[]string{"cmd/server/main.go", "internal/service/order.go", "internal/service/refund.go", "internal/service/inventory.go", "internal/store/store.go", "docs/api.md", "Makefile", "go.mod"},
-	},
-	{
-		"repo-web", "shop-web", "acme/shop-web", "TypeScript", "React 前端商城与用户中心", "main",
-		[]string{"typecheck"}, []string{".gitea/workflows/**", "package.json", "package-lock.json"}, []string{"main", "fix/refund-ui-typo"},
-		[]string{"typescript", "react", "前端", "ui", "商城", "用户中心", "退款", "页面"},
-		"React + TypeScript 商城前端与用户中心,包含订单列表、退款申请页、支付页与通用表单组件;Vite 构建,请求封装在 src/api.ts,页面在 src/pages。",
-		[]string{"src/main.tsx", "src/api.ts", "src/pages/Orders.tsx", "src/pages/Refund.tsx", "src/pages/UserCenter.tsx", "src/components/RefundForm.tsx", "package.json", "vite.config.ts"},
-	},
-	{
-		"repo-infra", "shop-infra", "acme/shop-infra", "YAML", "部署、CI workflow 与基础设施配置", "main",
-		[]string{}, []string{".gitea/workflows/**"}, []string{"main"},
-		[]string{"yaml", "infra", "ci", "部署", "流水线", "docker", "测试", "workflow"},
-		"部署与 CI 基础设施:Gitea Actions workflow、Docker Compose 与测试流水线,负责 lint、unit-test、typecheck 与发布流程。",
-		[]string{".gitea/workflows/ci.yml", ".gitea/workflows/release.yml", "docker-compose.yml", "deploy/", "Makefile"},
-	},
-}
-
-// backfillSeedData 让已初始化的旧开发库也具备仓库上下文与需求绑定演示数据。
-func (s *Store) backfillSeedData() error {
-	now := time.Now().UTC().Format(time.RFC3339)
-	for _, r := range seedRepos {
-		if _, err := s.DB.Exec(`UPDATE repositories SET tags=?, readme_summary=?, top_files=? WHERE id=? AND readme_summary=''`,
-			jsonStr(r.tags), r.readme, jsonStr(r.topFiles), r.id); err != nil {
-			return err
+// cleanupLegacyDemoData 移除旧版本写入的演示种子（仅精确匹配演示记录，不触碰真实数据）。
+func (s *Store) cleanupLegacyDemoData() error {
+	stmts := []string{
+		`DELETE FROM requirement_repos WHERE requirement_id='req-1' AND EXISTS(SELECT 1 FROM requirements WHERE id='req-1' AND title='订单退款流程支持部分退款')`,
+		`DELETE FROM attachments WHERE requirement_id='req-1' AND EXISTS(SELECT 1 FROM requirements WHERE id='req-1' AND title='订单退款流程支持部分退款')`,
+		`DELETE FROM comments WHERE scope_type='requirement' AND scope_id='req-1' AND EXISTS(SELECT 1 FROM requirements WHERE id='req-1' AND title='订单退款流程支持部分退款')`,
+		`DELETE FROM requirements WHERE id='req-1' AND title='订单退款流程支持部分退款'`,
+		`DELETE FROM requirement_repos WHERE repository_id IN ('repo-api','repo-web','repo-infra')`,
+		`DELETE FROM repositories WHERE id IN ('repo-api','repo-web','repo-infra') AND full_name LIKE 'acme/%'`,
+		`DELETE FROM ssh_keys WHERE id='key-1' AND fingerprint='SHA256:7f3aQ9m2x4Lp8sV1n6Yb3c0dR5tU'`,
+		`DELETE FROM notifications WHERE id='n-1' AND text LIKE '演示环境已就绪%'`,
+		`DELETE FROM skills WHERE id IN ('sk-1','sk-2','sk-3','sk-4') AND name IN ('退款领域术语','Go 实现规范','审查清单','CI 排障')`,
+		// 清理指向已删除实体的孤儿投影（旧开发库残留）
+		`DELETE FROM requirement_repos WHERE requirement_id NOT IN (SELECT id FROM requirements) OR repository_id NOT IN (SELECT id FROM repositories)`,
+		`DELETE FROM task_bindings WHERE task_id NOT IN (SELECT id FROM tasks) OR repository_id NOT IN (SELECT id FROM repositories)`,
+		`DELETE FROM agent_runs WHERE requirement_id<>'' AND requirement_id NOT IN (SELECT id FROM requirements)`,
+		`DELETE FROM agent_runs WHERE task_id<>'' AND task_id NOT IN (SELECT id FROM tasks)`,
+		`DELETE FROM comments WHERE scope_type='requirement' AND scope_id NOT IN (SELECT id FROM requirements)`,
+		`DELETE FROM comments WHERE scope_type='task' AND scope_id NOT IN (SELECT id FROM tasks)`,
+		`DELETE FROM tasks WHERE requirement_id NOT IN (SELECT id FROM requirements)`,
+		`DELETE FROM pull_requests WHERE repository_id NOT IN (SELECT id FROM repositories)`,
+		`DELETE FROM review_results WHERE pr_id NOT IN (SELECT id FROM pull_requests)`,
+		`DELETE FROM findings WHERE pr_id NOT IN (SELECT id FROM pull_requests)`,
+		`DELETE FROM check_runs WHERE pr_id NOT IN (SELECT id FROM pull_requests)`,
+		`DELETE FROM comments WHERE scope_type='pull_request' AND scope_id NOT IN (SELECT id FROM pull_requests)`,
+		`DELETE FROM notifications WHERE route LIKE '/requirements/%' AND substr(route, 15) NOT IN (SELECT id FROM requirements)`,
+	}
+	for _, q := range stmts {
+		if _, err := s.DB.Exec(q); err != nil {
+			return fmt.Errorf("cleanup legacy demo data: %w", err)
 		}
 	}
-	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO requirement_repos(requirement_id,repository_id,branches,created_at)
-		SELECT 'req-1', id, '["main"]', ? FROM repositories
-		WHERE id IN ('repo-api','repo-web') AND EXISTS(SELECT 1 FROM requirements WHERE id='req-1')`, now); err != nil {
-		return err
-	}
-	_, err := s.DB.Exec(`UPDATE requirement_repos SET branches='["' || COALESCE((SELECT default_branch FROM repositories WHERE repositories.id=requirement_repos.repository_id),'main') || '"]'
-		WHERE branches='[]' OR branches=''`)
-	return err
+	return nil
 }
 
 func jsonStr(v any) string {
@@ -302,45 +305,13 @@ func (s *Store) seed() error {
 		return err
 	}
 	metas := map[string]string{
-		"seq": "0", "next_req_number": "2", "next_issue_number": "13", "next_pr_number": "24",
-		"next_review_number": "1", "next_notification_number": "2", "next_ssh_number": "2",
+		"seq": "0", "next_req_number": "1", "next_issue_number": "1", "next_pr_number": "1",
+		"next_review_number": "1", "next_notification_number": "1", "next_ssh_number": "1",
 	}
 	for k, v := range metas {
 		if err := exec(`INSERT INTO meta(key,value) VALUES(?,?)`, k, v); err != nil {
 			return err
 		}
-	}
-	// seeded requirement
-	if err := exec(`INSERT INTO requirements(id,title,body_md,author_id,author_name,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-		"req-1", "订单退款流程支持部分退款",
-		"目前退款仅支持整单退款,用户无法对已支付订单发起部分金额退款。\n\n期望能力:\n1. 用户可对已支付订单发起部分金额退款,并支持多次部分退款,累计不超过实付金额;\n2. 退款申请页展示退款明细与状态;\n3. 后端接口保证并发场景下不会超退。",
-		"u-1", "kexer", "open", t(-2*time.Hour), t(-2*time.Hour)); err != nil {
-		return err
-	}
-	atts := []struct {
-		id, kind, name, mime, status, parsed string
-		size                                 int64
-	}{
-		{"att-1", "docx", "退款需求说明.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "ready", t(-2 * time.Hour), 131072},
-		{"att-2", "png", "退款流程图.png", "image/png", "skipped", "", 245760},
-	}
-	for _, a := range atts {
-		if err := exec(`INSERT INTO attachments(id,requirement_id,kind,filename,size_bytes,mime_type,parse_status,parsed_at,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-			a.id, "req-1", a.kind, a.name, a.size, a.mime, a.status, a.parsed, t(-2*time.Hour)); err != nil {
-			return err
-		}
-	}
-	// repos
-	for _, r := range seedRepos {
-		if err := exec(`INSERT INTO repositories(id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at,tags,readme_summary,top_files) VALUES(?,?,?,?,?,?,?,?,0,'admin',?,?,?,?,?,?)`,
-			r.id, r.name, r.full, r.lang, r.desc, r.branch, jsonStr(r.checks), jsonStr(r.protected), jsonStr(r.branches),
-			"ssh://git@git.internal:2222/"+r.full+".git", t(-10*24*time.Hour), jsonStr(r.tags), r.readme, jsonStr(r.topFiles)); err != nil {
-			return err
-		}
-	}
-	if err := exec(`INSERT INTO requirement_repos(requirement_id,repository_id,branches,created_at) VALUES('req-1','repo-api','["main"]',?),('req-1','repo-web','["main"]',?)`,
-		t(-2*time.Hour), t(-2*time.Hour)); err != nil {
-		return err
 	}
 	// assistants
 	type asstSeed struct {
@@ -360,29 +331,6 @@ func (s *Store) seed() error {
 			a.id, a.key, a.kind, a.name, a.bot, a.provider, a.model, boolInt(a.vision), a.prompt, jsonStr(a.tools), a.maxSteps, t(-10*24*time.Hour)); err != nil {
 			return err
 		}
-	}
-	skills := []struct{ id, asst, name, desc, applies, content string }{
-		{"sk-1", "asst-req", "退款领域术语", "退款/金额/并发约束", "decompose", "# 退款领域术语\n\n- 金额以分(int64)存储与计算,避免浮点误差\n- 支持多次部分退款,累计不超过实付金额\n- 并发退款必须事务 + 行锁防超退"},
-		{"sk-2", "asst-dev", "Go 实现规范", "错误处理、事务、测试", "implement", "# Go 实现规范\n\n- 对外返回 error,禁止 panic\n- 涉及金额与余额变更必须在同一事务内加行锁\n- 每个行为补充单元测试"},
-		{"sk-3", "asst-review", "审查清单", "金额/并发/安全", "review", "# 审查清单\n\n- 金额精度与校验\n- 并发事务与幂等\n- 受保护路径与 secrets 暴露"},
-		{"sk-4", "asst-ops", "CI 排障", "缓存代理与依赖问题", "diagnose", "# CI 排障\n\n- 先看失败 job 日志尾部错误\n- 区分代码失败与基础设施失败\n- 重跑必须由人类触发"},
-	}
-	for _, sk := range skills {
-		if err := exec(`INSERT INTO skills(id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)`,
-			sk.id, sk.asst, sk.name, sk.desc, sk.applies, sk.content, t(-10*24*time.Hour), t(-10*24*time.Hour)); err != nil {
-			return err
-		}
-	}
-	// ssh key
-	if err := exec(`INSERT INTO ssh_keys(id,title,public_key,fingerprint,gitea_key_id,created_at) VALUES(?,?,?,?,?,?)`,
-		"key-1", "kexer@macbook", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKx9eQ2vR7mT1sLp4nYb3c0dR5tU kexer@macbook",
-		"SHA256:7f3aQ9m2x4Lp8sV1n6Yb3c0dR5tU", 12, t(-24*time.Hour)); err != nil {
-		return err
-	}
-	// welcome notification
-	if err := exec(`INSERT INTO notifications(id,kind,text,route,read,created_at) VALUES(?,?,?,?,0,?)`,
-		"n-1", "system", "演示环境已就绪:在需求评论区 @需求助手 拆解需求,或手动新增任务", "/requirements/req-1", t(-10*time.Minute)); err != nil {
-		return err
 	}
 	return tx.Commit()
 }

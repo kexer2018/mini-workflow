@@ -80,8 +80,11 @@ func normalizeGiteaURL(raw string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
-func devFallbackAllowed() bool {
-	return os.Getenv("WB_ALLOW_DEV_FALLBACK") != "0"
+func (s *Service) storeUserToken(username, token string) {
+	if strings.TrimSpace(token) == "" {
+		return
+	}
+	_, _ = s.DB.Exec(`UPDATE users SET gitea_token=? WHERE lower(username)=lower(?)`, token, username)
 }
 
 func hashPassword(password string) (string, error) {
@@ -163,18 +166,19 @@ func (s *Service) findLocalUserByUsername(username string) (*localUser, error) {
 	return &u, nil
 }
 
-func (s *Service) upsertMappedUser(u model.User, email, authSource string, giteaLinked bool) error {
+func (s *Service) upsertMappedUser(u model.User, email, authSource string, giteaLinked bool, giteaToken string) error {
 	linked := 0
 	if giteaLinked {
 		linked = 1
 	}
-	_, err := s.DB.Exec(`INSERT INTO users(id,username,email,display_name,role,auth_source,password_hash,gitea_url,gitea_linked,created_at)
-		VALUES(?,?,?,?,?,?,'',?,?,?)
+	_, err := s.DB.Exec(`INSERT INTO users(id,username,email,display_name,role,auth_source,password_hash,gitea_url,gitea_linked,gitea_token,created_at)
+		VALUES(?,?,?,?,?,?,'',?,?,?,?)
 		ON CONFLICT(username) DO UPDATE SET
 		  display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE users.display_name END,
 		  role=excluded.role, gitea_url=excluded.gitea_url, gitea_linked=excluded.gitea_linked,
+		  gitea_token=CASE WHEN excluded.gitea_token<>'' THEN excluded.gitea_token ELSE users.gitea_token END,
 		  email=CASE WHEN excluded.email<>'' THEN excluded.email ELSE users.email END`,
-		u.ID, u.Username, email, u.DisplayName, u.Role, authSource, u.GiteaURL, linked, nowRFC())
+		u.ID, u.Username, email, u.DisplayName, u.Role, authSource, u.GiteaURL, linked, giteaToken, nowRFC())
 	return err
 }
 
@@ -375,12 +379,17 @@ func (s *Service) Login(in LoginInput) (Session, bool, error) {
 		if display == "" {
 			display = local.Username
 		}
+		// 已同步到 Gitea 的本地账号：用相同凭据换取访问令牌，失败则保留旧令牌
+		if local.GiteaLinked && local.GiteaURL != "" && provider == "gitea" && giteaURL == local.GiteaURL {
+			if tok, terr := createGiteaToken(giteaURL, local.Username, in.Password); terr == nil {
+				s.storeUserToken(local.Username, tok)
+			}
+		}
 		u := model.User{ID: local.ID, Username: local.Username, DisplayName: display, Role: local.Role, Type: "human", AuthMethod: "local", GiteaURL: giteaURL}
 		sess, serr := s.createSession(u, giteaURL, nil, "auth.login")
 		return sess, false, serr
 	}
 
-	demoFallback := false
 	var gu giteaUser
 	var reachable bool
 	var verifyErr error
@@ -393,39 +402,49 @@ func (s *Service) Login(in LoginInput) (Session, bool, error) {
 		return Session{}, false, verifyErr
 	}
 	if verifyErr != nil || !reachable {
-		if !devFallbackAllowed() {
-			return Session{}, false, errf(http.StatusBadGateway, "SCM_UNREACHABLE", "无法连接代码托管平台,请检查网址或稍后重试")
-		}
-		demoFallback = true
+		return Session{}, false, errf(http.StatusBadGateway, "SCM_UNREACHABLE", "无法连接代码托管平台,请检查网址或稍后重试")
 	}
 
 	display := username
 	role := model.RoleAdmin
-	authMethod := "dev"
+	authMethod := provider
 	email := ""
-	if !demoFallback {
-		if gu.Login != "" {
-			username = gu.Login
+	if gu.Login != "" {
+		username = gu.Login
+	}
+	display = gu.FullName
+	if display == "" {
+		display = username
+	}
+	email = gu.Email
+	if gu.IsAdmin || username == "kexer" {
+		role = model.RoleAdmin
+	} else {
+		role = model.RoleMember
+	}
+	if provider == "gitea" {
+		// 换取个人访问令牌用于后续仓库 / Issue / PR 操作
+		tok, terr := createGiteaToken(giteaURL, username, in.Password)
+		if terr != nil {
+			return Session{}, false, errf(http.StatusBadGateway, "GITEA_TOKEN_FAILED", "Gitea 登录成功但创建访问令牌失败: "+terr.Error())
 		}
-		display = gu.FullName
-		if display == "" {
-			display = username
+		user := model.User{
+			ID: userIDFor(username), Username: username, DisplayName: display, Role: role, Type: "human",
+			AuthMethod: authMethod, GiteaURL: giteaURL,
 		}
-		email = gu.Email
-		authMethod = provider
-		if gu.IsAdmin || username == "kexer" {
-			role = model.RoleAdmin
-		} else {
-			role = model.RoleMember
+		if err := s.upsertMappedUser(user, email, authMethod, true, tok); err != nil {
+			return Session{}, false, err
 		}
+		sess, serr := s.createSession(user, giteaURL, map[string]any{"demo_fallback": false}, "auth.login")
+		return sess, false, serr
 	}
 	user := model.User{
 		ID: userIDFor(username), Username: username, DisplayName: display, Role: role, Type: "human",
 		AuthMethod: authMethod, GiteaURL: giteaURL,
 	}
-	_ = s.upsertMappedUser(user, email, authMethod, !demoFallback)
-	sess, serr := s.createSession(user, giteaURL, map[string]any{"demo_fallback": demoFallback}, "auth.login")
-	return sess, demoFallback, serr
+	_ = s.upsertMappedUser(user, email, authMethod, true, "")
+	sess, serr := s.createSession(user, giteaURL, map[string]any{"demo_fallback": false}, "auth.login")
+	return sess, false, serr
 }
 
 // Register creates a local workbench user (PBKDF2 password hash). If
@@ -465,19 +484,19 @@ func (s *Service) Register(in RegisterInput) (RegisterResult, error) {
 
 	result := RegisterResult{}
 	adminToken := strings.TrimSpace(os.Getenv("WB_GITEA_ADMIN_TOKEN"))
+	giteaToken := ""
 	if adminToken != "" {
-		linked, reachable, cerr := createGiteaUser(giteaURL, adminToken, username, email, in.Password, displayName)
+		linked, _, cerr := createGiteaUser(giteaURL, adminToken, username, email, in.Password, displayName)
 		if cerr != nil {
-			if reachable {
-				return RegisterResult{}, cerr
+			return RegisterResult{}, cerr
+		}
+		result.GiteaLinked = linked
+		if linked {
+			tok, terr := createGiteaToken(giteaURL, username, in.Password)
+			if terr != nil {
+				return RegisterResult{}, errf(http.StatusBadGateway, "GITEA_TOKEN_FAILED", "Gitea 用户已创建但生成访问令牌失败: "+terr.Error())
 			}
-			if !devFallbackAllowed() {
-				return RegisterResult{}, errf(http.StatusBadGateway, "GITEA_UNREACHABLE", "无法连接 Gitea,请检查网址或稍后重试")
-			}
-			result.LocalOnly = true
-			result.DemoFallback = true
-		} else {
-			result.GiteaLinked = linked
+			giteaToken = tok
 		}
 	} else {
 		// No Gitea admin token configured: keep a local workbench account.
@@ -500,8 +519,8 @@ func (s *Service) Register(in RegisterInput) (RegisterResult, error) {
 	}
 	userID := userIDFor(username)
 	authSource := "local"
-	if _, err := s.DB.Exec(`INSERT INTO users(id,username,email,display_name,role,auth_source,password_hash,gitea_url,gitea_linked,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		userID, username, email, displayName, role, authSource, hash, giteaURL, linked, nowRFC()); err != nil {
+	if _, err := s.DB.Exec(`INSERT INTO users(id,username,email,display_name,role,auth_source,password_hash,gitea_url,gitea_linked,gitea_token,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		userID, username, email, displayName, role, authSource, hash, giteaURL, linked, giteaToken, nowRFC()); err != nil {
 		return RegisterResult{}, err
 	}
 	user := model.User{ID: userID, Username: username, DisplayName: displayName, Role: role, Type: "human", AuthMethod: "local", GiteaURL: giteaURL}

@@ -1,9 +1,7 @@
 package service
 
 import (
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -75,7 +73,6 @@ func DefaultConfig() Config {
 		WorkerMaxLocal:         32,
 		ProviderName:           "DeepSeek",
 		ProviderID:             "deepseek",
-		ProviderMode:           "mock",
 		SandboxImage:           "wb-sandbox:v1.4.2",
 		SandboxDigest:          "sha256:dev-1a2b3c4d",
 		WorkspaceDiskGB:        100,
@@ -242,12 +239,16 @@ func (s *Service) Summary() model.Summary {
 		csrf = s.actCSRF
 	}
 	s.authMu.RUnlock()
+	mode := "unconfigured"
+	if s.llmConfigured() {
+		mode = "live"
+	}
 	return model.Summary{
 		Me: u,
 		Counts: model.Counts{
 			OpenPRCount: openPRs, ActiveRunCount: activeRuns, QueuedRunCount: queuedRuns, UnreadNotifications: unread,
 		},
-		ProviderMode: s.Config.ProviderMode,
+		ProviderMode: mode,
 		ServerTime:   nowRFC(),
 		CSRFToken:    csrf,
 	}
@@ -307,7 +308,7 @@ func scanRepo(sc interface{ Scan(...any) error }) (model.Repository, error) {
 	var r model.Repository
 	var checks, protected, branches, tags, topFiles string
 	var allow, created string
-	err := sc.Scan(&r.ID, &r.Name, &r.FullName, &r.Lang, &r.Description, &r.DefaultBranch, &checks, &protected, &allow, &r.ProtectedAckMinRole, &branches, &r.SSHURL, &created, &tags, &r.ReadmeSummary, &topFiles)
+	err := sc.Scan(&r.ID, &r.Name, &r.FullName, &r.Lang, &r.Description, &r.DefaultBranch, &checks, &protected, &allow, &r.ProtectedAckMinRole, &branches, &r.SSHURL, &created, &tags, &r.ReadmeSummary, &topFiles, &r.CloneURL, &r.GiteaURL, &r.UpdatedAt)
 	if err != nil {
 		return r, err
 	}
@@ -336,8 +337,10 @@ func atoi(s string) int {
 	return n
 }
 
+const repoColumns = `id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at,tags,readme_summary,top_files,clone_url,gitea_url,updated_at`
+
 func (s *Service) getRepo(id string) (model.Repository, error) {
-	r, err := scanRepo(s.DB.QueryRow(`SELECT id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at,tags,readme_summary,top_files FROM repositories WHERE id=?`, id))
+	r, err := scanRepo(s.DB.QueryRow(`SELECT `+repoColumns+` FROM repositories WHERE id=?`, id))
 	if err == sql.ErrNoRows {
 		return r, errf(http.StatusNotFound, "REPO_NOT_FOUND", "仓库不存在")
 	}
@@ -345,7 +348,7 @@ func (s *Service) getRepo(id string) (model.Repository, error) {
 }
 
 func (s *Service) ListRepos(query string, includeBranches, includePRs bool) ([]model.Repository, error) {
-	rows, err := s.DB.Query(`SELECT id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at,tags,readme_summary,top_files FROM repositories ORDER BY rowid`)
+	rows, err := s.DB.Query(`SELECT `+repoColumns+` FROM repositories ORDER BY rowid`)
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +401,7 @@ func (s *Service) CloneURL(id string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"ssh_url": r.SSHURL, "clone_command": r.CloneCommand}, nil
+	return map[string]string{"ssh_url": r.SSHURL, "clone_url": r.CloneURL, "clone_command": r.CloneCommand}, nil
 }
 
 // ---------- providers / assistants / skills ----------
@@ -407,13 +410,13 @@ func (s *Service) Providers() []model.ProviderInfo {
 		{ID: "deepseek", Name: "DeepSeek", Models: []string{"deepseek-chat", "deepseek-reasoner"}, MaxConcurrency: s.Config.ProviderMaxConcurrency},
 		{ID: "openai", Name: "OpenAI", Models: []string{"gpt-4.1", "gpt-4.1-mini", "o4-mini"}, MaxConcurrency: s.Config.ProviderMaxConcurrency},
 		{ID: "anthropic", Name: "Anthropic", Models: []string{"claude-sonnet-4-5", "claude-opus-4-1"}, MaxConcurrency: 4},
-		{ID: "mock", Name: "MockProvider", Models: []string{"mock-script-v1"}, MaxConcurrency: 16},
+		{ID: "custom", Name: "自定义", Models: []string{}, MaxConcurrency: s.Config.ProviderMaxConcurrency},
 	}
 }
 
 func providerExists(idOrName string) (string, bool) {
 	for _, p := range []struct{ id, name string }{
-		{"deepseek", "DeepSeek"}, {"openai", "OpenAI"}, {"anthropic", "Anthropic"}, {"mock", "MockProvider"},
+		{"deepseek", "DeepSeek"}, {"openai", "OpenAI"}, {"anthropic", "Anthropic"}, {"custom", "自定义"},
 	} {
 		if strings.EqualFold(p.id, idOrName) || strings.EqualFold(p.name, idOrName) {
 			return p.name, true
@@ -423,7 +426,7 @@ func providerExists(idOrName string) (string, bool) {
 }
 
 func (s *Service) ListAssistants() ([]model.Assistant, error) {
-	rows, err := s.DB.Query(`SELECT id,key,kind,name,bot,provider,model,supports_vision,enabled,prompt,tools,max_steps,version,updated_at FROM assistants ORDER BY rowid`)
+	rows, err := s.DB.Query(`SELECT id,key,kind,name,bot,provider,model,supports_vision,enabled,prompt,tools,max_steps,version,updated_at,base_url,api_key FROM assistants ORDER BY rowid`)
 	if err != nil {
 		return nil, err
 	}
@@ -450,10 +453,11 @@ func scanAssistant(sc interface{ Scan(...any) error }) (model.Assistant, error) 
 	var a model.Assistant
 	var vision, enabled int
 	var tools string
-	err := sc.Scan(&a.ID, &a.Key, &a.Kind, &a.Name, &a.Bot, &a.Provider, &a.Model, &vision, &enabled, &a.Prompt, &tools, &a.MaxSteps, &a.Version, &a.UpdatedAt)
+	err := sc.Scan(&a.ID, &a.Key, &a.Kind, &a.Name, &a.Bot, &a.Provider, &a.Model, &vision, &enabled, &a.Prompt, &tools, &a.MaxSteps, &a.Version, &a.UpdatedAt, &a.BaseURL, &a.APIKey)
 	if err != nil {
 		return a, err
 	}
+	a.HasAPIKey = strings.TrimSpace(a.APIKey) != ""
 	a.SupportsVision = i2b(vision)
 	a.Enabled = i2b(enabled)
 	_ = json.Unmarshal([]byte(tools), &a.Tools)
@@ -465,7 +469,7 @@ func scanAssistant(sc interface{ Scan(...any) error }) (model.Assistant, error) 
 }
 
 func (s *Service) getAssistant(idOrKey string) (model.Assistant, error) {
-	a, err := scanAssistant(s.DB.QueryRow(`SELECT id,key,kind,name,bot,provider,model,supports_vision,enabled,prompt,tools,max_steps,version,updated_at FROM assistants WHERE id=? OR key=?`, idOrKey, idOrKey))
+	a, err := scanAssistant(s.DB.QueryRow(`SELECT id,key,kind,name,bot,provider,model,supports_vision,enabled,prompt,tools,max_steps,version,updated_at,base_url,api_key FROM assistants WHERE id=? OR key=?`, idOrKey, idOrKey))
 	if err == sql.ErrNoRows {
 		return a, errf(http.StatusNotFound, "ASSISTANT_NOT_FOUND", "助手不存在")
 	}
@@ -496,13 +500,52 @@ func (s *Service) skillsForAssistant(asstID string) []model.Skill {
 }
 
 type AssistantPatch struct {
-	Provider       string `json:"provider"`
-	ProviderID     string `json:"provider_id"`
-	Model          string `json:"model"`
-	SupportsVision *bool  `json:"supports_vision"`
-	SystemPrompt   string `json:"system_prompt"`
-	Prompt         string `json:"prompt"`
-	Version        *int   `json:"version"`
+	Provider       string  `json:"provider"`
+	ProviderID     string  `json:"provider_id"`
+	Model          string  `json:"model"`
+	BaseURL        *string `json:"base_url"`
+	APIKey         *string `json:"api_key"`
+	ClearAPIKey    bool    `json:"clear_api_key"`
+	SupportsVision *bool   `json:"supports_vision"`
+	SystemPrompt   string  `json:"system_prompt"`
+	Prompt         string  `json:"prompt"`
+	Version        *int    `json:"version"`
+}
+
+type AssistantModelsInput struct {
+	ProviderID string `json:"provider_id"`
+	BaseURL    string `json:"base_url"`
+	APIKey     string `json:"api_key"`
+}
+
+// AssistantModels lists models from the provider endpoint using the assistant's
+// saved settings overlaid with the values currently typed in the config form.
+func (s *Service) AssistantModels(id string, in AssistantModelsInput) ([]string, error) {
+	cur, err := s.getAssistant(id)
+	if err != nil {
+		return nil, err
+	}
+	if in.ProviderID != "" {
+		name, ok := providerExists(in.ProviderID)
+		if !ok {
+			return nil, errf(http.StatusBadRequest, "INVALID_PROVIDER", "未知的 Provider")
+		}
+		cur.Provider = name
+	}
+	if v := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"); v != "" {
+		if !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
+			return nil, errf(http.StatusBadRequest, "INVALID_BASE_URL", "Base URL 必须以 http:// 或 https:// 开头")
+		}
+		cur.BaseURL = v
+	}
+	if v := strings.TrimSpace(in.APIKey); v != "" {
+		cur.APIKey = v
+	}
+	l, err := s.llmEndpoint(cur)
+	if err != nil {
+		return nil, err
+	}
+	return l.listModels()
 }
 
 func (s *Service) PatchAssistant(id string, p AssistantPatch) (model.Assistant, error) {
@@ -527,6 +570,23 @@ func (s *Service) PatchAssistant(id string, p AssistantPatch) (model.Assistant, 
 	if strings.TrimSpace(p.Model) != "" {
 		cur.Model = strings.TrimSpace(p.Model)
 	}
+	if p.BaseURL != nil {
+		cur.BaseURL = strings.TrimRight(strings.TrimSpace(*p.BaseURL), "/")
+		if cur.BaseURL != "" && !strings.HasPrefix(cur.BaseURL, "http://") && !strings.HasPrefix(cur.BaseURL, "https://") {
+			return cur, errf(http.StatusBadRequest, "INVALID_BASE_URL", "Base URL 必须以 http:// 或 https:// 开头")
+		}
+	}
+	if p.ClearAPIKey {
+		cur.APIKey = ""
+	}
+	if p.APIKey != nil && strings.TrimSpace(*p.APIKey) != "" {
+		cur.APIKey = strings.TrimSpace(*p.APIKey)
+	}
+	if strings.EqualFold(cur.Provider, "自定义") || strings.EqualFold(cur.Provider, "custom") {
+		if cur.BaseURL == "" {
+			return cur, errf(http.StatusBadRequest, "INVALID_BASE_URL", "自定义 Provider 必须填写 Base URL")
+		}
+	}
 	if p.SupportsVision != nil {
 		cur.SupportsVision = *p.SupportsVision
 	}
@@ -542,8 +602,8 @@ func (s *Service) PatchAssistant(id string, p AssistantPatch) (model.Assistant, 
 	}
 	cur.Version++
 	cur.UpdatedAt = nowRFC()
-	_, err = s.DB.Exec(`UPDATE assistants SET provider=?,model=?,supports_vision=?,prompt=?,version=?,updated_at=? WHERE id=?`,
-		cur.Provider, cur.Model, b2i(cur.SupportsVision), cur.Prompt, cur.Version, cur.UpdatedAt, cur.ID)
+	_, err = s.DB.Exec(`UPDATE assistants SET provider=?,model=?,base_url=?,api_key=?,supports_vision=?,prompt=?,version=?,updated_at=? WHERE id=?`,
+		cur.Provider, cur.Model, cur.BaseURL, cur.APIKey, b2i(cur.SupportsVision), cur.Prompt, cur.Version, cur.UpdatedAt, cur.ID)
 	if err != nil {
 		return cur, err
 	}
@@ -723,22 +783,22 @@ func (s *Service) MarkAllNotificationsRead() int {
 var sshKeyRe = regexp.MustCompile(`^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))\s+[A-Za-z0-9+/=]+`)
 
 func (s *Service) ListSSHKeys() ([]model.SSHKey, map[string]string, error) {
-	rows, err := s.DB.Query(`SELECT id,title,public_key,fingerprint,gitea_key_id,created_at FROM ssh_keys ORDER BY rowid`)
+	c, err := s.giteaClientForUser(s.actorUsername(), "")
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
-	var out []model.SSHKey
-	for rows.Next() {
-		var k model.SSHKey
-		if err := rows.Scan(&k.ID, &k.Title, &k.PublicKey, &k.Fingerprint, &k.GiteaKeyID, &k.CreatedAt); err == nil {
-			out = append(out, k)
-		}
+	keys, err := c.listSSHKeys()
+	if err != nil {
+		return nil, nil, giteaToAPIError(err)
 	}
-	if out == nil {
-		out = []model.SSHKey{}
+	out := make([]model.SSHKey, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, model.SSHKey{
+			ID: fmt.Sprintf("key-%d", k.ID), Title: k.Title, PublicKey: k.Key,
+			Fingerprint: k.Fingerprint, GiteaKeyID: int(k.ID), CreatedAt: k.CreatedAt,
+		})
 	}
-	clone := map[string]string{"clone_example": "ssh://git@git.internal:2222/acme/shop-api.git"}
+	clone := map[string]string{"clone_example": ""}
 	var sshURL string
 	if err := s.DB.QueryRow(`SELECT ssh_url FROM repositories ORDER BY rowid LIMIT 1`).Scan(&sshURL); err == nil && sshURL != "" {
 		clone["clone_example"] = sshURL
@@ -764,34 +824,33 @@ func (s *Service) AddSSHKey(title, publicKey string) (model.SSHKey, error) {
 	if !sshKeyRe.MatchString(publicKey) {
 		return model.SSHKey{}, errf(http.StatusBadRequest, "INVALID_PUBLIC_KEY", "请输入合法的 OpenSSH 公钥(ssh-ed25519 / ssh-rsa / ecdsa-sha2-nistp256...)")
 	}
-	sum := sha256.Sum256([]byte(publicKey))
-	fp := "SHA256:" + hex.EncodeToString(sum[:])[:28]
-	var dup int
-	_ = s.DB.QueryRow(`SELECT count(*) FROM ssh_keys WHERE fingerprint=?`, fp).Scan(&dup)
-	if dup > 0 {
-		return model.SSHKey{}, errf(http.StatusConflict, "DUPLICATE_KEY", "该公钥已绑定")
+	c, err := s.giteaClientForUser(s.actorUsername(), "")
+	if err != nil {
+		return model.SSHKey{}, err
+	}
+	key, err := c.addSSHKey(title, publicKey)
+	if err != nil {
+		return model.SSHKey{}, giteaToAPIError(err)
 	}
 	k := model.SSHKey{
-		ID: s.nextID("key"), Title: title, PublicKey: publicKey, Fingerprint: fp,
-		GiteaKeyID: s.nextCounter("next_ssh_number") + 10, CreatedAt: nowRFC(),
+		ID: fmt.Sprintf("key-%d", key.ID), Title: key.Title, PublicKey: key.Key,
+		Fingerprint: key.Fingerprint, GiteaKeyID: int(key.ID), CreatedAt: key.CreatedAt,
 	}
-	_, err := s.DB.Exec(`INSERT INTO ssh_keys(id,title,public_key,fingerprint,gitea_key_id,created_at) VALUES(?,?,?,?,?,?)`,
-		k.ID, k.Title, k.PublicKey, k.Fingerprint, k.GiteaKeyID, k.CreatedAt)
-	if err != nil {
-		return k, err
-	}
-	s.audit("ssh_key.add", "ssh_key", k.ID, map[string]any{"title": title})
+	s.audit("ssh_key.add", "ssh_key", k.ID, map[string]any{"title": title, "gitea_key_id": key.ID})
 	return k, nil
 }
 
 func (s *Service) DeleteSSHKey(id string) error {
-	res, err := s.DB.Exec(`DELETE FROM ssh_keys WHERE id=?`, id)
+	keyID, err := strconv.ParseInt(strings.TrimPrefix(id, "key-"), 10, 64)
+	if err != nil || keyID <= 0 {
+		return errf(http.StatusBadRequest, "INVALID_KEY_ID", "SSH 公钥 ID 无效")
+	}
+	c, err := s.giteaClientForUser(s.actorUsername(), "")
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return errf(http.StatusNotFound, "KEY_NOT_FOUND", "SSH 公钥不存在")
+	if err := c.deleteSSHKey(keyID); err != nil {
+		return giteaToAPIError(err)
 	}
 	s.audit("ssh_key.delete", "ssh_key", id, nil)
 	return nil
