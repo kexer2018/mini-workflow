@@ -82,6 +82,8 @@ export type CommentPayload = {
   is_fix?: boolean;
   issue_number?: number | null;
   protected_hits?: string[];
+  sandbox_mode?: string;
+  sandbox_image?: string;
   fixed_findings?: number;
   check?: string;
   run_id?: string;
@@ -109,11 +111,18 @@ export type Run = {
   created_at: string; queued_at?: string; started_at?: string; ended_at?: string; heartbeat_at?: string;
   duration_ms?: number; error?: string; retryable?: boolean; failed_phase?: string;
   trigger_comment_id?: string; placeholder_comment_id?: string; comment_id?: string;
-  requirement_id?: string; task_id?: string; repository_id?: string; pull_request_id?: string;
+  requirement_id?: string; task_id?: string; repository_id?: string; repository_name?: string; pull_request_id?: string;
   subject: RunSubject; wait_reason?: string; queue_position?: number; can_cancel: boolean;
   finding_ids?: string[]; steps?: RunStep[];
 };
-export type RunBoard = { server_time: string; queued: Run[]; running: Run[]; terminal: Run[] };
+export type RunBoardStats = {
+  completed_24h: number; failed_24h: number; avg_queue_wait_seconds: number;
+  hourly_completed: number[]; hourly_labels: string[];
+};
+export type RunBoard = {
+  server_time: string; queued: Run[]; running: Run[]; terminal: Run[];
+  stats?: RunBoardStats;
+};
 export type HostStatus = {
   server_time: string; host_id: string; name: string; online: boolean; heartbeat_at: string;
   heartbeat_age_seconds: number;
@@ -129,7 +138,7 @@ export type HostStatus = {
   };
   providers: { id: string; name: string; inflight: number; max_concurrency: number }[];
   workers: { id: string; version: string; online: boolean; last_heartbeat_at: string; heartbeat_age_seconds: number }[];
-  sandbox: { image: string; digest: string };
+  sandbox: { image: string; digest: string; mode?: string; runtime_version?: string; fallback_reason?: string };
   measured_at: string;
 };
 export type PRListRef = { id: string; number: number; title: string; state: string };
@@ -175,11 +184,19 @@ export type Skill = {
   id: string; assistant_id: string; name: string; description: string; applies_to: string;
   content_md: string; version: number; created_at?: string; updated_at?: string;
 };
+export type AssistantRecentRun = {
+  id: string; kind: string; mode: string; status: string; subject_title?: string;
+  created_at: string; ended_at?: string; duration_ms?: number; error?: string;
+};
+export type AssistantStats = {
+  assistants: number; providers: number; skills: number; calls_24h: number; success_rate: number;
+};
 export type Assistant = {
   id: string; key: string; kind: string; name: string; bot: string; provider: string; model: string;
   base_url: string; api_key?: string; has_api_key: boolean;
   supports_vision: boolean; enabled: boolean; prompt: string; tools: string[]; max_steps: number;
   version: number; updated_at?: string; skills: Skill[];
+  call_count_24h?: number; success_rate_24h?: number; recent_runs?: AssistantRecentRun[];
 };
 export type ProviderInfo = { id: string; name: string; models: string[]; max_concurrency: number };
 export type Notification = { id: string; kind: string; text: string; route?: string; read: boolean; created_at: string };

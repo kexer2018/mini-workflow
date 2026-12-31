@@ -260,11 +260,13 @@ func DecomposeDrafts(title, body string, repos []model.Repository, filesByRepo m
 func milestones(kind, mode string) []string {
 	if kind == model.RunKindImplement && mode == model.RunModeFixFinding {
 		return []string{
-			"校验 PR head 与 finding 状态",
-			"读取接受建议与当前文件内容",
-			"调用模型生成修复变更",
-			"提交到当前 PR 分支(不新建 PR)",
-			"更新 PR head_sha 并标记评审过期",
+			"准备沙箱并检出 PR 分支",
+			"读取审查意见与相关文件",
+			"调用开发助手生成修复变更",
+			"在沙箱应用修复并校验受保护路径",
+			"在沙箱运行测试/构建",
+			"回收 patch 并复核修复变更",
+			"推送提交到 PR 分支并更新 findings",
 		}
 	}
 	switch kind {
@@ -273,7 +275,15 @@ func milestones(kind, mode string) []string {
 	case model.RunKindRepoIndex:
 		return []string{"读取 Gitea 分支与文件树", "读取 README / 清单 / 关键文件并提取符号", "写入快照索引"}
 	case model.RunKindImplement:
-		return []string{"读取任务、需求与仓库文件", "调用模型生成代码变更", "在 Gitea 创建分支并提交文件", "在 Gitea 创建 Pull Request"}
+		return []string{
+			"准备沙箱并克隆仓库分支",
+			"读取仓库文件与上下文",
+			"调用开发助手生成代码变更",
+			"在沙箱应用变更并校验受保护路径",
+			"在沙箱运行测试/构建",
+			"回收 patch 并复核变更",
+			"推送分支到 Gitea 并创建 PR",
+		}
 	case model.RunKindReview:
 		return []string{"读取 Gitea PR diff", "调用模型输出结构化审查意见", "校验并写入 review_result"}
 	case model.RunKindDiagnose:

@@ -292,6 +292,7 @@ type Run struct {
 	RequirementID        string       `json:"requirement_id,omitempty"`
 	TaskID               string       `json:"task_id,omitempty"`
 	RepositoryID         string       `json:"repository_id,omitempty"`
+	RepositoryName       string       `json:"repository_name,omitempty"`
 	PullRequestID        string       `json:"pull_request_id,omitempty"`
 	Subject              RunSubject   `json:"subject"`
 	WaitReason           string       `json:"wait_reason,omitempty"`
@@ -302,10 +303,19 @@ type Run struct {
 }
 
 type RunBoard struct {
-	ServerTime string `json:"server_time"`
-	Queued     []Run  `json:"queued"`
-	Running    []Run  `json:"running"`
-	Terminal   []Run  `json:"terminal"`
+	ServerTime string        `json:"server_time"`
+	Queued     []Run         `json:"queued"`
+	Running    []Run         `json:"running"`
+	Terminal   []Run         `json:"terminal"`
+	Stats      RunBoardStats `json:"stats"`
+}
+
+type RunBoardStats struct {
+	Completed24h        int      `json:"completed_24h"`
+	Failed24h           int      `json:"failed_24h"`
+	AvgQueueWaitSeconds float64  `json:"avg_queue_wait_seconds"`
+	HourlyCompleted     []int    `json:"hourly_completed"`
+	HourlyLabels        []string `json:"hourly_labels"`
 }
 
 type HostCapacity struct {
@@ -349,8 +359,11 @@ type WorkerInfo struct {
 }
 
 type SandboxInfo struct {
-	Image  string `json:"image"`
-	Digest string `json:"digest"`
+	Image          string `json:"image"`
+	Digest         string `json:"digest"`
+	Mode           string `json:"mode,omitempty"`
+	RuntimeVersion string `json:"runtime_version,omitempty"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
 }
 
 type HostStatus struct {
@@ -578,24 +591,47 @@ type Skill struct {
 }
 
 type Assistant struct {
-	ID             string   `json:"id"`
-	Key            string   `json:"key"`
-	Kind           string   `json:"kind"`
-	Name           string   `json:"name"`
-	Bot            string   `json:"bot"`
-	Provider       string   `json:"provider"`
-	Model          string   `json:"model"`
-	BaseURL        string   `json:"base_url"`
-	APIKey         string   `json:"api_key"`
-	HasAPIKey      bool     `json:"has_api_key"`
-	SupportsVision bool     `json:"supports_vision"`
-	Enabled        bool     `json:"enabled"`
-	Prompt         string   `json:"prompt"`
-	Tools          []string `json:"tools"`
-	MaxSteps       int      `json:"max_steps"`
-	Version        int      `json:"version"`
-	UpdatedAt      string   `json:"updated_at,omitempty"`
-	Skills         []Skill  `json:"skills"`
+	ID             string               `json:"id"`
+	Key            string               `json:"key"`
+	Kind           string               `json:"kind"`
+	Name           string               `json:"name"`
+	Bot            string               `json:"bot"`
+	Provider       string               `json:"provider"`
+	Model          string               `json:"model"`
+	BaseURL        string               `json:"base_url"`
+	APIKey         string               `json:"api_key"`
+	HasAPIKey      bool                 `json:"has_api_key"`
+	SupportsVision bool                 `json:"supports_vision"`
+	Enabled        bool                 `json:"enabled"`
+	Prompt         string               `json:"prompt"`
+	Tools          []string             `json:"tools"`
+	MaxSteps       int                  `json:"max_steps"`
+	Version        int                  `json:"version"`
+	UpdatedAt      string               `json:"updated_at,omitempty"`
+	Skills         []Skill              `json:"skills"`
+	CallCount24h   int                  `json:"call_count_24h"`
+	SuccessRate24h int                  `json:"success_rate_24h"`
+	RecentRuns     []AssistantRecentRun `json:"recent_runs,omitempty"`
+}
+
+type AssistantRecentRun struct {
+	ID           string `json:"id"`
+	Kind         string `json:"kind"`
+	Mode         string `json:"mode"`
+	Status       string `json:"status"`
+	SubjectTitle string `json:"subject_title,omitempty"`
+	CreatedAt    string `json:"created_at"`
+	EndedAt      string `json:"ended_at,omitempty"`
+	DurationMs   int64  `json:"duration_ms,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+type AssistantStats struct {
+	Assistants  int `json:"assistants"`
+	Providers   int `json:"providers"`
+	Skills      int `json:"skills"`
+	Calls24h    int `json:"calls_24h"`
+	SuccessRate int `json:"success_rate"`
 }
 
 type ProviderInfo struct {

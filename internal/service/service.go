@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"mini-workflow/internal/model"
+	"mini-workflow/internal/sandbox"
 	"mini-workflow/internal/store"
 )
 
@@ -56,6 +58,19 @@ type Config struct {
 	CSRFToken              string
 	DSHBin                 string
 	DSHTimeout             time.Duration
+	SandboxMode            string
+	SandboxNetwork         string
+	SandboxWorkspaceRoot   string
+	SandboxSocket          string
+	SandboxUID             int
+	SandboxGID             int
+	SandboxExecTimeout     time.Duration
+	SandboxTestCmd         string
+	SandboxMaxRepair       int
+	SandboxGitInsecureTLS  bool
+	// GiteaURL is the pre-configured code hosting endpoint shown on the login
+	// page and used when the client leaves the Gitea URL blank.
+	GiteaURL string
 }
 
 func DefaultConfig() Config {
@@ -80,20 +95,27 @@ func DefaultConfig() Config {
 		WorkspaceDiskGB:        100,
 		CSRFToken:              "dev-csrf-token",
 		DSHTimeout:             5 * time.Minute,
+		SandboxMode:            "auto",
+		SandboxNetwork:         "none",
+		SandboxWorkspaceRoot:   "data/workspaces",
+		SandboxExecTimeout:     3 * time.Minute,
+		SandboxMaxRepair:       2,
 	}
 }
 
 type Service struct {
-	DB     *sql.DB
-	Hub    *Hub
-	Config Config
+	DB      *sql.DB
+	Hub     *Hub
+	Config  Config
+	Sandbox sandbox.Runtime
 
-	idMu    sync.Mutex
-	schedMu sync.Mutex
-	hbMu    sync.Mutex
-	lastHB  time.Time
-	started time.Time
-	wakeCh  chan struct{}
+	idMu       sync.Mutex
+	schedMu    sync.Mutex
+	hbMu       sync.Mutex
+	lastHB     time.Time
+	lastSlotAt time.Time
+	started    time.Time
+	wakeCh     chan struct{}
 
 	authMu  sync.RWMutex
 	actor   model.User
@@ -101,13 +123,48 @@ type Service struct {
 }
 
 func New(st *store.Store, cfg Config) *Service {
+	rt := sandbox.NewRuntime(sandbox.Options{
+		Mode:          cfg.SandboxMode,
+		WorkspaceRoot: cfg.SandboxWorkspaceRoot,
+		Image:         cfg.SandboxImage,
+		SocketPath:    cfg.SandboxSocket,
+		NetworkMode:   cfg.SandboxNetwork,
+		UID:           cfg.SandboxUID,
+		GID:           cfg.SandboxGID,
+		CPUQuota:      cfg.CPUQuota,
+		MemoryMB:      int64(cfg.MemPerSandboxGB) * 1024,
+		ExecTimeout:   cfg.SandboxExecTimeout,
+	})
+	if rt.Mode() == "docker" {
+		// OrbStack/Docker Desktop VMs may have fewer resources than the host;
+		// schedule against the Docker daemon's reported CPU/memory.
+		sctx, scancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		if stDocker, serr := rt.Stats(sctx); serr == nil {
+			if stDocker.CPUCores > 0 {
+				cfg.HostCPUCores = stDocker.CPUCores
+			}
+			if stDocker.MemGB > 0 {
+				cfg.HostMemGB = int(math.Round(stDocker.MemGB))
+			}
+		}
+		scancel()
+	} else if stHost, herr := sandbox.ProbeHost(cfg.SandboxWorkspaceRoot); herr == nil {
+		if stHost.CPUCores > 0 {
+			cfg.HostCPUCores = stHost.CPUCores
+		}
+		if stHost.MemGB > 0 {
+			cfg.HostMemGB = int(math.Round(stHost.MemGB))
+		}
+	}
 	s := &Service{
-		DB:      st.DB,
-		Hub:     NewHub(),
-		Config:  cfg,
-		started: time.Now().UTC(),
-		lastHB:  time.Now().UTC(),
-		wakeCh:  make(chan struct{}, 1),
+		DB:         st.DB,
+		Hub:        NewHub(),
+		Config:     cfg,
+		Sandbox:    rt,
+		started:    time.Now().UTC(),
+		lastHB:     time.Now().UTC(),
+		lastSlotAt: time.Now().UTC(),
+		wakeCh:     make(chan struct{}, 1),
 	}
 	s.migrateLegacyAssistantProfiles()
 	return s
@@ -133,8 +190,8 @@ func (s *Service) migrateLegacyAssistantProfiles() {
 	}
 	type legacy struct {
 		id, provider, model, baseURL, apiKey, prompt, updatedAt string
-		vision                                                 int
-		version                                                int
+		vision                                                  int
+		version                                                 int
 	}
 	var todo []legacy
 	for rows.Next() {
@@ -167,6 +224,7 @@ func (s *Service) migrateLegacyAssistantProfiles() {
 
 // Start launches the scheduler loop and heartbeat updater.
 func (s *Service) Start() {
+	go s.reconcileSandboxState()
 	go s.schedulerLoop()
 }
 
@@ -181,6 +239,7 @@ func (s *Service) heartbeat() {
 	s.hbMu.Lock()
 	s.lastHB = time.Now().UTC()
 	s.hbMu.Unlock()
+	s.renewSandboxSlotsIfDue()
 }
 
 func (s *Service) lastHeartbeat() time.Time {
@@ -404,7 +463,7 @@ func (s *Service) getRepo(id string) (model.Repository, error) {
 }
 
 func (s *Service) ListRepos(query string, includeBranches, includePRs bool) ([]model.Repository, error) {
-	rows, err := s.DB.Query(`SELECT `+repoColumns+` FROM repositories ORDER BY rowid`)
+	rows, err := s.DB.Query(`SELECT ` + repoColumns + ` FROM repositories ORDER BY rowid`)
 	if err != nil {
 		return nil, err
 	}
@@ -497,13 +556,87 @@ func (s *Service) ListAssistants() ([]model.Assistant, error) {
 	}
 	rows.Close()
 	username := s.actorUsername()
+	cutoff24 := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
 	for i := range all {
 		all[i] = s.effectiveAssistant(all[i], username)
+		all[i].RecentRuns = s.assistantRecentRuns(all[i].Key, 4)
+		all[i].CallCount24h, all[i].SuccessRate24h = s.assistantCallStats(all[i].Key, cutoff24)
 	}
 	if all == nil {
 		all = []model.Assistant{}
 	}
 	return all, nil
+}
+
+func (s *Service) assistantRecentRuns(assistantKey string, limit int) []model.AssistantRecentRun {
+	if limit <= 0 {
+		limit = 4
+	}
+	rows, err := s.DB.Query(`SELECT id,kind,mode,status,requirement_id,task_id,pull_request_id,created_at,started_at,ended_at,error FROM agent_runs WHERE assistant_key=? ORDER BY rowid DESC LIMIT ?`, assistantKey, limit)
+	if err != nil {
+		return []model.AssistantRecentRun{}
+	}
+	defer rows.Close()
+	out := []model.AssistantRecentRun{}
+	for rows.Next() {
+		var r model.AssistantRecentRun
+		var reqID, taskID, prID, started string
+		if rows.Scan(&r.ID, &r.Kind, &r.Mode, &r.Status, &reqID, &taskID, &prID, &r.CreatedAt, &started, &r.EndedAt, &r.Error) != nil {
+			continue
+		}
+		r.SubjectTitle = runKindLabel(r.Kind)
+		switch {
+		case taskID != "":
+			var title string
+			if s.DB.QueryRow(`SELECT title FROM tasks WHERE id=?`, taskID).Scan(&title) == nil && title != "" {
+				r.SubjectTitle = title
+			}
+		case prID != "":
+			var num int
+			if s.DB.QueryRow(`SELECT number FROM pull_requests WHERE id=?`, prID).Scan(&num) == nil {
+				r.SubjectTitle = fmt.Sprintf("PR #%d", num)
+			}
+		case reqID != "":
+			var title string
+			if s.DB.QueryRow(`SELECT title FROM requirements WHERE id=?`, reqID).Scan(&title) == nil && title != "" {
+				r.SubjectTitle = title
+			}
+		}
+		startT, e1 := time.Parse(time.RFC3339, started)
+		endT, e2 := time.Parse(time.RFC3339, r.EndedAt)
+		if e1 == nil && e2 == nil && !endT.Before(startT) {
+			r.DurationMs = endT.Sub(startT).Milliseconds()
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func (s *Service) assistantCallStats(assistantKey, cutoff24 string) (int, int) {
+	var calls, terminal, success int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE assistant_key=? AND created_at >= ?`, assistantKey, cutoff24).Scan(&calls)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE assistant_key=? AND created_at >= ? AND status IN ('succeeded','failed','cancelled')`, assistantKey, cutoff24).Scan(&terminal)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE assistant_key=? AND created_at >= ? AND status='succeeded'`, assistantKey, cutoff24).Scan(&success)
+	rate := 0
+	if terminal > 0 {
+		rate = int(math.Round(float64(success) / float64(terminal) * 100))
+	}
+	return calls, rate
+}
+
+func (s *Service) AssistantStats(providerCount int) model.AssistantStats {
+	cutoff24 := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+	st := model.AssistantStats{Providers: providerCount}
+	_ = s.DB.QueryRow(`SELECT count(*) FROM assistants`).Scan(&st.Assistants)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM skills`).Scan(&st.Skills)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE created_at >= ?`, cutoff24).Scan(&st.Calls24h)
+	var terminal, success int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE created_at >= ? AND status IN ('succeeded','failed','cancelled')`, cutoff24).Scan(&terminal)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE created_at >= ? AND status='succeeded'`, cutoff24).Scan(&success)
+	if terminal > 0 {
+		st.SuccessRate = int(math.Round(float64(success) / float64(terminal) * 100))
+	}
+	return st
 }
 
 func scanAssistant(sc interface{ Scan(...any) error }) (model.Assistant, error) {
@@ -952,30 +1085,51 @@ func (s *Service) DeleteSSHKey(id string) error {
 }
 
 // ---------- host status ----------
-func (s *Service) hostCapacity() model.HostCapacity {
+func (s *Service) hostCapacityFor(cpuCores, memGB int) model.HostCapacity {
 	c := s.Config
-	byCPU := float64(c.HostCPUCores-c.CPUReserve) / c.CPUQuota
-	byMem := float64(c.HostMemGB-c.MemReserveGB) / float64(c.MemPerSandboxGB)
+	if cpuCores <= 0 {
+		cpuCores = c.HostCPUCores
+	}
+	if memGB <= 0 {
+		memGB = c.HostMemGB
+	}
+	byCPU := float64(cpuCores-c.CPUReserve) / c.CPUQuota
+	byMem := float64(memGB-c.MemReserveGB) / float64(c.MemPerSandboxGB)
 	physical := int(math.Floor(math.Min(byCPU, byMem)))
 	if physical < 1 {
 		physical = 1
 	}
 	return model.HostCapacity{
-		CPUCores: c.HostCPUCores, MemGB: c.HostMemGB, CPUReserve: c.CPUReserve, MemReserveGB: c.MemReserveGB,
+		CPUCores: cpuCores, MemGB: memGB, CPUReserve: c.CPUReserve, MemReserveGB: c.MemReserveGB,
 		CPUQuota: c.CPUQuota, MemPerSandboxGB: c.MemPerSandboxGB, Overcommit: c.Overcommit,
 		PhysicalSlots: physical, MaxConcurrent: physical * c.Overcommit,
 		PerUserLimit: c.PerUserLimit, ProviderMaxConcurrent: c.ProviderMaxConcurrency,
 	}
 }
 
+func (s *Service) hostCapacity() model.HostCapacity {
+	return s.hostCapacityFor(s.Config.HostCPUCores, s.Config.HostMemGB)
+}
+
 func (s *Service) HostStatus() model.HostStatus {
-	cap := s.hostCapacity()
 	now := time.Now().UTC()
 	nowS := now.Format(time.RFC3339)
-	var sandboxRunning, runningTotal, queued int
+	statCtx, statCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	stats, statErr := s.Sandbox.Stats(statCtx)
+	info := s.Sandbox.Info(statCtx)
+	statCancel()
+	cap := s.hostCapacity()
+	if statErr == nil && stats.CPUCores > 0 && stats.MemGB > 0 {
+		cap = s.hostCapacityFor(stats.CPUCores, int(math.Round(stats.MemGB)))
+	}
+	var sandboxRunning, runningTotal, queued, slotsLeased int
 	var oldestQueued string
 	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE status='running' AND needs_sandbox=1`).Scan(&sandboxRunning)
 	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE status='running'`).Scan(&runningTotal)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM sandbox_slot s JOIN agent_runs r ON r.id=s.run_id WHERE r.status='running'`).Scan(&slotsLeased)
+	if slotsLeased > sandboxRunning {
+		slotsLeased = sandboxRunning
+	}
 	rows, err := s.DB.Query(`SELECT created_at FROM agent_runs WHERE status='queued'`)
 	var waitSec int
 	if err == nil {
@@ -1004,25 +1158,43 @@ func (s *Service) HostStatus() model.HostStatus {
 		hbAge = 0
 	}
 	diskUsed := 12.6 + float64(sandboxRunning)*1.8
+	diskTotal := s.Config.WorkspaceDiskGB
+	if statErr == nil {
+		diskUsed = stats.DiskUsedGB
+		diskTotal = stats.DiskTotalGB
+	}
+	sbInfo := model.SandboxInfo{Image: s.Config.SandboxImage, Digest: s.Config.SandboxDigest}
+	if info.Mode != "" {
+		sbInfo.Mode = info.Mode
+		sbInfo.RuntimeVersion = info.Version
+		sbInfo.FallbackReason = info.FallbackReason
+		if info.Image != "" {
+			sbInfo.Image = info.Image
+		}
+		if info.Digest != "" {
+			sbInfo.Digest = info.Digest
+		}
+	}
+	runtimeMode := s.Sandbox.Mode()
 	online := hbAge < 45
 	return model.HostStatus{
 		ServerTime: nowS, HostID: s.Config.HostID, Name: s.Config.HostName, Online: online,
 		HeartbeatAt: hb.Format(time.RFC3339), HeartbeatAgeSeconds: hbAge,
 		Capacity: cap,
 		Usage: model.HostUsage{
-			SlotsUsed: sandboxRunning, SandboxRunning: sandboxRunning, ProviderInflight: runningTotal,
+			SlotsUsed: slotsLeased, SandboxRunning: sandboxRunning, ProviderInflight: runningTotal,
 			Queued: queued, OldestQueueWaitSeconds: waitSec,
-			WorkspaceDiskUsedGB: math.Round(diskUsed*100) / 100, WorkspaceDiskTotalGB: s.Config.WorkspaceDiskGB,
+			WorkspaceDiskUsedGB: math.Round(diskUsed*100) / 100, WorkspaceDiskTotalGB: math.Round(diskTotal*100) / 100,
 			WorkspaceDiskMeasuredAt: nowS,
 		},
 		Providers: []model.ProviderUsage{{
 			ID: s.Config.ProviderID, Name: s.Config.ProviderName, Inflight: runningTotal, MaxConcurrency: s.Config.ProviderMaxConcurrency,
 		}},
 		Workers: []model.WorkerInfo{{
-			ID: s.Config.WorkerID, Version: "1.0.0-dev", Online: online,
+			ID: s.Config.WorkerID, Version: "1.0.0-" + runtimeMode, Online: online,
 			LastHeartbeatAt: hb.Format(time.RFC3339), HeartbeatAgeSeconds: hbAge,
 		}},
-		Sandbox:    model.SandboxInfo{Image: s.Config.SandboxImage, Digest: s.Config.SandboxDigest},
+		Sandbox:    sbInfo,
 		MeasuredAt: nowS,
 	}
 }

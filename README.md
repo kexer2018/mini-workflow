@@ -2,7 +2,7 @@
 
 Mini Workflow 是一个以 Gitea 为起点的 **AI 原生研发工作台**：把「需求 → 拆解 → 任务 → 绑定仓库/Issue → AI 开发 → PR → Review → 修复 → CI → 人工合并」串成一条可审计、可恢复、可观测的研发流水线。它不是让 AI 直接改完代码就结束，而是把人、AI 助手、仓库、Issue、PR 和资源队列纳入同一套受控状态机。
 
-当前仓库是一个**可直接本地运行的全栈实现**（Go 后端 + React 前端 + SQLite 持久化 + Mock Provider/SCM/Sandbox），完整实现了设计文档中的核心黄金路径，同时保留向 PostgreSQL、真 Gitea、Docker 沙箱与真实 LLM Provider 演进的结构边界。
+当前仓库是一个**可直接本地运行的全栈实现**（Go 后端 + React 前端 + SQLite 持久化 + 真实 Gitea / LLM 集成 + Docker 沙箱 / Process 开发兜底），完整实现了设计文档中的核心黄金路径，同时保留向 PostgreSQL、独立 worker 与 Nginx 部署演进的结构边界。
 
 ## 解决什么问题
 
@@ -60,7 +60,8 @@ Mini Workflow 是一个以 Gitea 为起点的 **AI 原生研发工作台**：把
 任务 × 仓库绑定 ──► outbox 异步创建 Issue（creating -> open，回填 repo#number）
    │
    ▼
-派发 @开发助手 ──► 资源感知调度（槽位/配额/模型并发）──► Mock 沙箱执行
+派发 @开发助手 ──► 资源感知调度（槽位/配额/模型并发）──► 沙箱执行（Docker 容器 / Process 兜底）
+   │                  克隆仓库 -> 受保护路径校验 -> 应用变更 -> 沙箱测试 -> 失败自动修复 -> 回收 patch -> 推送分支
    │
    ▼
 创建 PR + Diff + CI Check ──► @评审助手 评审 ──► findings
@@ -85,7 +86,9 @@ React 19 SPA（Vite + TypeScript + TanStack Query + React Router）
   ▼
 Go HTTP Server（net/http 路由 + 鉴权/CSRF 中间件 + 静态 SPA 托管）
   ├─ 用例层：需求/任务/绑定/评论、PR/评审/findings/门禁/CI、运行队列/调度、助手/Skill、通知/SSH
-  ├─ Mock Agent Runtime / SCM / Sandbox（本地可运行实现）
+  ├─ 沙箱运行时：internal/sandbox（Docker Engine API 容器隔离；无 Docker 时自动降级 Process 工作区，开发兜底）
+  ├─ Gitea API 适配：仓库/分支/Issue/PR/Diff/Merge/Commit Status/SSH Key
+  ├─ LLM Provider：OpenAI-compatible / Anthropic Messages；需求拆解支持 DSH 只读 Agent
   ├─ SSE Hub（进程内发布订阅）
   └─ SQLite（modernc.org/sqlite，本地开发存储）
 ```
@@ -96,6 +99,7 @@ Go HTTP Server（net/http 路由 + 鉴权/CSRF 中间件 + 静态 SPA 托管）
 | 后端 | Go 1.25、标准库 `net/http`、模块化 service | 同左 + `cmd/worker`、`test/arch` 依赖约束 |
 | 存储 | SQLite 文件（`data/mini-workflow.db`） | PostgreSQL 16 + outbox + 槽位租约 |
 | AI | OpenAI-compatible / Anthropic Messages Provider（`WB_LLM_API_KEY` 等环境变量），未配置时运行失败并提示；需求拆解未配置模型时使用关键词匹配兜底 | OpenAI-compatible / 可扩展 Provider + 工具 loop + Docker 沙箱 |
+| 沙箱 | 开发助手在独立工作区执行：Docker Runtime（Engine API，只读 rootfs、非 root、资源限制、`network=none`、无凭证）优先；Docker 不可用时自动降级 Process Runtime（仅工作区隔离，界面显式标注兜底） | 同左 + 预构建依赖缓存/代理镜像、多 worker 调度 |
 | SCM | Gitea REST API：仓库/分支同步、仓库文件索引、Issue 创建/更新、分支提交与 PR 创建/评审 diff/合并、commit status 检查、SSH key | Gitea Adapter（后续 GitHub/GitLab） |
 | 实时 | SSE + 轮询兜底 | Nginx SSE 调优 + 多 worker 扩展 |
 | 登录 | GitHub 访问令牌 / 自建 Gitea 实例地址 + 用户名密码（各调自身 User API 校验或本地 PBKDF2 账号） | 多 SCM 平台（GitLab/Gitee/自建 GitLab）、可选 OAuth2 Authorization Code + 会话安全加固 |
@@ -126,6 +130,97 @@ Go HTTP Server（net/http 路由 + 鉴权/CSRF 中间件 + 静态 SPA 托管）
 
 ![从分支创建 PR](docs/screenshots/create-pr.png)
 
+## 真实沙盒执行
+
+开发助手(`implement` / `fix_findings`)不再直接让模型 JSON 改写仓库，而是在沙箱工作区完成真实执行链路：
+
+1. **准备沙箱**：按 run 创建独立工作区(`data/workspaces/run-*`)与容器（Docker 模式）；
+2. **宿主克隆**：在工作区克隆目标分支（凭据只通过一次性 `http.extraHeader` 传给宿主机 git，不写入 `.git/config`，容器内无 Gitea/LLM 凭证）；
+3. **读取上下文**：从工作区索引文件树与相关文件内容，调用开发助手生成变更；
+4. **应用变更**：宿主写入工作区前校验路径（禁止绝对路径/`..`/`.git`/符号链接逃逸）与**受保护路径**（命中直接拒绝，提示 `PROTECTED_PATH_BLOCKED`）；
+5. **沙箱测试**：自动探测测试入口（`go.mod` -> `go test ./...`；`package.json` 的 `scripts.test` -> `npm test`，缺依赖时先安装），在沙箱内执行并回收真实输出；
+6. **失败自动修复**：测试失败时把命令/退出码/输出回传模型修复（最多 `WB_SANDBOX_MAX_REPAIR` 次，默认 2），再次应用并测试；
+7. **回收 patch**：在宿主校验 `git diff --cached --no-renames` 的变更路径（再次做受保护路径检查）与非空/大小约束，最终推送内容与沙箱测试通过的 workspace 完全一致；
+8. **推送 Gitea**：创建分支/PR 或向当前 PR 分支追加提交；RunDetail 记录每个真实步骤的命令、退出码、耗时与输出摘要，dev_result 记录沙箱模式与真实测试结论。
+
+### 运行时选择
+
+`WB_SANDBOX_MODE`：
+
+| 值 | 行为 |
+|---|---|
+| `auto`（默认） | 启动时探测 Docker daemon + 沙箱镜像；可用则用 Docker 容器；不可用则降级 Process，并在 `/runs` 宿主卡片显式显示「Process 兜底」及原因 |
+| `docker` | 强制 Docker；daemon/镜像不可用时 run 失败，不降级 |
+| `process` | 强制 Process Runtime（仅工作区目录隔离，非安全边界，开发机调试用） |
+
+### Docker 沙箱镜像
+
+```bash
+docker build -t wb-sandbox:v1.4.2 -f deploy/sandbox/Dockerfile deploy/sandbox
+```
+
+容器约束（`internal/sandbox/docker.go`）：
+- 每个 run 独立容器 + 独立 host bind-mount 工作区；
+- 只读 rootfs、`/tmp` tmpfs（`noexec,nosuid`）、`CapDrop: ALL`、`no-new-privileges`、`PidsLimit`、内存与 CPU 限制；
+- 非 root 运行（默认使用宿主 UID/GID，可用 `WB_SANDBOX_UID/GID` 指定）；
+- 默认 `NetworkMode=none`（完全断网）；依赖需要联网下载时显式设置 `WB_SANDBOX_NETWORK=bridge`（或先在镜像中预热依赖缓存）；
+- 容器带 `wb.managed=true / wb.run_id` 标签；启动时按活跃 run 对账清理孤儿容器与工作区，run 结束/失败/取消时强制删除容器与工作区；
+- 取消运行会通过 context 终止沙箱内进程（Docker 模式 kill 容器，Process 模式 kill 进程组），并释放槽位与 findings 回滚。
+- Docker socket 自动探测:显式 `WB_SANDBOX_SOCKET` > `DOCKER_HOST=unix://...` > `/var/run/docker.sock` > `~/.orbstack/run/docker.sock` > `~/.docker/run/docker.sock` > Colima;因此 OrbStack 无需手写 `/var/run/docker.sock`。
+- 容器容量按 Docker daemon 的 `/info`(NCPU / MemTotal)计算,而不是宿主 OS;OrbStack 常见 8C/8GB 对应 `physical_slots=1 × overcommit 2 = 2` 并发槽位。
+
+### 沙盒相关环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `WB_SANDBOX_MODE` | `auto` | `auto` / `docker` / `process` |
+| `WB_SANDBOX_IMAGE` | `wb-sandbox:v1.4.2` | Docker 沙箱镜像（需提前 build/pull；本机已构建） |
+| `WB_SANDBOX_NETWORK` | `none` | Docker 容器网络模式；默认完全断网 |
+| `WB_SANDBOX_SOCKET` | 自动探测 | 显式指定 Docker unix socket；否则按 `DOCKER_HOST=unix://...` -> `/var/run/docker.sock` -> `~/.orbstack/run/docker.sock` -> `~/.docker/run/docker.sock` -> Colima socket 顺序探测 |
+| `WB_SANDBOX_WORKSPACE_ROOT` | `data/workspaces` | 每 run 工作区根目录 |
+| `WB_SANDBOX_TEST_CMD` | 自动探测 | 覆盖测试命令（经 `sh -c` 在沙箱内执行） |
+| `WB_SANDBOX_EXEC_TIMEOUT_SEC` | `180` | 单次沙箱命令超时 |
+| `WB_SANDBOX_MAX_REPAIR` | `2` | 测试失败后回传模型修复的最大次数；设为 `0` 关闭自动修复 |
+| `WB_SANDBOX_UID` / `WB_SANDBOX_GID` | 宿主当前用户 | Docker 容器内运行 UID/GID |
+| `WB_SANDBOX_GIT_INSECURE_TLS` | `0` | `1` 时宿主 git clone 跳过 TLS 校验（自签证书内网 Gitea 用） |
+
+### 当前限制
+
+- Docker Runtime 通过 Docker Engine API（unix socket）实现；本地开发机无 Docker daemon 时会显示降级提示，而不是假装容器运行；
+- Process 兜底仅隔离工作目录，不隔离文件系统/网络/进程权限，**不能作为生产隔离**；
+- 开发助手目前通过结构化 JSON 变更 + 沙箱测试/修复闭环执行，尚未接入通用多轮 tool-calling 循环（`sandbox_exec` 工具由宿主编排调用）；
+- `dsh` 需求拆解仍是宿主只读临时工作区进程（P2 再容器化）；
+- Gitea commit status 仅投影读取，rerun/日志仍需在 Gitea 侧操作。
+
+## 本地 OrbStack Gitea（当前已启动）
+
+本机已通过 OrbStack 启动本地 Gitea 28.1.0，并完成管理员/示例仓库准备：
+
+| 项目 | 值 |
+|---|---|
+| 容器 | `mini-workflow-gitea`（镜像 `gitea/gitea:28.1.0`，数据卷 `gitea-data`） |
+| Gitea Web / API | `http://localhost:3000` |
+| SSH | `ssh://git@localhost:2222` |
+| 管理员账号 | `kexer` / `miniworkflow123`（`kexer@example.com`） |
+| 示例仓库 | 已清理演示仓库;刷新工作台「仓库列表」会同步你在 Gitea 中创建的真实仓库 |
+
+工作台通过项目根目录 `.env` 自动读取（`cmd/server/main.go` 的 `loadDotEnv`，`.env` 已被 `.gitignore` 忽略）：
+
+```bash
+WB_GITEA_URL=http://localhost:3000
+WB_GITEA_ADMIN_TOKEN=<本地 Gitea admin token>
+```
+
+- 登录页会自动预填 `WB_GITEA_URL`；直接使用 Gitea 账号 `kexer / miniworkflow123` 登录，工作台会调用 Gitea API 生成个人访问令牌并同步仓库/Issue/PR。
+- `/api/auth/config` 公开返回默认 Gitea 地址，登录与注册页均会自动预填。
+- 容器管理命令：
+
+```bash
+docker start mini-workflow-gitea                 # 如容器已停止
+docker logs -f mini-workflow-gitea               # 查看 Gitea 日志
+docker exec -u git mini-workflow-gitea gitea admin user list
+```
+
 ## 快速开始
 
 ### 1. 构建前端
@@ -153,11 +248,17 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 | `WB_ADDR` | `:8080` | HTTP 监听地址 |
 | `WB_DB` | `data/mini-workflow.db` | SQLite 数据文件 |
 | `WB_DIST` | `web/dist` | 前端构建产物目录 |
+| `WB_GITEA_URL` | 空 | 默认代码托管平台地址（本地对接设置为 `http://localhost:3000`）；登录/注册页自动预填，留空时后端也使用该默认值 |
 | `WB_GITEA_ADMIN_TOKEN` | 空 | 可选。配置后 `/api/auth/register` 会调用 Gitea Admin API `POST /api/v1/admin/users` 同步创建 Gitea 用户并生成其访问令牌；不配置则仅创建工作台本地账号（无法调用 Gitea 仓库/Issue/PR 接口） |
 | `WB_LLM_API_KEY` | 空 | OpenAI-compatible / Anthropic LLM 凭据（或按 Provider 设置 `WB_DEEPSEEK_API_KEY` / `WB_OPENAI_API_KEY` / `WB_ANTHROPIC_API_KEY`）。未配置时 implement / review / fix_findings / CI 诊断 run 会失败 |
 | `WB_LLM_BASE_URL` | 按 Provider 默认 | 可选，覆盖 LLM API Base URL（用于私有网关 / 本地 compatible 服务） |
 | `WB_DSH_BIN` | 空 | 可选。设置后需求拆解改用 DeepSeek Harness 只读 Agent（需要 `dsh >= 0.4`，并先完成模型配置）；在只读临时工作区中读取关联仓库上下文，输出带证据/验收标准/依赖的任务契约。不设置则沿用原 LLM 拆解 |
 | `WB_DSH_TIMEOUT_SEC` | `300` | DeepSeek Harness 单次需求拆解超时（秒） |
+| `WB_SANDBOX_MODE` | `auto` | 沙箱运行时：`auto` 探测 Docker，失败降级 `process`；或强制 `docker` / `process` |
+| `WB_SANDBOX_IMAGE` | `wb-sandbox:v1.4.2` | Docker 沙箱镜像（`deploy/sandbox/Dockerfile`） |
+| `WB_SANDBOX_NETWORK` | `none` | 沙箱容器网络模式 |
+| `WB_SANDBOX_TEST_CMD` | 自动探测 | 覆盖沙箱内测试命令 |
+| `WB_SANDBOX_MAX_REPAIR` | `2` | 测试失败自动请求模型修复的最大次数 |
 
 ### 3. 登录与注册
 
@@ -215,7 +316,9 @@ rm -f data/mini-workflow.db*
 cmd/server/                 Go 入口（HTTP server + 静态 SPA 托管）
 internal/model/             API/领域类型与状态枚举
 internal/store/             SQLite schema 与种子数据
-internal/service/           用例层：认证、需求/任务/评论、调度与 Mock 执行、PR/评审/门禁/CI
+internal/sandbox/           沙箱运行时：Runtime 接口、Docker Runtime（Engine API）、Process 开发兜底、宿主资源探测
+internal/service/           用例层：认证、需求/任务/评论、沙箱调度与执行、PR/评审/门禁/CI
+deploy/sandbox/Dockerfile   通用沙箱镜像（Go + Node.js/npm;仓库 clone 由宿主完成）
 internal/httpapi/           HTTP 路由、鉴权/CSRF 中间件、SSE、静态文件
 web/                        React 19 + TS + Vite 前端
   src/main.tsx              AppShell / 路由 / SSE Query 失效 / 退出登录
@@ -265,7 +368,8 @@ cd web && bun x tsc --noEmit && bun run build
 ## 生产化后续
 
 - 存储替换为 PostgreSQL + 迁移（当前 SQLite schema 字段与文档 §3 对齐）
-- 真 Gitea Adapter：`CreateIssue`（marker 幂等）、`GetPull`/diff 解析、`CreateReview`、`MergePR`、Actions logs/rerun、SSH key admin API
-- 真 Docker 沙箱 worker（槽位租约、volume、egress 代理、附件解析容器）
-- 真实 LLM Provider（OpenAI-compatible）与评测；OAuth2 登录可选
+- Gitea CI 深度集成：commit status rerun / Actions 日志读取 / marker 幂等补偿
+- 沙箱增强：预构建多语言镜像与依赖缓存、egress 代理白名单、独立 worker 进程与多宿主调度、持久化 `sandbox_slot` 租约指标
+- 开发助手接入通用 tool-calling 循环（`sandbox_exec/read_file/write_file/apply_patch` 逐步落 `run_step`）
+- DSH 需求拆解迁移到只读临时容器；OAuth2 登录可选
 - Nginx 部署、SSE 经 Nginx 调优、多 worker 时的 provider/槽位协调

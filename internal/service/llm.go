@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -186,6 +187,10 @@ func (l *llmClient) listModels() ([]string, error) {
 }
 
 func (l *llmClient) complete(system, user string) (string, error) {
+	return l.completeCtx(context.Background(), system, user)
+}
+
+func (l *llmClient) completeCtx(ctx context.Context, system, user string) (string, error) {
 	var endpoint string
 	var body map[string]any
 	headers := map[string]string{"Content-Type": "application/json"}
@@ -214,7 +219,7 @@ func (l *llmClient) complete(system, user string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return "", err
 	}

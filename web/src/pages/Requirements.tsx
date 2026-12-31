@@ -11,6 +11,7 @@ import type {
   Repository,
   RequirementDetail,
   RequirementListItem,
+  RunBoard,
   Task,
 } from '../types';
 import { CommentItem } from '../CommentView';
@@ -662,6 +663,10 @@ export function RequirementDetailPage() {
     queryKey: ['repos'],
     queryFn: () => api<ReposResponse>('/api/repos?include=branches,prs'),
   });
+  const { data: runsData } = useQuery({
+    queryKey: ['runs'],
+    queryFn: () => api<RunBoard>('/api/runs?view=board&terminal_limit=8'),
+  });
 
   const reqAsst = (assistantsData?.items || []).find((a) => a.key === 'req');
   const repos = reposData?.items || [];
@@ -700,6 +705,7 @@ export function RequirementDetailPage() {
   // 任务绑定仓库限定为需求创建时绑定的仓库;旧需求无绑定记录时回退为全部仓库。
   const taskRepoChoices = requirementRepos.length ? requirementRepos : repos;
   const comments = commentsData?.items || [];
+  const activeRuns = [...(runsData?.running || []), ...(runsData?.queued || [])].filter((r) => r.requirement_id === id);
   const [statusLabel, statusColor] = REQ_STATUS_LABEL[requirement.display_status] || [requirement.display_status, 'slate'];
   const submitted = progress.submitted_pr;
 
@@ -880,55 +886,54 @@ export function RequirementDetailPage() {
 
   return (
     <>
-      <div className="back-row">
-        <Link className="back-link" to="/requirements">&lt;- 需求列表</Link>
-      </div>
-      <div className="card req-head">
-        <div className="req-top">
-          <Badge color={statusColor}>{statusLabel}</Badge>
-          <span className="mono muted">{requirement.id}</span>
-          <span className="muted">创建人 {requirement.author.name} · {fmtDateTime(requirement.created_at)}</span>
+      <div className="page-head">
+        <div>
+          <div className="eyebrow"><Icon name="req" /> 需求 / 详情</div>
+          <h1>{requirement.title}</h1>
+          <p>由 {requirement.author.name} 创建 · {fmtDateTime(requirement.created_at)} · {requirementRepos.length} 个仓库 · {tasks.length} 个任务</p>
+        </div>
+        <div className="head-actions">
           {data.can_edit ? (
-            <div className="req-top-actions">
-              <button type="button" className="btn small ghost" onClick={() => setModal({ type: 'req-edit' })}>编辑</button>
+            <>
+              <button type="button" className="btn small" onClick={() => setModal({ type: 'req-edit' })}>编辑</button>
               <button type="button" className="btn small danger-ghost" onClick={() => { setReqError(''); setModal({ type: 'req-delete' }); }}>删除</button>
-            </div>
+            </>
           ) : null}
+          <button type="button" className="btn primary" onClick={openDispatch}>
+            <Icon name="spark" />派发开发助手
+          </button>
         </div>
-        <h1>{requirement.title}</h1>
-        <div className="req-repos">
-          <span className="task-bind-label">需求仓库</span>
-          {requirementRepos.length ? (
-            requirementRepos.map((r) => (
-              <span className="repo-chip mono" key={r.id} title={r.description}>
-                {r.name} · {r.bound_branches?.length ? r.bound_branches.join(', ') : r.default_branch}
-              </span>
-            ))
-          ) : (
-            <span className="muted small">未绑定仓库<HelpTip text="旧需求,拆解将匹配全部仓库" /></span>
-          )}
-        </div>
-        <div className="req-body"><Markdown text={requirement.body_md || requirement.excerpt} /></div>
-        <AttachmentRow attachments={attachments} visionSupported={!!reqAsst?.supports_vision} />
       </div>
 
-      <div className="req-progress">
-        <div className="req-progress-head">
-          <span>任务进度 <b>{submitted}/{progress.total}</b> 已提交 PR</span>
-          <div className="chips">
-            {(['draft', 'open', 'in_progress', 'in_review', 'done'] as const).map((st) => {
-              const count = progress.counts[st] || 0;
-              if (!count) return null;
-              const [label, color] = TASK_STATUS_META[st];
-              return <Badge key={st} color={color}>{label} {count}</Badge>;
-            })}
-            {progress.total === 0 ? <Badge color="slate">尚未拆解</Badge> : null}
-          </div>
-        </div>
-        <div className="req-progress-bar">
-          <span style={{ transform: `scaleX(${(progress.percent / 100 || 0).toFixed(3)})` }} />
-        </div>
-      </div>
+      <div className="req-layout">
+        <div className="req-main">
+          <section className="panel req-summary">
+            <div className="req-tags" style={{ marginTop: 0 }}>
+              <Badge color={statusColor}>{statusLabel}</Badge>
+              <span className="badge slate mono">{requirement.id}</span>
+              {tasks.length === 0 ? <span className="badge violet">待拆解</span> : <span className="badge blue">任务 {tasks.length}</span>}
+              {(['draft', 'open', 'in_progress', 'in_review', 'done'] as const).map((st) => {
+                const count = progress.counts[st] || 0;
+                if (!count) return null;
+                const [label, color] = TASK_STATUS_META[st];
+                return <Badge key={st} color={color}>{label} {count}</Badge>;
+              })}
+            </div>
+            <div className="req-body"><Markdown text={requirement.body_md || requirement.excerpt} /></div>
+            <AttachmentRow attachments={attachments} visionSupported={!!reqAsst?.supports_vision} />
+            <div className="req-tags">
+              {requirementRepos.length ? requirementRepos.map((r) => (
+                <span className="badge green" key={r.id} title={r.description}>
+                  <Icon name="check" /> {r.name} · {r.bound_branches?.length ? r.bound_branches.join(', ') : r.default_branch}
+                </span>
+              )) : <span className="muted small">未绑定仓库</span>}
+            </div>
+            <div className="progress-row">
+              <span className="progress-label">任务进度 {submitted}/{progress.total} 已提交 PR</span>
+              <div className="progress-bar"><span style={{ width: `${Math.min(100, progress.percent || 0)}%` }} /></div>
+              <span className="progress-val">{progress.percent || 0}%</span>
+            </div>
+          </section>
 
       {tasks.length === 0 ? (
         <div className="hint-banner">
@@ -938,7 +943,7 @@ export function RequirementDetailPage() {
       ) : null}
 
       {tasks.length > 0 ? (
-        <section className="card section" id="tasks-section">
+        <section className="panel section tasks-panel" id="tasks-section">
           <div className="card-head">
             <div>
               <h2>任务拆解与仓库绑定</h2>
@@ -1052,69 +1057,105 @@ export function RequirementDetailPage() {
         </section>
       ) : null}
 
-      <section className="card comments-card" id="comments-requirement">
-        <div className="card-head">
-          <div>
-            <h2>评论与活动</h2>
-          </div>
-          <Badge color="slate">{comments.length} 条</Badge>
-        </div>
-        <div className="quick-row">
-          <span className="quick-label">快捷指令</span>
-          {tasks.length === 0 ? (
-            <button type="button" className="btn ai small" onClick={quickDecompose} disabled={busyAction === 'decompose'}>
-              {busyAction === 'decompose' ? '入队中...' : '@需求助手 拆解需求'}
-            </button>
-          ) : null}
-          <button type="button" className="btn ai small" onClick={openDispatch}>@开发助手 实现任务</button>
-        </div>
-        <div className="timeline">
-          {comments.length === 0 ? <div className="empty">还没有评论,点击上方快捷指令试试。</div> : comments.map((c) => <CommentItem key={c.id} c={c} />)}
-        </div>
-        <form
-          className="composer"
-          onSubmit={(e) => {
-            e.preventDefault();
-            sendComment();
-          }}
-        >
-          <div className="composer-box">
-            <textarea
-              rows={3}
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          <section className="panel comments-panel" id="comments-requirement">
+            <div className="panel-head">
+              <div>
+                <h2>评论与活动</h2>
+                <p>人类与 AI 共用同一条时间线，输入 @ 调用助手</p>
+              </div>
+              <Badge color="slate">{comments.length} 条</Badge>
+            </div>
+            <div className="divider" />
+            <div className="timeline comment-list">
+              {comments.length === 0 ? <div className="empty">还没有评论,点击上方快捷指令试试。</div> : comments.map((c) => <CommentItem key={c.id} c={c} />)}
+            </div>
+            <div className="composer-wrap">
+              <form
+                className="composer-v2"
+                onSubmit={(e) => {
                   e.preventDefault();
                   sendComment();
-                }
-              }}
-              placeholder="写下评论... 输入 @ 选择助手"
-            />
-            {mentionOpen ? (
-              <div className="mention-pop">
-                {['需求助手', '开发助手', '评审助手', '运维助手'].map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    className="mention-item"
-                    onClick={() => {
-                      setDraft((cur) => (cur && !/\s$/.test(cur) ? cur + ' ' : cur) + `@${n} `);
-                      setMentionOpen(false);
-                    }}
-                  >
-                    @{n}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-            <div className="composer-bar">
-              <button type="button" className="btn small" onClick={() => setMentionOpen((v) => !v)}>@ 提及助手</button>
-              <button type="submit" className="btn primary">发送</button>
+                }}
+              >
+                <textarea
+                  rows={3}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      sendComment();
+                    }
+                  }}
+                  placeholder="写下评论… 输入 @ 选择助手，⌘ Enter 发送"
+                />
+                <div className="composer-toolbar">
+                  <div className="composer-tools">
+                    <button type="button" className="tool-btn" onClick={() => setMentionOpen((v) => !v)}>
+                      <Icon name="spark" />@ 提及助手
+                    </button>
+                    <span className="divider-v" />
+                    {tasks.length === 0 ? (
+                      <button type="button" className="tool-btn" onClick={quickDecompose} disabled={busyAction === 'decompose'}>
+                        {busyAction === 'decompose' ? '入队中...' : '@需求助手 拆解需求'}
+                      </button>
+                    ) : null}
+                    <button type="button" className="tool-btn" onClick={openDispatch}>@开发助手 实现任务</button>
+                    <span className="tool-hint">支持 Markdown · 需求助手 / 开发助手 / 评审助手</span>
+                    {mentionOpen ? (
+                      <div className="mention-pop-v2 open">
+                        {['需求助手', '开发助手', '评审助手', '运维助手'].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() => {
+                              setDraft((cur) => (cur && !/\s$/.test(cur) ? cur + ' ' : cur) + `@${n} `);
+                              setMentionOpen(false);
+                            }}
+                          >
+                            <span className="mini-avatar">{n.slice(0, 1)}</span>@{n}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="composer-send">
+                    <span className="kbd">⌘ ↵</span>
+                    <button type="submit" className="btn primary">发送</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </section>
+        </div>
+
+        <aside className="rail">
+          <div className="panel rail-card">
+            <h3><Icon name="repo" />关联仓库</h3>
+            <div className="kv">
+              {requirementRepos.length ? requirementRepos.map((r) => (
+                <div className="kv-row" key={r.id}>
+                  <span className="mono">{r.name}</span>
+                  <span className="badge slate mono">{r.bound_branches?.length ? r.bound_branches.join(', ') : r.default_branch}</span>
+                </div>
+              )) : <span className="muted small">未绑定仓库</span>}
             </div>
           </div>
-        </form>
-      </section>
+          <div className="panel rail-card">
+            <h3><Icon name="runs" />活跃运行</h3>
+            {activeRuns.length ? activeRuns.map((r) => (
+              <div className="kv-row" key={r.id}>
+                <Link className="run-link" to={`/runs/${r.id}`}>{r.assistant.name} · {r.id}</Link>
+                <span className={`badge ${r.status === 'queued' ? 'amber' : 'blue'}`}>{r.status === 'queued' ? '排队中' : '运行中'}</span>
+              </div>
+            )) : <div className="muted small">当前没有活跃运行</div>}
+            <div className="call-foot">
+              <span>队列 / 沙箱槽位实时更新</span>
+              <Link to="/runs">查看运行队列 →</Link>
+            </div>
+          </div>
+        </aside>
+      </div>
 
       {modal?.type === 'req-edit' ? (
         <RequirementFormModal

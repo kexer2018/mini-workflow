@@ -70,6 +70,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svc.Me()) })
 	s.mux.HandleFunc("GET /api/summary", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svc.Summary()) })
 	s.mux.HandleFunc("GET /api/auth/login", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/login", http.StatusFound) })
+	s.mux.HandleFunc("GET /api/auth/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{
+			"provider":  "gitea",
+			"gitea_url": s.svc.Config.GiteaURL,
+		})
+	})
 	s.mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
@@ -777,7 +783,8 @@ func (s *Server) handleListAssistants(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "providers": s.svc.Providers(), "can_edit": true})
+	providers := s.svc.Providers()
+	writeJSON(w, 200, map[string]any{"items": items, "providers": providers, "can_edit": true, "stats": s.svc.AssistantStats(len(providers))})
 }
 
 func (s *Server) handlePatchAssistant(w http.ResponseWriter, r *http.Request) {
@@ -964,9 +971,14 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if st, err := os.Stat(filePath); err == nil && !st.IsDir() {
 		if strings.HasPrefix(r.URL.Path, "/assets/") {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			// index.html / SPA fallback must never be cached across deploys so
+			// browsers pick up new hashed asset names immediately.
+			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		}
 		http.ServeFile(w, r, filePath)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	http.ServeFile(w, r, index)
 }

@@ -211,6 +211,15 @@ function DevResultPayload({ p }: { p: CommentPayload }) {
       <div className="payload-kv">
         {p.branch ? <div><span className="lbl">分支</span><code className="mono">{p.branch}</code></div> : null}
         {p.files_count != null ? <div><span className="lbl">变更文件</span><span>{p.files_count} 个</span></div> : null}
+        {p.sandbox_mode ? (
+          <div>
+            <span className="lbl">沙箱</span>
+            <span>
+              <code>{p.sandbox_mode}</code>
+              {p.sandbox_image ? ` · ${p.sandbox_image}` : ''}
+            </span>
+          </div>
+        ) : null}
         {p.tests ? <div><span className="lbl">测试</span><span>{p.tests}</span></div> : null}
         {p.issue_number ? <div><span className="lbl">关联 Issue</span><span>#{p.issue_number}</span></div> : null}
         {Array.isArray(p.protected_hits) && p.protected_hits.length > 0 ? (

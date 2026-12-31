@@ -19,12 +19,12 @@ import (
 )
 
 const (
-	dshProviderKeyEnv   = "WB_DSH_PROVIDER_KEY"
-	dshMaxArchiveBytes  = 50 << 20
-	dshMaxExtractBytes  = 100 << 20
+	dshProviderKeyEnv    = "WB_DSH_PROVIDER_KEY"
+	dshMaxArchiveBytes   = 50 << 20
+	dshMaxExtractBytes   = 100 << 20
 	dshMaxArchiveEntries = 10000
-	dshMaxRepos         = 8
-	dshMaxTasks         = 10
+	dshMaxRepos          = 8
+	dshMaxTasks          = 10
 )
 
 type decomposeAC struct {

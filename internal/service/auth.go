@@ -346,7 +346,11 @@ func (s *Service) Login(in LoginInput) (Session, bool, error) {
 	case "github":
 		giteaURL = "https://github.com"
 	case "gitea":
-		u, err := normalizeGiteaURL(in.GiteaURL)
+		rawURL := strings.TrimSpace(in.GiteaURL)
+		if rawURL == "" {
+			rawURL = strings.TrimSpace(s.Config.GiteaURL)
+		}
+		u, err := normalizeGiteaURL(rawURL)
 		if err != nil {
 			return Session{}, false, err
 		}
@@ -451,7 +455,11 @@ func (s *Service) Login(in LoginInput) (Session, bool, error) {
 // WB_GITEA_ADMIN_TOKEN is configured it also creates the user in Gitea via the
 // admin API; otherwise it creates a local-only account. It then logs the user in.
 func (s *Service) Register(in RegisterInput) (RegisterResult, error) {
-	giteaURL, err := normalizeGiteaURL(in.GiteaURL)
+	rawURL := strings.TrimSpace(in.GiteaURL)
+	if rawURL == "" {
+		rawURL = strings.TrimSpace(s.Config.GiteaURL)
+	}
+	giteaURL, err := normalizeGiteaURL(rawURL)
 	if err != nil {
 		return RegisterResult{}, err
 	}

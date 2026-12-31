@@ -42,7 +42,9 @@ func newGiteaBasicClient(baseURL, username, password string) *giteaClient {
 	return &giteaClient{baseURL: strings.TrimRight(baseURL, "/"), user: username, password: password, hc: &http.Client{Timeout: 10 * time.Second}}
 }
 
-func giteaFlags(code int) bool { return code == http.StatusUnauthorized || code == http.StatusForbidden }
+func giteaFlags(code int) bool {
+	return code == http.StatusUnauthorized || code == http.StatusForbidden
+}
 
 func (c *giteaClient) do(method, apiPath string, q url.Values, body any) ([]byte, int, error) {
 	u := c.baseURL + "/api/v1" + apiPath
@@ -220,8 +222,8 @@ func (c *giteaClient) listUserRepos() ([]giteaRepo, error) {
 }
 
 type giteaBranch struct {
-	Name                string `json:"name"`
-	Protected           bool   `json:"protected"`
+	Name                string   `json:"name"`
+	Protected           bool     `json:"protected"`
 	StatusCheckContexts []string `json:"status_check_contexts"`
 	Commit              struct {
 		ID string `json:"id"`
@@ -580,6 +582,7 @@ func (s *Service) SyncRepos() error {
 	if err != nil {
 		return giteaToAPIError(err)
 	}
+	kept := map[string]bool{}
 	for _, gr := range repos {
 		owner, name, err := splitRepoFullName(gr.FullName)
 		if err != nil || owner == "" || name == "" {
@@ -605,6 +608,7 @@ func (s *Service) SyncRepos() error {
 			}
 		}
 		id := fmt.Sprintf("gitea-%d", gr.ID)
+		kept[id] = true
 		if _, err := s.DB.Exec(`INSERT INTO repositories(id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,clone_url,gitea_url,created_at,tags,readme_summary,top_files,issue_count,pr_count,updated_at)
 			VALUES(?,?,?,?,?,?,?,'[]',0,'admin',?,?,?,?,?,'[]','','[]',?,?,?)
 			ON CONFLICT(id) DO UPDATE SET name=excluded.name, full_name=excluded.full_name, lang=excluded.lang,
@@ -614,6 +618,24 @@ func (s *Service) SyncRepos() error {
 			id, gr.Name, gr.FullName, gr.Language, gr.Description, gr.DefaultBranch, jstr(checks), jstr(names),
 			gr.SSHURL, gr.CloneURL, strings.TrimRight(c.baseURL, "/"), gr.CreatedAt, gr.OpenIssues, gr.OpenPRs, giteaTime(gr.UpdatedAt)); err != nil {
 			return err
+		}
+	}
+	// Prune repositories that are no longer visible in this Gitea instance/user
+	// (for example after deleting a repository in Gitea or switching accounts).
+	rows, qerr := s.DB.Query(`SELECT id FROM repositories WHERE gitea_url=?`, strings.TrimRight(c.baseURL, "/"))
+	if qerr == nil {
+		var stale []string
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil && !kept[id] {
+				stale = append(stale, id)
+			}
+		}
+		rows.Close()
+		for _, id := range stale {
+			_, _ = s.DB.Exec(`DELETE FROM requirement_repos WHERE repository_id=?`, id)
+			_, _ = s.DB.Exec(`DELETE FROM repo_snapshots WHERE repo_id=?`, id)
+			_, _ = s.DB.Exec(`DELETE FROM repositories WHERE id=?`, id)
 		}
 	}
 	return nil

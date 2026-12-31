@@ -1,4 +1,4 @@
-import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Fragment, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -42,15 +42,29 @@ function crumbFor(pathname: string): string {
   if (pathname === '/requirements') return '需求';
   if (pathname.startsWith('/requirements/')) return '需求 / 需求详情';
   if (pathname.startsWith('/tasks/')) return '任务';
-  if (pathname === '/pulls') return '代码评审';
-  if (pathname.startsWith('/pulls/')) return '代码评审 / PR 详情';
-  if (pathname === '/runs') return '运行队列';
-  if (pathname.startsWith('/runs/')) return '运行队列 / Run 详情';
-  if (pathname === '/repos') return '仓库列表';
-  if (pathname === '/assistants') return '助手设置';
+  if (pathname === '/pulls') return '代码仓库 / 代码评审';
+  if (pathname.startsWith('/pulls/')) return '代码仓库 / 代码评审 / PR 详情';
+  if (pathname === '/runs') return '运行中心 / 运行队列';
+  if (pathname.startsWith('/runs/')) return '运行中心 / 运行队列 / Run 详情';
+  if (pathname === '/repos') return '代码仓库 / 仓库列表';
+  if (pathname === '/assistants') return 'AI 控制面 / 助手设置';
   if (pathname === '/notifications') return '通知';
-  if (pathname.startsWith('/settings/ssh-keys') || pathname === '/ssh-keys') return 'SSH Key';
+  if (pathname.startsWith('/settings/ssh-keys') || pathname === '/ssh-keys') return '代码仓库 / SSH Key';
   return '工作台';
+}
+
+function Crumb({ text }: { text: string }) {
+  const parts = text.split(' / ');
+  return (
+    <div className="crumb">
+      {parts.map((part, i) => (
+        <Fragment key={`${part}-${i}`}>
+          {i > 0 ? <span className="sep">/</span> : null}
+          <span className={i === parts.length - 1 ? 'current' : ''}>{part}</span>
+        </Fragment>
+      ))}
+    </div>
+  );
 }
 
 function AppShell() {
@@ -153,6 +167,8 @@ function AppShell() {
     setThemeState(next);
   };
 
+  const giteaUrl = summary.me.gitea_url || '未配置 Gitea 地址';
+  const userInitial = (summary.me.display_name || summary.me.username || 'U').slice(0, 1).toUpperCase();
   return (
     <div className="app">
       <aside className="sidebar">
@@ -163,78 +179,100 @@ function AppShell() {
             <div className="brand-sub">AI 研发工作台</div>
           </div>
         </Link>
+
+        <div className="workspace">
+          <div className="workspace-dot">{userInitial}</div>
+          <div style={{ minWidth: 0 }}>
+            <div className="workspace-name">{summary.me.username} / 工作台</div>
+            <div className="workspace-meta">{summary.me.role} · Gitea 已连接</div>
+          </div>
+          <Icon name="chevron" />
+        </div>
+
         <nav className="nav">
-          <div className="nav-label">工作台</div>
+          <div className="nav-section">工作台</div>
           {navItems.filter((it) => it.section === 'requirements').map((it) => (
-            <Link key={it.section} className={`nav-item ${activeSection(it.section) ? 'active' : ''}`} to={it.href}>
+            <Link key={it.section} className={`nav-link ${activeSection(it.section) ? 'active' : ''}`} to={it.href}>
               <span className="nav-ico"><Icon name={it.icon} /></span>
               <span className="nav-label-text">{it.label}</span>
-              {it.badge ? <span className="nav-badge">{it.badge}</span> : null}
+              {it.badge ? <span className="nav-count">{it.badge}</span> : null}
             </Link>
           ))}
+
           <div className={`nav-group ${repoMenuOpen ? 'open' : ''} ${inRepoGroup ? 'has-active' : ''}`}>
-            <div className="nav-group-row">
-              <Link className={`nav-item nav-parent ${activeSection('repos') ? 'active' : ''}`} to="/repos">
-                <span className="nav-ico"><Icon name="code" /></span>
-                <span className="nav-label-text">仓库列表</span>
-              </Link>
-              <button
-                type="button"
-                className="nav-caret"
-                onClick={() => setRepoMenuOpen((v) => !v)}
-                aria-label={repoMenuOpen ? '收起仓库列表菜单' : '展开仓库列表菜单'}
-                aria-expanded={repoMenuOpen}
-              >
-                <Icon name="chevron" />
-              </button>
-            </div>
+            <button
+              type="button"
+              className="nav-link nav-group-head"
+              onClick={() => setRepoMenuOpen((v) => !v)}
+              aria-expanded={repoMenuOpen}
+              aria-controls="nav-repo-submenu"
+            >
+              <span className="nav-ico"><Icon name="repo" /></span>
+              <span className="nav-label-text">代码仓库</span>
+              <span className="chevron"><Icon name="chevron" /></span>
+            </button>
             {repoMenuOpen ? (
-              <div className="nav-sub">
-                <Link className={`nav-item nav-sub-item ${activeSection('pulls') ? 'active' : ''}`} to="/pulls">
-                  <span className="nav-ico"><Icon name="pr" /></span>
-                  <span className="nav-label-text">代码评审</span>
-                  {summary.open_pr_count ? <span className="nav-badge">{summary.open_pr_count}</span> : null}
+              <div className="nav-children" id="nav-repo-submenu">
+                <Link className={`nav-child ${activeSection('repos') ? 'active' : ''}`} to="/repos">
+                  <Icon name="repo" /><span>仓库列表</span>
                 </Link>
-                <Link className={`nav-item nav-sub-item ${activeSection('ssh-keys') ? 'active' : ''}`} to="/settings/ssh-keys">
-                  <span className="nav-ico"><Icon name="key" /></span>
-                  <span className="nav-label-text">SSH Key</span>
+                <Link className={`nav-child ${activeSection('pulls') ? 'active' : ''}`} to="/pulls">
+                  <Icon name="pr" /><span>代码评审</span>
+                  {summary.open_pr_count ? <span className="nav-count">{summary.open_pr_count}</span> : null}
+                </Link>
+                <Link className={`nav-child ${activeSection('ssh-keys') ? 'active' : ''}`} to="/settings/ssh-keys">
+                  <Icon name="key" /><span>SSH Key</span>
                 </Link>
               </div>
             ) : null}
           </div>
+
           {navItems.filter((it) => it.section !== 'requirements').map((it) => (
-            <Link key={it.section} className={`nav-item ${activeSection(it.section) ? 'active' : ''}`} to={it.href}>
+            <Link key={it.section} className={`nav-link ${activeSection(it.section) ? 'active' : ''}`} to={it.href}>
               <span className="nav-ico"><Icon name={it.icon} /></span>
               <span className="nav-label-text">{it.label}</span>
-              {it.badge ? <span className="nav-badge">{it.badge}</span> : null}
+              {it.badge ? <span className="nav-count">{it.badge}</span> : null}
             </Link>
           ))}
         </nav>
+
+        <div className="sidebar-foot">
+          <div className="conn-card">
+            <div className="conn-head"><span className="conn-dot" />Gitea 连接正常</div>
+            <div className="conn-url mono">{giteaUrl}</div>
+            <div className="conn-meta"><span>{summary.me.username}</span><span>实时同步</span></div>
+          </div>
+        </div>
       </aside>
+
       <div className="main">
         <header className="topbar">
           <div className="topbar-left">
-            <span className="crumb">{crumbFor(location.pathname)}</span>
+            <Crumb text={crumbFor(location.pathname)} />
+            <div className="global-search">
+              <Icon name="search" />
+              <span>搜索需求、任务、PR…</span>
+              <span className="kbd">⌘ K</span>
+            </div>
           </div>
           <div className="topbar-right">
-            <button type="button" className="btn small theme-btn" onClick={toggleTheme} title="切换亮色 / 暗色模式" aria-label="切换亮色或暗色模式">
+            <button type="button" className="icon-btn" onClick={toggleTheme} title="切换亮色 / 暗色模式" aria-label="切换亮色或暗色模式">
               <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
-              <span>{theme === 'dark' ? '亮色' : '暗色'}</span>
             </button>
             <Link className="icon-btn" to="/notifications" title="通知">
               <Icon name="bell" />
-              {summary.unread_notifications ? <span className="icon-badge">{summary.unread_notifications}</span> : null}
+              {summary.unread_notifications ? <span className="notif-dot" /> : null}
             </Link>
-            <div className="user-chip" title={summary.me.gitea_url || '本地开发会话'}>
-              <span className="avatar av-human">{(summary.me.display_name || summary.me.username || 'U').slice(0, 1).toUpperCase()}</span>
-              <div>
-                <div className="user-name">{summary.me.display_name}</div>
-                <div className="user-sub">{summary.me.role} · {summary.me.auth_method}</div>
-              </div>
+            <div className="user-btn" title={summary.me.gitea_url || '本地开发会话'}>
+              <span className="avatar">{userInitial}</span>
+              <span>
+                <span className="user-name" style={{ display: 'block' }}>{summary.me.display_name}</span>
+                <span className="user-role">{summary.me.role} · {summary.me.auth_method}</span>
+              </span>
             </div>
             <button
               type="button"
-              className="btn small logout-btn"
+              className="btn small ghost logout-btn"
               title="退出登录"
               onClick={async () => {
                 try {

@@ -694,7 +694,7 @@ func (s *Service) UpdateRequirement(id string, p RequirementPatch) (RequirementD
 	}
 	for _, pa := range newAttachments {
 		if pa.parseStatus == "pending" {
-				go s.parseAttachmentAsync(id, pa.id, pa.filename, "", nil)
+			go s.parseAttachmentAsync(id, pa.id, pa.filename, "", nil)
 		}
 	}
 	auditMeta := map[string]any{"title": title, "attachments_added": len(p.Files), "attachments_removed": len(p.RemoveAttachmentIDs)}

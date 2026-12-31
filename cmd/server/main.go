@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +25,31 @@ func envOr(key, def string) string {
 	return def
 }
 
+// loadDotEnv loads simple KEY=VALUE pairs from a local .env file without
+// overriding variables already present in the process environment.
+func loadDotEnv(path string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		v = strings.Trim(v, `"'`)
+		if k != "" && v != "" && os.Getenv(k) == "" {
+			_ = os.Setenv(k, v)
+		}
+	}
+}
+
 func envDurationSeconds(key string, def time.Duration) time.Duration {
 	v := os.Getenv(key)
 	if v == "" {
@@ -37,6 +63,7 @@ func envDurationSeconds(key string, def time.Duration) time.Duration {
 }
 
 func main() {
+	loadDotEnv(".env")
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
@@ -57,6 +84,26 @@ func main() {
 	cfg := service.DefaultConfig()
 	cfg.DSHBin = os.Getenv("WB_DSH_BIN")
 	cfg.DSHTimeout = envDurationSeconds("WB_DSH_TIMEOUT_SEC", cfg.DSHTimeout)
+	cfg.SandboxMode = envOr("WB_SANDBOX_MODE", cfg.SandboxMode)
+	cfg.SandboxNetwork = envOr("WB_SANDBOX_NETWORK", cfg.SandboxNetwork)
+	cfg.SandboxWorkspaceRoot = envOr("WB_SANDBOX_WORKSPACE_ROOT", cfg.SandboxWorkspaceRoot)
+	cfg.SandboxImage = envOr("WB_SANDBOX_IMAGE", cfg.SandboxImage)
+	cfg.SandboxSocket = os.Getenv("WB_SANDBOX_SOCKET")
+	cfg.SandboxTestCmd = os.Getenv("WB_SANDBOX_TEST_CMD")
+	cfg.SandboxExecTimeout = envDurationSeconds("WB_SANDBOX_EXEC_TIMEOUT_SEC", cfg.SandboxExecTimeout)
+	if v := strings.TrimSpace(os.Getenv("WB_SANDBOX_MAX_REPAIR")); v != "" {
+		if n, nerr := strconv.Atoi(v); nerr == nil && n >= 0 {
+			cfg.SandboxMaxRepair = n
+		}
+	}
+	if v, nerr := strconv.Atoi(strings.TrimSpace(os.Getenv("WB_SANDBOX_UID"))); nerr == nil && v > 0 {
+		cfg.SandboxUID = v
+	}
+	if v, nerr := strconv.Atoi(strings.TrimSpace(os.Getenv("WB_SANDBOX_GID"))); nerr == nil && v > 0 {
+		cfg.SandboxGID = v
+	}
+	cfg.SandboxGitInsecureTLS = strings.TrimSpace(os.Getenv("WB_SANDBOX_GIT_INSECURE_TLS")) == "1"
+	cfg.GiteaURL = strings.TrimRight(strings.TrimSpace(os.Getenv("WB_GITEA_URL")), "/")
 	svc := service.New(st, cfg)
 	svc.Start()
 	srv := httpapi.New(svc, distDir)

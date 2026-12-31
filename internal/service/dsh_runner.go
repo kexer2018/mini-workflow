@@ -108,10 +108,10 @@ func runDSH(ctx context.Context, req dshRunRequest) (dshRunResult, error) {
 	cmd := exec.CommandContext(ctx, req.Bin, args...)
 	cmd.Dir = req.Workspace
 	cmd.Env = withEnv(map[string]string{
-		"DSH_HOME":              req.DSHHome,
-		req.APIKeyEnv:           req.APIKey,
+		"DSH_HOME":               req.DSHHome,
+		req.APIKeyEnv:            req.APIKey,
 		"DSH_TELEMETRY_DISABLED": "1",
-		"NO_COLOR":              "1",
+		"NO_COLOR":               "1",
 	})
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	cmd.WaitDelay = 2 * time.Second

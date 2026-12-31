@@ -399,6 +399,7 @@ const qk = {
 - 无演示“模拟排队负载”按钮；所有数据真实接口；SSE `run.updated` 失效 board/host，`host.updated` 失效 host；SSE 离线时 10s 兜底轮询；`terminal_limit` 支持“查看更多”（跳转/展开分页）。
 
 **RunDetail `/runs/:id`**
+- 当前实现:步骤来自后端真实 `run_steps`(含 `detail`:命令、exit code、耗时、stdout/stderr 摘要);`done` 显示 ✓、`active` 显示 spinner、`failed` 显示 ✗ 并展示错误输出;运行队列宿主卡片显示沙箱运行时(Docker 容器 / Process 兜底)与 fallback 提示、真实 CPU/内存/工作区磁盘与镜像信息;开发完成评论显示沙箱模式与真实测试结论。
 - `GET /api/runs/{id}`：phase 时间线（prepare/execute/publish/finalize）、`run_step` 列表（llm/tool 输入输出按需展开、截断提示）、token 账本、artifact 下载、失败原因 `failed_phase/retryable/error`、关联评论/PR/requirement 链接、`step_count/max_steps_snapshot`；
 - 操作：` canceled` 状态不可重试；`failed` 时显示“重新执行”（`POST /retry`）与 `failed_phase=publish` 时“重试发布（不重跑 AI）”（`POST /retry-publish`）；运行中可协作取消（requester/admin）；所有操作带 pending 与 409 处理（例如已被其他 worker requeue）；
 - 大数据量：`run_step` 输出按步骤折叠 + 虚拟化/分页（若后端支持 cursor）；长日志/evidence 区固定最大高度 + 展开查看。

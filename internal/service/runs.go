@@ -3,7 +3,9 @@ package service
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -261,6 +263,7 @@ type queueRow struct {
 	TaskID        string
 	PullRequestID string
 	Kind          string
+	Mode          string
 }
 
 type runSnapshot struct {
@@ -336,13 +339,13 @@ func (s *Service) snapshot() runSnapshot {
 		rows.Close()
 	}
 	// queued rows
-	qrows, err := s.DB.Query(`SELECT id,requester,needs_sandbox,created_at,requirement_id,task_id,pull_request_id,kind FROM agent_runs WHERE status='queued'`)
+	qrows, err := s.DB.Query(`SELECT id,requester,needs_sandbox,created_at,requirement_id,task_id,pull_request_id,kind,mode FROM agent_runs WHERE status='queued'`)
 	var raw []queueRow
 	if err == nil {
 		for qrows.Next() {
 			var r queueRow
 			var ns int
-			if qrows.Scan(&r.ID, &r.Requester, &ns, &r.CreatedAt, &r.RequirementID, &r.TaskID, &r.PullRequestID, &r.Kind) == nil {
+			if qrows.Scan(&r.ID, &r.Requester, &ns, &r.CreatedAt, &r.RequirementID, &r.TaskID, &r.PullRequestID, &r.Kind, &r.Mode) == nil {
 				r.NeedsSandbox = i2b(ns)
 				raw = append(raw, r)
 			}
@@ -456,6 +459,9 @@ func (s *Service) dispatchQueued() {
 				s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "running"})
 			}
 			s.Hub.Publish("run.updated", map[string]any{"run_id": run.ID, "status": model.RunRunning, "kind": run.Kind, "mode": run.Mode, "task_id": run.TaskID, "requirement_id": run.RequirementID, "pull_request_id": run.PullRequestID, "comment_id": run.PlaceholderCommentID})
+			if q.NeedsSandbox {
+				s.upsertSandboxSlot(q.ID)
+			}
 			go s.executeRun(run.ID)
 			snap.runningTotal++
 			snap.requesterRun[q.Requester]++
@@ -472,7 +478,11 @@ func (s *Service) dispatchQueued() {
 }
 
 func firstMilestone(q queueRow) string {
-	ms := milestones(q.Kind, model.RunModeNormal)
+	mode := q.Mode
+	if mode == "" {
+		mode = model.RunModeNormal
+	}
+	ms := milestones(q.Kind, mode)
 	if len(ms) > 0 {
 		return ms[0]
 	}
@@ -500,6 +510,18 @@ func (s *Service) isCancelRequested(runID string) bool {
 func (s *Service) executeRun(runID string) {
 	run, err := s.loadRun(runID, nil, 0)
 	if err != nil {
+		return
+	}
+	if run.Kind == model.RunKindImplement {
+		// Implement/fix runs execute inside a real sandbox and report their own
+		// per-step progress; no artificial sleep timeline is used.
+		if err := s.completeRun(run); err != nil {
+			if errors.Is(err, errRunCancelled) || s.isCancelRequested(runID) {
+				s.finalizeCancelledRun(runID)
+				return
+			}
+			s.failRun(run, err)
+		}
 		return
 	}
 	ms := milestones(run.Kind, run.Mode)
@@ -546,9 +568,11 @@ func (s *Service) executeRun(runID string) {
 func (s *Service) markRunSucceeded(runID string) {
 	_, _ = s.DB.Exec(`UPDATE agent_runs SET status=?, phase='finalize', ended_at=?, latest_step='完成', heartbeat_at=? WHERE id=?`,
 		model.RunSucceeded, nowRFC(), nowRFC(), runID)
+	s.releaseSandboxSlot(runID)
 }
 
 func (s *Service) failRun(run model.Run, err error) {
+	s.releaseSandboxSlot(run.ID)
 	msg := err.Error()
 	phase := "execute"
 	_, _ = s.DB.Exec(`UPDATE agent_runs SET status=?, error=?, retryable=1, failed_phase=?, ended_at=?, latest_step=? WHERE id=?`,
@@ -595,6 +619,7 @@ func (s *Service) finalizeCancelledRun(runID string) {
 	if run.Status == model.RunCancelled || run.Status == model.RunSucceeded {
 		return
 	}
+	s.releaseSandboxSlot(runID)
 	_, _ = s.DB.Exec(`UPDATE agent_runs SET status=?, phase='finalize', ended_at=?, latest_step='已取消' WHERE id=?`, model.RunCancelled, nowRFC(), runID)
 	if run.PlaceholderCommentID != "" {
 		s.finishComment(run.PlaceholderCommentID, map[string]any{"version": 1, "type": "text", "body": "已取消执行(运行中收到取消请求)。"})
@@ -624,6 +649,7 @@ func (s *Service) CancelRun(id string) (model.Run, error) {
 		if n == 0 {
 			return run, errf(http.StatusConflict, "RUN_ALREADY_STARTED", "排队 run 已被调度,请稍后刷新")
 		}
+		s.releaseSandboxSlot(id)
 		if run.PlaceholderCommentID != "" {
 			s.finishComment(run.PlaceholderCommentID, map[string]any{"version": 1, "type": "text", "body": "已取消排队(未开始执行,不消耗模型调用)。"})
 			s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": id, "state": "done"})
@@ -724,6 +750,9 @@ func (s *Service) enrichRun(r *model.Run, qinfo map[string]queueInfo) {
 		}
 	}
 	r.CanCancel = r.Status == model.RunQueued || r.Status == model.RunRunning
+	if r.RepositoryID != "" {
+		_ = s.DB.QueryRow(`SELECT name FROM repositories WHERE id=?`, r.RepositoryID).Scan(&r.RepositoryName)
+	}
 	// subject
 	switch {
 	case r.PullRequestID != "":
@@ -743,7 +772,9 @@ func (s *Service) enrichRun(r *model.Run, qinfo map[string]queueInfo) {
 				Type: "pull_request", ID: r.PullRequestID, Title: fmt.Sprintf("PR #%d · %s", num, title),
 				RequirementID: reqID, RequirementTitle: reqTitle, PRID: r.PullRequestID, Href: "/pulls/" + r.PullRequestID,
 			}
-			_ = repoName
+			if r.RepositoryName == "" {
+				r.RepositoryName = repoName
+			}
 		}
 	case r.TaskID != "":
 		var title, reqID, reqTitle string
@@ -832,13 +863,84 @@ func (s *Service) RunsBoard(terminalLimit int) model.RunBoard {
 	if terminal == nil {
 		terminal = []model.Run{}
 	}
-	return model.RunBoard{ServerTime: now, Queued: q, Running: running, Terminal: terminal}
+	return model.RunBoard{ServerTime: now, Queued: q, Running: running, Terminal: terminal, Stats: s.runBoardStats(time.Now())}
+}
+
+func (s *Service) runBoardStats(now time.Time) model.RunBoardStats {
+	st := model.RunBoardStats{HourlyCompleted: make([]int, 7), HourlyLabels: make([]string, 7)}
+	locNow := now.Local()
+	endHour := locNow.Truncate(time.Hour)
+	start := endHour.Add(-6 * time.Hour)
+	for i := range 7 {
+		st.HourlyLabels[i] = start.Add(time.Duration(i) * time.Hour).Format("15:00")
+	}
+	st.HourlyLabels[6] = "现在"
+	cutoff24 := now.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE status='succeeded' AND ended_at >= ?`, cutoff24).Scan(&st.Completed24h)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE status='failed' AND ended_at >= ?`, cutoff24).Scan(&st.Failed24h)
+	startUTC := start.UTC()
+	rows, err := s.DB.Query(`SELECT ended_at FROM agent_runs WHERE status IN ('succeeded','failed','cancelled') AND ended_at >= ?`, startUTC.Format(time.RFC3339))
+	if err == nil {
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) != nil {
+				continue
+			}
+			t, perr := time.Parse(time.RFC3339, raw)
+			if perr != nil {
+				continue
+			}
+			idx := int(t.Sub(startUTC) / time.Hour)
+			if idx >= 0 && idx < len(st.HourlyCompleted) {
+				st.HourlyCompleted[idx]++
+			}
+		}
+		rows.Close()
+	}
+	waitRows, werr := s.DB.Query(`SELECT queued_at, started_at FROM agent_runs WHERE started_at >= ? AND queued_at <> '' AND started_at <> ''`, cutoff24)
+	if werr == nil {
+		var total float64
+		var n int
+		for waitRows.Next() {
+			var qa, sa string
+			if waitRows.Scan(&qa, &sa) != nil {
+				continue
+			}
+			qt, qerr := time.Parse(time.RFC3339, qa)
+			stt, serr := time.Parse(time.RFC3339, sa)
+			if qerr != nil || serr != nil || stt.Before(qt) {
+				continue
+			}
+			total += stt.Sub(qt).Seconds()
+			n++
+		}
+		waitRows.Close()
+		if n > 0 {
+			st.AvgQueueWaitSeconds = math.Round(total/float64(n)*10) / 10
+		}
+	}
+	return st
 }
 
 func (s *Service) RunDetail(id string) (model.Run, error) {
 	r, err := s.loadRun(id, nil, 0)
 	if err != nil {
 		return r, err
+	}
+	rows, qerr := s.DB.Query(`SELECT seq,label,state,detail FROM run_steps WHERE run_id=? ORDER BY seq`, id)
+	if qerr == nil {
+		var realSteps []model.RunStep
+		for rows.Next() {
+			var st model.RunStep
+			if rows.Scan(&st.Seq, &st.Label, &st.State, &st.Detail) == nil {
+				realSteps = append(realSteps, st)
+			}
+		}
+		rows.Close()
+		if len(realSteps) > 0 {
+			r.Steps = realSteps
+			return r, nil
+		}
 	}
 	ms := milestones(r.Kind, r.Mode)
 	steps := make([]model.RunStep, 0, len(ms))

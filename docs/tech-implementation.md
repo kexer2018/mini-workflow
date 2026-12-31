@@ -587,7 +587,13 @@ run(ctx, run):
 
 ### 4.6 沙箱实现
 
-**默认规格**：镜像 `wb-sandbox:<version>`（仓库 `sandbox_image` 可覆盖；注册表 `deploy/sandbox/images.yaml` 管理 tag→Dockerfile 与预拉列表）；`mem=2GiB`, `cpu_quota=1.0`, `pids=256`, `timeout=30m`；workspace **独立磁盘卷** `wb-ws-<run_id>` 挂 `/workspace`，软上限 4GiB（janitor/结束检查超限则 fail run），`/tmp` tmpfs 256m（内存记账只含 /tmp + 进程，workspace 不重复计入 2GiB 内存）。
+**当前实现(v1.5,v1 落地)**:
+- 代码在 `internal/sandbox`:`Runtime` 接口(`Acquire/Exec/Abort/Release/Stats/Reconcile`)+ `DockerRuntime`(通过 unix socket 调用 Docker Engine API:只读 rootfs、tmpfs `/tmp`、CapDrop ALL、no-new-privileges、Memory/NanoCPUs/PidsLimit、非 root UID/GID、默认 `NetworkMode=none`、`wb.managed/wb.run_id` 标签对账清理)+ `ProcessRuntime`(无 Docker 时的开发兜底,仅工作区目录隔离,`/runs` 显式标注 fallback 原因);`WB_SANDBOX_MODE=auto|docker|process`,镜像 `deploy/sandbox/Dockerfile`,工作区 `data/workspaces/run-*`。
+- 开发助手 `implement` / `fix_findings` 不再直接应用 LLM JSON 到 Gitea:宿主在 workspace clone 目标分支(凭据仅通过一次性 `http.extraHeader`,不写入 `.git/config`,沙箱容器内无凭证)→ 读取 workspace 上下文 → LLM 输出变更 → 宿主应用前校验路径(`..`/绝对路径/`.git`/符号链接逃逸)与受保护路径(命中拒绝 `PROTECTED_PATH_BLOCKED`)→ 沙箱内执行测试(`go.mod`→`go test ./...`;`package.json` scripts.test→`npm test`,可用 `WB_SANDBOX_TEST_CMD` 覆盖)→ 失败把命令/退出码/输出回传模型修复(最多 `WB_SANDBOX_MAX_REPAIR`,默认 2)→ `git diff --cached --binary --no-renames` 回收并二次校验 patch/受保护路径 → 用最终 workspace 内容推送 Gitea 创建/追加 PR。
+- 进度/可观测:每个真实步骤写入 `run_steps`(命令、退出码、耗时、输出摘要)并通过 SSE 推送;`RunDetail` 返回真实步骤;`sandbox_slot` 表维护槽位租约(claim 写入、15s 周期性续租、终态/取消释放),`HostStatus` 从真实 host CPU/内存/磁盘探测与 runtime stats 计算容量/占用,并返回 `sandbox.mode/runtime_version/fallback_reason`。
+- 取消:运行中取消设置 `cancel_requested`,`completeImplement/FixFindings` 的 context watcher 在 350ms 内触发,终止沙箱内执行(Docker kill 容器 / Process kill 进程组)并中止 LLM 请求;不推送变更,findings `fixing→open`。
+
+**设计目标规格(多 worker/生产化阶段)**:镜像 `wb-sandbox:<version>`（仓库 `sandbox_image` 可覆盖；注册表 `deploy/sandbox/images.yaml` 管理 tag→Dockerfile 与预拉列表）；`mem=2GiB`, `cpu_quota=1.0`, `pids=256`, `timeout=30m`；workspace **独立磁盘卷** `wb-ws-<run_id>` 挂 `/workspace`，软上限 4GiB（janitor/结束检查超限则 fail run），`/tmp` tmpfs 256m（内存记账只含 /tmp + 进程，workspace 不重复计入 2GiB 内存）。
 
 `docker create` 等价参数：
 

@@ -2,8 +2,8 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api, errorText, setCsrfToken, uidempotencyKey } from '../api';
-import type { Assistant, Notification, ProviderInfo, PullRequest, Repository, Skill, SSHKey, Task } from '../types';
-import { Badge, Empty, HelpTip, Icon, Modal, PageHead, fmtDateTime, getTheme, setTheme, toast, type Theme } from '../ui';
+import type { Assistant, AssistantStats, Notification, ProviderInfo, PullRequest, Repository, Skill, SSHKey, Summary, Task } from '../types';
+import { Badge, Empty, HelpTip, Icon, Modal, PageHead, RUN_KIND_LABEL, fmtDateTime, fmtDuration, fmtTime, getTheme, setTheme, toast, type Theme } from '../ui';
 
 // ---------------- Repos ----------------
 type ReposResponse = { items: Repository[] };
@@ -38,81 +38,160 @@ export function ReposPage() {
   const [prRepo, setPrRepo] = useState<Repository | null>(null);
   const [searchInput, setSearchInput] = useState('');
   const [query, setQuery] = useState('');
-  const { data, isLoading, isFetching, refetch } = useQuery({
+  const [tab, setTab] = useState<'all' | 'pr' | 'issue'>('all');
+  const { data, isLoading, isFetching, refetch, dataUpdatedAt } = useQuery({
     queryKey: ['repos'],
     queryFn: () => api<ReposResponse>('/api/repos?include=branches'),
+  });
+  const { data: summary } = useQuery({
+    queryKey: ['summary'],
+    queryFn: () => api<Summary>('/api/summary'),
   });
   useEffect(() => {
     const t = window.setTimeout(() => setQuery(searchInput.trim().toLowerCase()), 200);
     return () => window.clearTimeout(t);
   }, [searchInput]);
   const allRepos = data?.items || [];
-  const repos = query
-    ? allRepos.filter((r) => `${r.name} ${r.full_name} ${r.description} ${r.lang}`.toLowerCase().includes(query))
-    : allRepos;
+  const repos = allRepos.filter((r) => {
+    if (query && !`${r.name} ${r.full_name} ${r.description} ${r.lang}`.toLowerCase().includes(query)) return false;
+    if (tab === 'pr' && (r.pr_count ?? 0) === 0) return false;
+    if (tab === 'issue' && (r.issue_count ?? 0) === 0) return false;
+    return true;
+  });
+  const giteaUrl = summary?.me.gitea_url || 'Gitea';
+  const branchCount = allRepos.reduce((n, r) => n + Math.max(1, r.branches?.length || 0), 0);
+  const openPrCount = allRepos.reduce((n, r) => n + (r.pr_count || 0), 0);
+  const lastSync = dataUpdatedAt ? fmtTime(new Date(dataUpdatedAt).toISOString()) : '刚刚';
+  const openFirstPr = () => {
+    if (allRepos[0]) setPrRepo(allRepos[0]);
+    else toast.info('当前没有可用的代码仓库，请先在 Gitea 中创建仓库');
+  };
   return (
-    <>
-      <PageHead title="仓库列表" />
-      <div className="req-toolbar">
-        <div className="req-search">
-          <Icon name="search" />
-          <input
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="搜索仓库名称 / 描述 / 语言"
-            aria-label="搜索代码仓库"
-          />
-          {searchInput ? (
-            <button type="button" className="req-search-clear" onClick={() => setSearchInput('')} aria-label="清空搜索">✕</button>
-          ) : null}
+    <div className="view-repos">
+      <div className="page-head">
+        <div>
+          <div className="eyebrow"><Icon name="repo" /> 代码仓库 / 仓库列表</div>
+          <h1>仓库列表</h1>
+          <p>同步自 Gitea 实例 <span className="mono">{giteaUrl}</span>，分支、Issue 与 PR 状态保持实时投影。</p>
         </div>
-        <button type="button" className="btn small" onClick={() => setSearchInput('')} disabled={!searchInput}>重置</button>
-        <button type="button" className="btn small icon-btn" onClick={() => refetch()} disabled={isFetching} title="刷新" aria-label="刷新">
-          <Icon name="refresh" />
-        </button>
+        <div className="head-actions">
+          <button type="button" className="btn" onClick={() => refetch()} disabled={isFetching}>
+            <Icon name="refresh" />{isFetching ? '同步中...' : '刷新'}
+          </button>
+          <button type="button" className="btn primary" onClick={openFirstPr}>
+            <Icon name="plus" />从分支创建 PR
+          </button>
+        </div>
       </div>
-      {isLoading ? (
-        <div className="card empty">加载仓库中...</div>
-      ) : repos.length === 0 ? (
-        <div className="card empty">{query ? `没有匹配「${query}」的代码仓库` : '当前 Gitea 账号下没有可访问的代码仓库。'}</div>
-      ) : (
-        <div className="repo-list">
-          {repos.map((r) => (
-            <div className="card repo-row" key={r.id}>
-              <div className="repo-row-main">
-                <div className="repo-row-title">
-                  <span className="repo-row-icon" aria-hidden="true"><Icon name="repo" /></span>
-                  <h3>{r.name}</h3>
-                  <span className="mono repo-row-full">{r.full_name}</span>
-                </div>
-                <p className="repo-row-desc">{r.description || '暂无描述'}</p>
-                <div className="repo-metrics">
-                  <span className="repo-metric">
-                    <span className="repo-lang-dot" style={{ background: LANG_COLORS[(r.lang || '').toLowerCase()] || 'var(--muted-2)' }} />
-                    {r.lang || '未知语言'}
-                  </span>
-                  <span className="repo-metric-sep">·</span>
-                  <span className="repo-metric"><Icon name="issue" /><strong>{r.issue_count ?? 0}</strong> Issues</span>
-                  <span className="repo-metric-sep">·</span>
-                  <span className="repo-metric"><Icon name="pr" /><strong>{r.pr_count ?? 0}</strong> Pull requests</span>
-                  <span className="repo-metric-sep">·</span>
-                  <span className="repo-metric"><Icon name="branch" /><strong className="mono">{r.default_branch || 'main'}</strong></span>
-                </div>
-              </div>
-              <div className="repo-row-side">
-                <span className="repo-updated">{r.updated_at || r.created_at ? `更新于 ${fmtDateTime(r.updated_at || r.created_at || '')}` : ''}</span>
-                <div className="repo-row-actions">
-                  <button type="button" className="btn small ghost" onClick={() => setCloneRepo(r)}>复制 / 查看</button>
-                  <button type="button" className="btn small primary" onClick={() => setPrRepo(r)}>从分支创建 PR</button>
-                </div>
-              </div>
-            </div>
-          ))}
+
+      <div className="stats">
+        <div className="stat">
+          <div className="stat-top"><span>可访问仓库</span><Icon name="repo" /></div>
+          <div className="stat-val">{allRepos.length}</div>
+          <div className="stat-sub">当前 Gitea 账号 {summary?.me.username || '-'}</div>
         </div>
-      )}
+        <div className="stat">
+          <div className="stat-top"><span>活跃分支</span><Icon name="branch" /></div>
+          <div className="stat-val">{branchCount}</div>
+          <div className="stat-sub">默认分支 {allRepos[0]?.default_branch || 'main'}</div>
+        </div>
+        <div className="stat">
+          <div className="stat-top"><span>待评审 PR</span><Icon name="pr" /></div>
+          <div className="stat-val">{openPrCount}</div>
+          <div className="stat-sub">来自 Gitea 仓库投影</div>
+        </div>
+        <div className="stat">
+          <div className="stat-top"><span>上次同步</span><Icon name="check" /></div>
+          <div className="stat-val" style={{ fontSize: 16, paddingTop: 3 }}>{lastSync}</div>
+          <div className="stat-sub">Gitea API · 自动刷新</div>
+        </div>
+      </div>
+
+      <div className="repos-layout">
+        <section className="panel repos-panel">
+          <div className="repo-toolbar">
+            <label className="search-box">
+              <Icon name="search" />
+              <input
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="搜索仓库名称 / 描述 / 语言"
+                aria-label="搜索代码仓库"
+              />
+            </label>
+            <div className="segmented" role="tablist" aria-label="仓库过滤">
+              <button type="button" className={tab === 'all' ? 'on' : ''} onClick={() => setTab('all')}>全部</button>
+              <button type="button" className={tab === 'pr' ? 'on' : ''} onClick={() => setTab('pr')}>有活跃 PR</button>
+              <button type="button" className={tab === 'issue' ? 'on' : ''} onClick={() => setTab('issue')}>有未关闭 Issue</button>
+            </div>
+            <div className="toolbar-spacer" />
+            <span className="toolbar-count">共 {repos.length} 个仓库</span>
+          </div>
+          {isLoading ? (
+            <Empty small>加载仓库中...</Empty>
+          ) : repos.length === 0 ? (
+            <Empty small>{query ? `没有匹配「${query}」的代码仓库` : allRepos.length === 0 ? '当前 Gitea 账号下没有可访问的代码仓库。' : '当前筛选条件下没有代码仓库。'}</Empty>
+          ) : (
+            <div className="repo-list">
+              {repos.map((r) => (
+                <article className="repo-item" key={r.id}>
+                  <div className="repo-icon"><Icon name="repo" /></div>
+                  <div className="repo-main">
+                    <div className="repo-title-row">
+                      <h3 className="repo-title">{r.name}</h3>
+                      <span className="repo-full mono">{r.full_name}</span>
+                      <span className="badge slate">{r.default_branch || 'main'}</span>
+                    </div>
+                    <p className="repo-desc">{r.description || '暂无描述'}</p>
+                    <div className="repo-metrics">
+                      <span className="repo-metric">
+                        <span className="lang-dot" style={{ background: LANG_COLORS[(r.lang || '').toLowerCase()] || 'var(--muted-2)' }} />
+                        {r.lang || '未知语言'}
+                      </span>
+                      <span className="repo-metric"><Icon name="issue" /><strong>{r.issue_count ?? 0}</strong> Issues</span>
+                      <span className="repo-metric"><Icon name="pr" /><strong>{r.pr_count ?? 0}</strong> Pull requests</span>
+                      <span className="repo-metric"><Icon name="branch" /><strong className="mono">{r.default_branch || 'main'}</strong></span>
+                    </div>
+                  </div>
+                  <div className="repo-side">
+                    <span className="updated">{r.updated_at || r.created_at ? `更新于 ${fmtDateTime(r.updated_at || r.created_at || '')}` : ''}</span>
+                    <div className="repo-actions">
+                      <button type="button" className="btn small ghost" onClick={() => setCloneRepo(r)}>
+                        <Icon name="copy" />复制 / 查看
+                      </button>
+                      <button type="button" className="btn small primary" onClick={() => setPrRepo(r)}>从分支创建 PR</button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <aside className="rail">
+          <div className="panel rail-card">
+            <h3><Icon name="spark" />快速开始</h3>
+            <ol className="steps">
+              <li><span className="step-num">1</span><div>在 Gitea 创建或推送代码仓库<small>工作台会自动同步可见仓库</small></div></li>
+              <li><span className="step-num">2</span><div>在需求中绑定仓库与分支<small>AI 将读取仓库上下文并拆解任务</small></div></li>
+              <li><span className="step-num">3</span><div>派发开发助手并评审 PR<small>测试失败会自动在沙箱中修复</small></div></li>
+            </ol>
+          </div>
+          <div className="panel rail-card">
+            <h3><Icon name="repo" />同步状态</h3>
+            <div className="kv">
+              <div className="kv-row"><span>实例地址</span><span className="mono">{giteaUrl}</span></div>
+              <div className="kv-row"><span>同步账号</span><span>{summary?.me.username || '-'}</span></div>
+              <div className="kv-row"><span>最后同步</span><span className="sync-ok"><Icon name="check" />{lastSync}</span></div>
+              <div className="kv-row"><span>仓库数量</span><span>{allRepos.length}</span></div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
       {cloneRepo ? <CloneModal repo={cloneRepo} onClose={() => setCloneRepo(null)} /> : null}
       {prRepo ? <CreatePRModal repo={prRepo} onClose={() => setPrRepo(null)} /> : null}
-    </>
+    </div>
   );
 }
 
@@ -261,75 +340,326 @@ function CreatePRModal({ repo, onClose }: { repo: Repository; onClose: () => voi
 }
 
 // ---------------- Assistants / Skills ----------------
-type AssistantsResponse = { items: Assistant[]; providers: ProviderInfo[]; can_edit: boolean };
+type AssistantsResponse = { items: Assistant[]; providers: ProviderInfo[]; can_edit: boolean; stats?: AssistantStats };
 
 const AVATAR_BY_KEY: Record<string, string> = { req: 'av-req', dev: 'av-dev', review: 'av-review', ops: 'av-ops' };
+const ROSTER_CLASS: Record<string, string> = { req: '', dev: 'dev', review: 'review', ops: 'ops' };
+const ASSISTANT_DESC: Record<string, string> = {
+  req: '阅读需求正文、附件与仓库快照，输出结构化草稿任务、验收标准与仓库建议。仅负责需求拆解，不直接创建 Issue 或修改代码。',
+  dev: '在隔离沙箱中读取仓库上下文、生成代码变更、运行测试并按审查建议修复，创建或更新 PR。',
+  review: '读取 PR Diff 与仓库上下文，输出结构化 findings、严重级别与修复建议，不直接修改代码。',
+  ops: '读取 CI 状态与日志、对照 PR Diff 定位失败原因，输出诊断结论与下一步建议；无 rerun 工具。',
+};
+const TOOL_DESCRIPTIONS: Record<string, string> = {
+  list_repos: '列出当前用户可见仓库与默认分支',
+  get_repo_meta: '读取保护分支、检查项与仓库索引快照',
+  propose_tasks: '输出草稿任务、仓库建议与验收标准',
+  read_repo_context: '按相关性读取仓库文件与上下文',
+  sandbox_exec: '在隔离沙箱内执行测试 / 构建命令',
+  apply_patch: '在工作区应用代码修改补丁',
+  create_pr: '推送分支并创建或更新 Pull Request',
+  get_pull_diff: '读取 PR 结构化 Diff 与行号映射',
+  write_findings: '写入结构化审查意见与修复建议',
+  get_ci_status: '读取提交状态检查项',
+  get_ci_logs: '读取失败检查日志（截断）',
+  write_diagnose: '写入 CI 诊断结论与建议',
+};
 
 export function AssistantsPage() {
   const qc = useQueryClient();
   const [assistantModal, setAssistantModal] = useState<Assistant | null>(null);
   const [skillModal, setSkillModal] = useState<{ assistant: Assistant; skill: Skill | null } | null>(null);
-  const { data, isLoading } = useQuery({
+  const [selectedId, setSelectedId] = useState('');
+  const [tab, setTab] = useState<'config' | 'skills' | 'logs'>('config');
+  const [testBusy, setTestBusy] = useState(false);
+  const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ['assistants'],
     queryFn: () => api<AssistantsResponse>('/api/assistants'),
   });
   const assistants = data?.items || [];
   const providers = data?.providers || [];
+  const stats = data?.stats;
   const canEdit = data?.can_edit !== false;
+  const selected = assistants.find((a) => a.id === selectedId) || assistants[0] || null;
+  const allSkills = assistants.flatMap((a) => a.skills.map((s) => ({ assistant: a, skill: s })));
+  const recentRuns = assistants
+    .flatMap((a) => (a.recent_runs || []).map((r) => ({ ...r, assistant: a })))
+    .sort((x, y) => (y.ended_at || y.created_at).localeCompare(x.ended_at || x.created_at))
+    .slice(0, 24);
+
+  const testConnection = async () => {
+    if (!selected || testBusy) return;
+    const provider = providers.find((p) => p.id === selected.provider.toLowerCase() || p.name.toLowerCase() === selected.provider.toLowerCase());
+    setTestBusy(true);
+    try {
+      const res = await api<{ models: string[] }>(`/api/assistants/${selected.id}/models`, {
+        method: 'POST',
+        body: {
+          provider_id: provider?.id || providers[0]?.id || 'deepseek',
+          base_url: selected.base_url || undefined,
+          api_key: selected.api_key || undefined,
+        },
+        idempotencyKey: uidempotencyKey(),
+      });
+      toast.success(`连接成功 · ${res.models.length} 个可用模型`);
+    } catch (err) {
+      toast.error(errorText(err));
+    } finally {
+      setTestBusy(false);
+    }
+  };
+
   return (
-    <>
-      <PageHead title="助手设置" />
+    <div className="view-assistants">
+      <div className="page-head">
+        <div>
+          <div className="eyebrow"><Icon name="bot" /> AI 控制面 / 助手与能力</div>
+          <h1>助手设置</h1>
+          <p>4 个内置业务账号 · Provider 路由 · 工具白名单 · Skill 版本化与调用观测</p>
+        </div>
+        <div className="head-actions">
+          <button type="button" className="btn" onClick={() => refetch()} disabled={isFetching}>
+            <Icon name="refresh" />{isFetching ? '刷新中...' : '刷新配置'}
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={!canEdit || !selected}
+            onClick={() => selected && setSkillModal({ assistant: selected, skill: null })}
+          >
+            <Icon name="plus" />新建 Skill
+          </button>
+        </div>
+      </div>
+
+      <div className="asst-toolbar">
+        <div className="stat-chips">
+          <span className="stat-chip"><Icon name="bot" /><b>{stats?.assistants ?? assistants.length}</b> 内置助手</span>
+          <span className="stat-chip"><Icon name="spark" /><b>{stats?.providers ?? providers.length}</b> Provider</span>
+          <span className="stat-chip"><Icon name="task" /><b>{stats?.skills ?? allSkills.length}</b> Skills</span>
+          <span className="stat-chip"><Icon name="runs" /><b>{stats?.calls_24h ?? 0}</b> 24h 调用 · 成功率 {stats?.success_rate ?? 0}%</span>
+        </div>
+        <div className="toolbar-spacer" />
+        <div className="segmented" role="tablist" aria-label="助手设置视图">
+          <button type="button" className={tab === 'config' ? 'on' : ''} onClick={() => setTab('config')}>助手配置</button>
+          <button type="button" className={tab === 'skills' ? 'on' : ''} onClick={() => setTab('skills')}>Skill 库</button>
+          <button type="button" className={tab === 'logs' ? 'on' : ''} onClick={() => setTab('logs')}>调用日志</button>
+        </div>
+      </div>
+
       {isLoading ? (
-        <div className="card empty">加载助手中...</div>
-      ) : (
-        <div className="asst-grid">
-          {assistants.map((a) => (
-            <div className="card asst-card" key={a.id}>
-              <div className="asst-head">
-                <span className={`avatar lg ${AVATAR_BY_KEY[a.key] || 'av-req'}`}>{a.name.slice(0, 1)}</span>
-                <div>
-                  <h3>{a.name}</h3>
-                  <div className="muted mono small">@{a.bot}</div>
+        <div className="panel rail-card"><Empty>加载助手中...</Empty></div>
+      ) : tab === 'config' ? (
+        <div className="asst-layout">
+          <aside className="panel asst-roster">
+            <div className="roster-head">
+              <h2>业务助手</h2>
+              <span className="badge slate">{assistants.filter((a) => a.enabled).length} 启用</span>
+            </div>
+            <div className="roster-list">
+              {assistants.map((a) => (
+                <button
+                  type="button"
+                  className={`roster-item ${selected?.id === a.id ? 'active' : ''}`}
+                  key={a.id}
+                  onClick={() => setSelectedId(a.id)}
+                >
+                  <span className={`roster-avatar ${ROSTER_CLASS[a.key] || ''}`}>{a.name.slice(0, 1)}</span>
+                  <span className="roster-main">
+                    <span className="roster-name">
+                      {a.name}
+                      {a.enabled ? <span className="roster-status" /> : null}
+                    </span>
+                    <span className="roster-bot">@{a.bot}</span>
+                    <span className="roster-model"><b>{a.provider}</b> · {a.model}</span>
+                    <span className="roster-tags">
+                      {a.supports_vision ? <span className="mini-tag">vision</span> : null}
+                      {a.key === 'dev' ? <span className="mini-tag">sandbox</span> : null}
+                      <span className="mini-tag">{a.tools.length} tools</span>
+                      <span className="mini-tag">{a.skills.length} skills</span>
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+            <div className="roster-foot">
+              <b>仅 admin 可修改</b> · 配置与 Skill 版本化保存，run 固定引用当时版本；修改仅对新 run 生效。
+            </div>
+          </aside>
+
+          {selected ? (
+            <div className="asst-detail">
+              <section className="panel asst-hero">
+                <div className={`asst-hero-avatar asst-av-${ROSTER_CLASS[selected.key] || 'req'}`}>{selected.name.slice(0, 1)}</div>
+                <div className="asst-hero-main">
+                  <div className="asst-hero-title">
+                    <h2>{selected.name}</h2>
+                    <span className={`badge ${selected.enabled ? 'green' : 'slate'}`}>{selected.enabled ? '已启用' : '已停用'}</span>
+                    <span className="badge slate">业务账号</span>
+                    {selected.supports_vision ? <span className="badge blue">vision</span> : null}
+                    {selected.has_api_key ? <span className="badge green">独立 Key</span> : null}
+                  </div>
+                  <div className="asst-hero-sub">{ASSISTANT_DESC[selected.key] || selected.prompt || '业务助手'}</div>
+                  <div className="asst-hero-meta">
+                    <span>Provider <b>{selected.provider}</b></span><span className="sep" />
+                    <span>Model <b className="mono">{selected.model}</b></span><span className="sep" />
+                    <span>最近调用 <b>{selected.call_count_24h ? `${selected.call_count_24h} 次 / 24h` : '暂无调用'}</b></span><span className="sep" />
+                    <span>版本 <b className="mono">v{selected.version}</b></span>
+                  </div>
                 </div>
-                <Badge color="slate">内置业务账号</Badge>
-              </div>
-              <div className="asst-field">
-                <span className="lbl">Provider / Model</span>
-                <span className="mono">{a.provider} · {a.model}</span>
-                {a.supports_vision ? <Badge color="blue">vision</Badge> : null}
-                {a.base_url ? <span className="mono muted small" title="Base URL">{a.base_url}</span> : null}
-                {a.has_api_key ? <Badge color="green">独立 Key</Badge> : null}
-              </div>
-              <div className="asst-field">
-                <span className="lbl">工具白名单<HelpTip text="服务端强制,助手只能使用这些工具" /></span>
-                <div className="chips">{a.tools.map((t) => <span className="chip mono" key={t}>{t}</span>)}</div>
-              </div>
-              <div className="asst-field">
-                <span className="lbl">Skills({a.skills.length})</span>
-                <div className="skill-list">
-                  {a.skills.length === 0 ? (
-                    <span className="muted small">暂无 Skill,可点击下方「+ 新建 Skill」</span>
-                  ) : (
-                    a.skills.map((s) => (
-                      <div className="skill-row" key={s.id}>
-                        <div>
-                          <div className="skill-name">{s.name}</div>
-                          <div className="muted small">{s.applies_to} · v{s.version}{s.description ? ` · ${s.description}` : ''}</div>
-                        </div>
-                        <button type="button" className="btn small ghost" disabled={!canEdit} onClick={() => setSkillModal({ assistant: a, skill: s })}>编辑</button>
+                <div className="asst-hero-actions">
+                  <button type="button" className="btn small" onClick={testConnection} disabled={testBusy}>
+                    {testBusy ? '测试中...' : '测试连接'}
+                  </button>
+                  <button type="button" className="btn small primary" disabled={!canEdit} onClick={() => setAssistantModal(selected)}>编辑配置</button>
+                </div>
+              </section>
+
+              <div className="asst-grid2">
+                <section className="panel asst-card">
+                  <h3>模型与 Provider <span className="sub">按用户 Profile 可覆盖</span></h3>
+                  <div className="config-list">
+                    <div className="config-row"><span className="lbl2">Provider</span><span className="val2">{selected.provider} <span className="badge slate">OpenAI-compatible</span></span></div>
+                    <div className="config-row"><span className="lbl2">Model</span><span className="val2 mono">{selected.model}</span></div>
+                    <div className="config-row"><span className="lbl2">API Base</span><span className="val2 mono" title={selected.base_url}>{selected.base_url || '使用服务商默认地址'}</span></div>
+                    <div className="config-row"><span className="lbl2">能力</span><span className="val2">{selected.tools.length ? <span className="badge green">Tool Calling</span> : null}{selected.supports_vision ? <> <span className="badge blue">Vision</span></> : null} <span className="badge slate">JSON</span></span></div>
+                    <div className="config-row"><span className="lbl2">凭据</span><span className="val2">{selected.has_api_key ? '当前账号独立 API Key' : '使用 Provider 默认配置'}</span></div>
+                  </div>
+                </section>
+
+                <section className="panel asst-card">
+                  <h3>运行约束 <span className="sub">服务端执行策略</span></h3>
+                  <div className="config-list">
+                    <div className="config-row"><span className="lbl2">Max steps</span><span className="val2 mono">{selected.max_steps}</span></div>
+                    <div className="config-row"><span className="lbl2">状态</span><span className="val2">{selected.enabled ? '已启用' : '已停用'}</span></div>
+                    <div className="config-row"><span className="lbl2">调用方式</span><span className="val2">Tool Calling + 结构化输出</span></div>
+                    <div className="config-row"><span className="lbl2">输出约束</span><span className="val2">JSON schema 校验 · 证据必须可定位</span></div>
+                    <div className="config-row"><span className="lbl2">更新时间</span><span className="val2 mono">{selected.updated_at ? fmtDateTime(selected.updated_at) : '-'}</span></div>
+                  </div>
+                </section>
+
+                <section className="panel asst-card span2">
+                  <h3>工具白名单 <span className="sub">服务端强制，不在配置弹窗中放宽</span></h3>
+                  <div className="tool-grid">
+                    {selected.tools.length === 0 ? (
+                      <div className="empty small">未配置工具</div>
+                    ) : selected.tools.map((t) => (
+                      <div className="tool-item" key={t}>
+                        <code>{t}</code>
+                        <p>{TOOL_DESCRIPTIONS[t] || '服务端授权工具'}</p>
                       </div>
-                    ))
-                  )}
-                </div>
-              </div>
-              <div className="asst-foot">
-                <button type="button" className="btn small" disabled={!canEdit} onClick={() => setAssistantModal(a)}>编辑配置</button>
-                <button type="button" className="btn small ghost" disabled={!canEdit} onClick={() => setSkillModal({ assistant: a, skill: null })}>+ 新建 Skill</button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="panel asst-card">
+                  <h3>Skills <span className="sub">版本化 · 仅 .md</span></h3>
+                  {selected.skills.length === 0 ? (
+                    <Empty small>暂无 Skill，可点击「新建 Skill」创建</Empty>
+                  ) : selected.skills.map((s) => (
+                    <div className="skill-row2" key={s.id}>
+                      <span className="skill-icon2">MD</span>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="skill-name2">{s.name}</div>
+                        <div className="skill-meta2">applies_to: {s.applies_to} · v{s.version}{s.updated_at ? ` · 更新于 ${fmtDateTime(s.updated_at).slice(5)}` : ''}</div>
+                      </div>
+                      <Badge color="slate">已启用</Badge>
+                      <button type="button" className="btn small ghost" disabled={!canEdit} onClick={() => setSkillModal({ assistant: selected, skill: s })}>编辑</button>
+                    </div>
+                  ))}
+                  <div className="call-foot">
+                    <span>run 记录引用版本，可回放当时 Prompt 组合</span>
+                    <button type="button" className="link-btn" onClick={() => setTab('skills')}>管理 Skill →</button>
+                  </div>
+                </section>
+
+                <section className="panel asst-card">
+                  <h3>最近调用 <span className="sub">24h · {selected.call_count_24h ?? 0} 次</span></h3>
+                  {(selected.recent_runs || []).length === 0 ? (
+                    <Empty small>暂无调用记录</Empty>
+                  ) : (selected.recent_runs || []).map((r) => (
+                    <div className="call-row" key={r.id}>
+                      <span className={`call-dot ${r.status === 'failed' ? 'fail' : r.status === 'running' || r.status === 'queued' ? 'run' : ''}`} />
+                      <span className="call-name">{RUN_KIND_LABEL[r.kind] || r.kind} · {r.subject_title || r.id}</span>
+                      <span className="call-meta">{fmtTime(r.ended_at || r.created_at)}</span>
+                      <span className="call-dur">{r.duration_ms != null ? fmtDuration(r.duration_ms) : r.status}</span>
+                    </div>
+                  ))}
+                  <div className="call-foot">
+                    <span>成功率 {selected.success_rate_24h ?? 0}% · 24h 调用 {selected.call_count_24h ?? 0} 次</span>
+                    <button type="button" className="link-btn" onClick={() => setTab('logs')}>查看全部调用 →</button>
+                  </div>
+                </section>
               </div>
             </div>
-          ))}
+          ) : (
+            <div className="panel rail-card"><Empty>暂无助手配置</Empty></div>
+          )}
         </div>
+      ) : tab === 'skills' ? (
+        <section className="panel runs-panel">
+          <div className="panel-head">
+            <div>
+              <h2>Skill 库 <span className="badge slate" style={{ marginLeft: 4 }}>{allSkills.length}</span></h2>
+              <p>全部业务助手的版本化 .md Skill；仅 admin 可修改，版本条件防并发覆盖</p>
+            </div>
+            <button type="button" className="btn small primary" disabled={!canEdit || !selected} onClick={() => selected && setSkillModal({ assistant: selected, skill: null })}>
+              <Icon name="plus" />新建 Skill
+            </button>
+          </div>
+          {allSkills.length === 0 ? (
+            <Empty small>暂无 Skill</Empty>
+          ) : (
+            <div style={{ padding: '4px 18px 10px' }}>
+              {allSkills.map(({ assistant, skill }) => (
+                <div className="skill-row2" key={skill.id}>
+                  <span className="skill-icon2">MD</span>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="skill-name2">{skill.name} <span className="mini-tag">{assistant.name}</span></div>
+                    <div className="skill-meta2">applies_to: {skill.applies_to} · v{skill.version}{skill.description ? ` · ${skill.description}` : ''}{skill.updated_at ? ` · 更新于 ${fmtDateTime(skill.updated_at)}` : ''}</div>
+                  </div>
+                  <Badge color="slate">已启用</Badge>
+                  <button type="button" className="btn small ghost" disabled={!canEdit} onClick={() => setSkillModal({ assistant, skill })}>编辑</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : (
+        <section className="panel runs-panel">
+          <div className="panel-head">
+            <div>
+              <h2>调用日志 <span className="badge slate" style={{ marginLeft: 4 }}>{recentRuns.length}</span></h2>
+              <p>最近助手 run 记录（来自 agent_run 投影，按时间倒序）</p>
+            </div>
+          </div>
+          {recentRuns.length === 0 ? (
+            <Empty small>暂无调用记录</Empty>
+          ) : (
+            <table className="run-table">
+              <thead>
+                <tr><th>RUN</th><th>助手</th><th>类型 / 目标</th><th>结果</th><th>耗时</th><th>时间</th></tr>
+              </thead>
+              <tbody>
+                {recentRuns.map((r) => {
+                  const cls = r.status === 'succeeded' ? 'ok' : r.status === 'failed' ? 'fail' : 'cancel';
+                  return (
+                    <tr key={r.id}>
+                      <td className="mono"><Link className="run-link" to={`/runs/${r.id}`}>{r.id}</Link></td>
+                      <td>{r.assistant.name}</td>
+                      <td>{RUN_KIND_LABEL[r.kind] || r.kind} · {r.subject_title || '-'}</td>
+                      <td><span className={`status-pill ${cls}`}>{r.status === 'succeeded' ? '✓ 成功' : r.status === 'failed' ? '✗ 失败' : r.status}</span></td>
+                      <td className="mono">{r.duration_ms != null ? fmtDuration(r.duration_ms) : '-'}</td>
+                      <td className="mono">{fmtDateTime(r.ended_at || r.created_at)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </section>
       )}
+
       {assistantModal ? (
         <AssistantConfigModal
           assistant={assistantModal}
@@ -353,7 +683,7 @@ export function AssistantsPage() {
           }}
         />
       ) : null}
-    </>
+    </div>
   );
 }
 
@@ -1006,6 +1336,21 @@ export function LoginPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    let alive = true;
+    api<{ gitea_url?: string }>('/api/auth/config', { noAuthRedirect: true })
+      .then((cfg) => {
+        if (!alive || !cfg.gitea_url) return;
+        setGiteaUrl((prev) => prev || cfg.gitea_url || '');
+      })
+      .catch(() => {
+        // optional prefill endpoint
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   const toggleTheme = () => {
     const t: Theme = theme === 'dark' ? 'light' : 'dark';
     setTheme(t);
@@ -1231,6 +1576,21 @@ export function RegisterPage() {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    api<{ gitea_url?: string }>('/api/auth/config', { noAuthRedirect: true })
+      .then((cfg) => {
+        if (!alive || !cfg.gitea_url) return;
+        setGiteaUrl((prev) => prev || cfg.gitea_url || '');
+      })
+      .catch(() => {
+        // optional prefill endpoint
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   const toggleTheme = () => {

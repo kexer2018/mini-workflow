@@ -179,6 +179,16 @@ func (s *Store) ensureSchema() error {
 		`CREATE INDEX IF NOT EXISTS idx_comments_scope ON comments(scope_type, scope_id, created_at)`,
 		// reply_to_id 是评论树的父指针（空串表示顶层评论），索引用于按父评论聚合回复线程
 		`CREATE INDEX IF NOT EXISTS idx_comments_reply_to ON comments(reply_to_id)`,
+		`CREATE TABLE IF NOT EXISTS sandbox_slot(
+			id TEXT PRIMARY KEY, host_id TEXT NOT NULL, worker_id TEXT NOT NULL DEFAULT '',
+			run_id TEXT NOT NULL, lease_expires_at TEXT NOT NULL, created_at TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS idx_sandbox_slot_run ON sandbox_slot(run_id)`,
+		`CREATE TABLE IF NOT EXISTS run_steps(
+			id TEXT PRIMARY KEY, run_id TEXT NOT NULL, seq INTEGER NOT NULL,
+			step_type TEXT NOT NULL DEFAULT 'step', label TEXT NOT NULL,
+			state TEXT NOT NULL DEFAULT 'done', detail TEXT NOT NULL DEFAULT '',
+			duration_ms INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS idx_run_steps_run ON run_steps(run_id, seq)`,
 		`CREATE INDEX IF NOT EXISTS idx_runs_status ON agent_runs(status, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_req ON tasks(requirement_id, sort_order)`,
 		`CREATE INDEX IF NOT EXISTS idx_pr_repo ON pull_requests(repository_id, number)`,
