@@ -750,12 +750,27 @@ export function SshKeysPage() {
 }
 
 // ---------------- Login ----------------
+type LoginPlatformId = 'github' | 'gitea';
+const LOGIN_PLATFORMS: { id: LoginPlatformId; label: string; provider: 'github' | 'gitea'; baseUrl: string; icon: string }[] = [
+  { id: 'github', label: 'GitHub', provider: 'github', baseUrl: 'https://github.com', icon: 'github' },
+  { id: 'gitea', label: 'Gitea', provider: 'gitea', baseUrl: '', icon: 'gitea' },
+];
+
 export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const qc = useQueryClient();
   const rawNext = new URLSearchParams(location.search).get('next') || '/requirements';
   const next = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/requirements';
+  const [platformId, setPlatformId] = useState<LoginPlatformId>(() => {
+    try {
+      if (localStorage.getItem('wb-login-platform') === 'github') return 'github';
+    } catch {
+      // ignore storage errors
+    }
+    return 'gitea';
+  });
+  const platform = LOGIN_PLATFORMS.find((p) => p.id === platformId) || LOGIN_PLATFORMS[1];
   const [giteaUrl, setGiteaUrl] = useState(() => {
     try {
       return localStorage.getItem('wb-gitea-url') || '';
@@ -793,24 +808,37 @@ export function LoginPage() {
     setThemeState(t);
   };
 
+  const selectPlatform = (id: LoginPlatformId) => {
+    setPlatformId(id);
+    setError('');
+    try {
+      localStorage.setItem('wb-login-platform', id);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    const url = giteaUrl.trim();
+    const isGithub = platform.id === 'github';
+    const url = isGithub ? platform.baseUrl : giteaUrl.trim();
     const user = username.trim();
-    if (!url) {
-      setError('请填写 Gitea 网址');
-      return;
-    }
-    if (!/^https?:\/\/[^\s/]+/i.test(url)) {
-      setError('Gitea 网址格式不正确,需要以 http:// 或 https:// 开头');
-      return;
+    if (!isGithub) {
+      if (!url) {
+        setError('请填写 Gitea 实例地址');
+        return;
+      }
+      if (!/^https?:\/\/[^\s/]+/i.test(url)) {
+        setError('Gitea 实例地址格式不正确,需要以 http:// 或 https:// 开头');
+        return;
+      }
     }
     if (!user) {
-      setError('请填写用户名');
+      setError(isGithub ? '请填写 GitHub 用户名' : '请填写用户名');
       return;
     }
     if (!password) {
-      setError('请填写密码');
+      setError(isGithub ? '请填写访问令牌' : '请填写密码');
       return;
     }
     setBusy(true);
@@ -823,19 +851,21 @@ export function LoginPage() {
         csrf_token: string;
       }>('/api/auth/login', {
         method: 'POST',
-        body: { gitea_url: url, username: user, password },
+        body: { provider: platform.provider, gitea_url: url, username: user, password },
         noAuthRedirect: true,
       });
       setCsrfToken(res.csrf_token);
-      try {
-        localStorage.setItem('wb-gitea-url', res.gitea_url);
-      } catch {
-        // ignore storage errors
+      if (!isGithub) {
+        try {
+          localStorage.setItem('wb-gitea-url', res.gitea_url);
+        } catch {
+          // ignore storage errors
+        }
       }
       qc.clear();
       if (res.me.auth_method === 'local') toast.success('登录成功');
-      else if (res.demo_fallback) toast.info('未连接 Gitea,已使用演示登录进入工作台');
-      else toast.success('Gitea 连接成功');
+      else if (res.demo_fallback) toast.info(`未连接 ${platform.label},已使用演示登录进入工作台`);
+      else toast.success(`${platform.label} 连接成功`);
       navigate(next, { replace: true });
     } catch (err) {
       setError(errorText(err));
@@ -866,45 +896,71 @@ export function LoginPage() {
         <div className="card login-card">
           <div className="login-head">
             <h1>登录工作台</h1>
-            <p>填写对接的 Gitea 实例地址与账号密码,验证后进入工作台。</p>
+            <p>选择代码托管平台并填写账号凭据,验证后进入工作台。</p>
           </div>
           <form className="login-form" onSubmit={submit}>
             <div className="field">
-              <label htmlFor="login-gitea-url">Gitea 网址</label>
-              <input
-                id="login-gitea-url"
-                value={giteaUrl}
-                onChange={(e) => setGiteaUrl(e.target.value)}
-                placeholder="https://git.example.com"
-                autoFocus
-                autoComplete="url"
-                disabled={busy}
-              />
+              <label>代码托管平台</label>
+              <div className="platform-grid" role="radiogroup" aria-label="代码托管平台">
+                {LOGIN_PLATFORMS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={platform.id === p.id}
+                    className={`platform-card${platform.id === p.id ? ' active' : ''}`}
+                    onClick={() => selectPlatform(p.id)}
+                    disabled={busy}
+                  >
+                    <span className={`platform-logo platform-logo-${p.id}`}><Icon name={p.icon} /></span>
+                    <span className="platform-name">{p.label}</span>
+                    <span className="platform-radio" aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
               <div className="login-field-hint">
-                真实对接时填写服务端可访问的 Gitea 根地址(含 http:// 或 https://,不要带 /api 或仓库路径;Compose 内可用 http://gitea:3000);浏览器无需直接访问该地址。
+                {platform.id === 'github' ? '通过 github.com 校验用户名与访问令牌' : '通过自建 Gitea 的 /api/v1/user 校验账号密码'}
               </div>
             </div>
+            {platform.id === 'gitea' ? (
+              <div className="field">
+                <label htmlFor="login-gitea-url">Gitea 实例地址</label>
+                <input
+                  id="login-gitea-url"
+                  value={giteaUrl}
+                  onChange={(e) => setGiteaUrl(e.target.value)}
+                  placeholder="https://git.example.com"
+                  autoFocus
+                  autoComplete="url"
+                  disabled={busy}
+                />
+                <div className="login-field-hint">
+                  填写服务端可访问的自建 Gitea 根地址(含 http:// 或 https://,不要带 /api 或仓库路径;Compose 内可用 http://gitea:3000);浏览器无需直接访问该地址。
+                </div>
+              </div>
+            ) : null}
             <div className="field">
-              <label htmlFor="login-username">用户名</label>
+              <label htmlFor="login-username">{platform.id === 'github' ? 'GitHub 用户名' : 'Gitea 用户名'}</label>
               <input
                 id="login-username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="your-gitea-username"
+                placeholder={platform.id === 'github' ? 'octocat' : 'your-gitea-username'}
+                autoFocus={platform.id === 'github'}
                 autoComplete="username"
                 disabled={busy}
               />
             </div>
             <div className="field">
-              <label htmlFor="login-password">密码</label>
+              <label htmlFor="login-password">{platform.id === 'github' ? '访问令牌 (Personal Access Token)' : '密码'}</label>
               <div className="password-wrap">
                 <input
                   id="login-password"
                   type={showPassword ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="请输入 Gitea 密码"
-                  autoComplete="current-password"
+                  placeholder={platform.id === 'github' ? 'ghp_... 或 github_pat_...' : '请输入 Gitea 密码'}
+                  autoComplete={platform.id === 'github' ? 'off' : 'current-password'}
                   disabled={busy}
                 />
                 <button
@@ -916,6 +972,11 @@ export function LoginPage() {
                   {showPassword ? '隐藏' : '显示'}
                 </button>
               </div>
+              {platform.id === 'github' ? (
+                <div className="login-field-hint">
+                  GitHub 已不支持账号密码调用 API,请填写具有 <code>read:user</code> 权限的 Personal Access Token。
+                </div>
+              ) : null}
             </div>
             {error ? (
               <div className="login-error" role="alert">
@@ -931,9 +992,9 @@ export function LoginPage() {
             <Link to={`/register?next=${encodeURIComponent(next)}`}>立即注册</Link>
           </div>
           <div className="login-foot">
-            <div>本地账号由服务端校验密码哈希;Gitea 账号由服务端调用 <code>/api/v1/user</code> 校验;登录成功后创建 HttpOnly 会话 Cookie。</div>
+            <div>本地账号由服务端校验密码哈希;GitHub 由服务端调用 <code>/user</code> 校验访问令牌;Gitea 由服务端调用自建实例的 <code>/api/v1/user</code> 校验;登录成功后创建 HttpOnly 会话 Cookie。</div>
             <div className="muted">
-              本地开发未连接 Gitea 时会自动使用演示登录兜底(可用环境变量 <code>WB_ALLOW_DEV_FALLBACK=0</code> 关闭)。
+              本地开发未连接代码托管平台时会自动使用演示登录兜底(可用环境变量 <code>WB_ALLOW_DEV_FALLBACK=0</code> 关闭)。
             </div>
           </div>
         </div>

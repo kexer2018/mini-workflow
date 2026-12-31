@@ -62,7 +62,7 @@ func (s *Store) ensureSchema() error {
 			id TEXT PRIMARY KEY, requirement_id TEXT NOT NULL, kind TEXT NOT NULL,
 			filename TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, mime_type TEXT NOT NULL DEFAULT '',
 			parse_status TEXT NOT NULL DEFAULT 'pending', parse_error TEXT NOT NULL DEFAULT '',
-			parsed_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
+			parsed_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, content BLOB)`,
 		`CREATE TABLE IF NOT EXISTS tasks(
 			id TEXT PRIMARY KEY, requirement_id TEXT NOT NULL, title TEXT NOT NULL,
 			summary TEXT NOT NULL DEFAULT '', body_md TEXT NOT NULL DEFAULT '',
@@ -157,6 +157,8 @@ func (s *Store) ensureSchema() error {
 			auth_source TEXT NOT NULL DEFAULT 'local', password_hash TEXT NOT NULL DEFAULT '',
 			gitea_url TEXT NOT NULL DEFAULT '', gitea_linked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS idx_comments_scope ON comments(scope_type, scope_id, created_at)`,
+		// reply_to_id 是评论树的父指针（空串表示顶层评论），索引用于按父评论聚合回复线程
+		`CREATE INDEX IF NOT EXISTS idx_comments_reply_to ON comments(reply_to_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_runs_status ON agent_runs(status, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_req ON tasks(requirement_id, sort_order)`,
 		`CREATE INDEX IF NOT EXISTS idx_pr_repo ON pull_requests(repository_id, number)`,
@@ -164,6 +166,24 @@ func (s *Store) ensureSchema() error {
 	}
 	for _, q := range stmts {
 		if _, err := s.DB.Exec(q); err != nil {
+			return fmt.Errorf("schema: %w", err)
+		}
+	}
+	// 旧库补列：content 保存上传/粘贴附件的原始字节，供预览接口读取
+	hasContent := false
+	if rows, err := s.DB.Query(`PRAGMA table_info(attachments)`); err == nil {
+		for rows.Next() {
+			var cid, notnull, pk int
+			var name, ctype string
+			var dflt any
+			if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && name == "content" {
+				hasContent = true
+			}
+		}
+		rows.Close()
+	}
+	if !hasContent {
+		if _, err := s.DB.Exec(`ALTER TABLE attachments ADD COLUMN content BLOB`); err != nil {
 			return fmt.Errorf("schema: %w", err)
 		}
 	}

@@ -15,7 +15,7 @@ export type AuthorRef = { id?: string; name: string; username?: string };
 export type Attachment = {
   id: string; kind: string; filename: string; size_bytes: number; mime_type: string;
   parse_status: 'pending' | 'parsing' | 'ready' | 'failed' | 'skipped' | string;
-  parse_error?: string; parsed_at?: string; created_at: string;
+  parse_error?: string; parsed_at?: string; created_at: string; has_content: boolean;
 };
 export type TaskSuggestion = { repo_id: string; repo_name: string; score: number; reason: string };
 export type BindingDetail = {
@@ -45,6 +45,7 @@ export type RequirementDetail = {
 };
 export type CommentAuthor = { type: string; key?: string; username?: string; name: string; bot?: string; is_bot: boolean };
 export type ReplySnapshot = { id: string; author_name: string; excerpt: string; created_at: string };
+export type ReplyRef = { id: string; author_name: string; author_type: string };
 export type RunSummaryLite = {
   id: string; kind: string; status: string; phase: string; step_index: number; step_total: number;
   latest_step?: string; wait_reason?: string; queue_position?: number; error?: string;
@@ -91,7 +92,7 @@ export type CommentPayload = {
 };
 export type Comment = {
   id: string; scope_type: string; scope_id: string; author: CommentAuthor; state?: string;
-  run_id?: string; reply_to_id?: string; reply_to?: ReplySnapshot; payload: CommentPayload;
+  run_id?: string; reply_to_id?: string; reply_to?: ReplySnapshot; replies?: ReplyRef[]; payload: CommentPayload;
   run_summary?: RunSummaryLite; created_at: string; updated_at?: string;
 };
 export type RunAssistant = { key: string; name: string; bot?: string };

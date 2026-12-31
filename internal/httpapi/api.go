@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -83,6 +84,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/requirements/{id}", s.handleGetRequirement)
 	s.mux.HandleFunc("POST /api/requirements/{id}/tasks", s.handleCreateTask)
 	s.mux.HandleFunc("POST /api/requirements/{id}/bindings", s.handleConfirmBindings)
+	s.mux.HandleFunc("GET /api/attachments/{id}/content", s.handleGetAttachmentContent)
 
 	// tasks
 	s.mux.HandleFunc("GET /api/tasks", s.handleListTasks)
@@ -162,7 +164,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	sess, demoFallback, err := s.svc.LoginGitea(in)
+	sess, demoFallback, err := s.svc.Login(in)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -239,12 +241,14 @@ func decodeJSON(r *http.Request, v any) error {
 
 // ---------- requirements ----------
 func (s *Server) handleListRequirements(w http.ResponseWriter, r *http.Request) {
-	items, err := s.svc.ListRequirements()
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	pageSize, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
+	res, err := s.svc.ListRequirements(r.URL.Query().Get("q"), page, pageSize)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items})
+	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleGetRequirement(w http.ResponseWriter, r *http.Request) {
@@ -270,19 +274,23 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		}
 		var files []service.UploadFile
 		if r.MultipartForm != nil {
-			for _, fh := range r.MultipartForm.File["files"] {
+			addUpload := func(fh *multipart.FileHeader) {
 				mimeType := fh.Header.Get("Content-Type")
 				if mimeType == "" {
 					mimeType = mime.TypeByExtension(filepath.Ext(fh.Filename))
 				}
-				files = append(files, service.UploadFile{Filename: filepath.Base(fh.Filename), Size: fh.Size, MimeType: mimeType})
+				var content []byte
+				if f, err := fh.Open(); err == nil {
+					content, _ = io.ReadAll(io.LimitReader(f, 20<<20+1))
+					_ = f.Close()
+				}
+				files = append(files, service.UploadFile{Filename: filepath.Base(fh.Filename), Size: fh.Size, MimeType: mimeType, Content: content})
+			}
+			for _, fh := range r.MultipartForm.File["files"] {
+				addUpload(fh)
 			}
 			for _, fh := range r.MultipartForm.File["attachments"] {
-				mimeType := fh.Header.Get("Content-Type")
-				if mimeType == "" {
-					mimeType = mime.TypeByExtension(filepath.Ext(fh.Filename))
-				}
-				files = append(files, service.UploadFile{Filename: filepath.Base(fh.Filename), Size: fh.Size, MimeType: mimeType})
+				addUpload(fh)
 			}
 		}
 		d, err := s.svc.CreateRequirement(title, body, files)
@@ -313,6 +321,31 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusCreated, d)
+}
+
+func (s *Server) handleGetAttachmentContent(w http.ResponseWriter, r *http.Request) {
+	a, data, err := s.svc.GetAttachmentContent(r.PathValue("id"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	ct := a.MimeType
+	disposition := "attachment"
+	switch ct {
+	case "image/png", "image/jpeg", "image/webp", "image/gif", "text/plain", "text/markdown", "application/pdf":
+		disposition = "inline"
+	}
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	if cd := mime.FormatMediaType(disposition, map[string]string{"filename": a.Filename}); cd != "" {
+		w.Header().Set("Content-Disposition", cd)
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {

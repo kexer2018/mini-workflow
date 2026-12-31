@@ -23,6 +23,14 @@ const ASSISTANT_AVATAR: Record<string, string> = {
 const PHASE_ORDER = ['prepare', 'execute', 'publish', 'finalize'];
 const PHASE_STEP_LABEL: Record<string, string> = { prepare: '准备', execute: '执行', publish: '发布', finalize: '完成' };
 
+function jumpToComment(id: string) {
+  const el = document.getElementById(`comment-${id}`);
+  if (!el) return;
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el.classList.add('flash');
+  window.setTimeout(() => el.classList.remove('flash'), 1300);
+}
+
 function excerpt(payload: CommentPayload | undefined): string {
   if (!payload) return '';
   if (typeof payload.body === 'string' && payload.body.trim()) {
@@ -303,12 +311,35 @@ export function CommentItem({ c, pr }: { c: Comment; pr?: PullRequest }) {
         {c.reply_to ? (
           <div className="reply-ref">
             <span className="reply-icon">↳</span>
-            <b>{c.reply_to.author_name}</b>
-            <span className="muted">{c.reply_to.excerpt || '引用评论'}</span>
+            <span>回复 <b>@{c.reply_to.author_name}</b> 的评论</span>
+            <button
+              type="button"
+              className="reply-quote"
+              title="点击定位到原评论"
+              onClick={() => jumpToComment(c.reply_to!.id)}
+            >
+              {c.reply_to.excerpt || '引用评论'}
+            </button>
             <span className="reply-time">{fmtTime(c.reply_to.created_at)}</span>
           </div>
         ) : null}
         {body}
+        {isHuman && c.replies && c.replies.some((r) => r.author_type === 'assistant') ? (
+          <div className="reply-links">
+            <span className="reply-icon">↳</span>
+            <span>已由 {c.replies.filter((r) => r.author_type === 'assistant').map((r) => r.author_name).join('、')} 回复</span>
+            <button
+              type="button"
+              className="reply-jump"
+              onClick={() => {
+                const assistantReplies = c.replies!.filter((r) => r.author_type === 'assistant');
+                jumpToComment(assistantReplies[assistantReplies.length - 1].id);
+              }}
+            >
+              查看回复
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

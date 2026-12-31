@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ClipboardEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, errorText, uidempotencyKey } from '../api';
@@ -15,6 +16,7 @@ import type {
 import { CommentItem } from '../CommentView';
 import {
   Badge,
+  Icon,
   Markdown,
   Modal,
   PageHead,
@@ -26,7 +28,8 @@ import {
   toast,
 } from '../ui';
 
-type RequirementsResponse = { items: RequirementListItem[] };
+type RequirementsResponse = { items: RequirementListItem[]; total: number; page: number; page_size: number };
+const REQUIREMENTS_PAGE_SIZE = 10;
 type DetailResponse = RequirementDetail;
 type CommentsResponse = { items: Comment[] };
 type AssistantsResponse = { items: Assistant[] };
@@ -37,11 +40,31 @@ export function RequirementsPage() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
-  const { data, isLoading } = useQuery({
-    queryKey: ['requirements'],
-    queryFn: () => api<RequirementsResponse>('/api/requirements'),
+  const [searchInput, setSearchInput] = useState('');
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(1);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setQuery(searchInput.trim());
+      setPage(1);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+  const { data, isLoading, isFetching, refetch } = useQuery({
+    queryKey: ['requirements', query, page],
+    queryFn: () =>
+      api<RequirementsResponse>(
+        `/api/requirements?q=${encodeURIComponent(query)}&page=${page}&page_size=${REQUIREMENTS_PAGE_SIZE}`,
+      ),
   });
   const items = data?.items || [];
+  const total = data?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / REQUIREMENTS_PAGE_SIZE));
+  const resetSearch = () => {
+    setSearchInput('');
+    setQuery('');
+    setPage(1);
+  };
   return (
     <>
       <PageHead
@@ -49,33 +72,63 @@ export function RequirementsPage() {
         sub="提需求 -> @AI 拆解 -> 人工编辑/绑定仓库并创建 Issue -> 派发开发并提交 PR(评审助手在 PR 页手动唤起)"
         actions={<button type="button" className="btn primary" onClick={() => setOpen(true)}>+ 新建需求</button>}
       />
+      <div className="req-toolbar">
+        <div className="req-search">
+          <Icon name="search" />
+          <input
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="搜索需求标题 / 描述 / 编号"
+            aria-label="搜索需求"
+          />
+          {searchInput ? (
+            <button type="button" className="req-search-clear" onClick={() => setSearchInput('')} aria-label="清空搜索">✕</button>
+          ) : null}
+        </div>
+        <button type="button" className="btn small" onClick={resetSearch} disabled={!searchInput && !query}>重置</button>
+        <button type="button" className="btn small icon-btn" onClick={() => refetch()} disabled={isFetching} title="刷新" aria-label="刷新">
+          <Icon name="refresh" />
+        </button>
+      </div>
       {isLoading ? (
         <div className="card empty">加载需求中...</div>
       ) : items.length === 0 ? (
-        <div className="card empty">暂无需求,点击右上角「+ 新建需求」开始。</div>
+        <div className="card empty">{query ? `没有匹配「${query}」的需求` : '暂无需求,点击右上角「+ 新建需求」开始。'}</div>
       ) : (
-        <div className="req-grid">
+        <div className="req-list">
           {items.map((req) => {
             const [label, color] = REQ_STATUS_LABEL[req.display_status] || [req.display_status, 'slate'];
             return (
-              <Link key={req.id} className="card req-card" to={`/requirements/${req.id}`}>
-                <div className="req-card-top">
-                  <Badge color={color}>{label}</Badge>
-                  <span className="mono muted">{req.id}</span>
+              <Link key={req.id} className="card req-row" to={`/requirements/${req.id}`}>
+                <div className="req-row-main">
+                  <div className="req-row-head">
+                    <Badge color={color}>{label}</Badge>
+                    <h3>{req.title}</h3>
+                  </div>
+                  {req.excerpt ? <p className="req-row-excerpt">{req.excerpt}</p> : null}
+                  <div className="req-row-meta">
+                    <span className="req-metric" title="任务数"><Icon name="task" />{req.counts.tasks}</span>
+                    <span className="req-metric" title="PR 数"><Icon name="pr" />{req.counts.prs}</span>
+                    <span className="req-metric" title="评论数"><Icon name="comment" />{req.counts.comments}</span>
+                  </div>
                 </div>
-                <h3>{req.title}</h3>
-                <p className="req-excerpt">{req.excerpt}</p>
-                <div className="req-card-meta">
-                  <span>{req.counts.tasks} 个任务</span>
-                  <span>{req.counts.prs} 个 PR</span>
-                  <span>{req.counts.comments} 条评论</span>
-                  <span className="muted">{req.author.name} · {fmtDateTime(req.created_at)}</span>
+                <div className="req-row-side">
+                  <span className="mono muted req-row-id">{req.id}</span>
+                  <span className="req-row-time">{req.author.name} · {fmtDateTime(req.created_at)}</span>
                 </div>
               </Link>
             );
           })}
         </div>
       )}
+      {total > REQUIREMENTS_PAGE_SIZE || pages > 1 ? (
+        <div className="req-pager">
+          <span className="muted small">共 {total} 条</span>
+          <button type="button" className="btn small" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button>
+          <span className="small">第 {page} / {pages} 页</span>
+          <button type="button" className="btn small" disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页</button>
+        </div>
+      ) : null}
       {open ? (
         <NewRequirementModal
           onClose={() => setOpen(false)}
@@ -98,22 +151,37 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
-  const addFiles = (list: FileList | null) => {
+  const addFiles = (list: File[] | FileList | null) => {
     if (!list) return;
-    const next = [...files];
+    const accepted: File[] = [];
     for (const f of Array.from(list)) {
       if (f.size > 20 * 1024 * 1024) {
         toast.warning(`文件 ${f.name} 超过 20MB 限制`);
         continue;
       }
-      next.push(f);
+      accepted.push(f);
     }
-    setFiles(next);
+    if (accepted.length) setFiles((prev) => [...prev, ...accepted]);
+  };
+  const onPasteImage = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const imgs = Array.from(e.clipboardData?.files || []).filter((f) => f.type.startsWith('image/'));
+    if (!imgs.length) return;
+    e.preventDefault();
+    let n = files.filter((f) => f.name.startsWith('截图-')).length + 1;
+    const added = imgs.map((img) => {
+      if (img.name && img.name !== 'image.png') return img;
+      const ext = (img.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+      return new File([img], `截图-${n++}.${ext}`, { type: img.type });
+    });
+    addFiles(added);
+    toast.info(`已添加粘贴图片(${added.length} 张)`);
   };
   const addMockImage = () => {
     const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-    const n = files.filter((f) => f.name.startsWith('截图-')).length + 1;
-    setFiles([...files, new File([bytes], `截图-${n}.png`, { type: 'image/png' })]);
+    setFiles((prev) => {
+      const n = prev.filter((f) => f.name.startsWith('截图-')).length + 1;
+      return [...prev, new File([bytes], `截图-${n}.png`, { type: 'image/png' })];
+    });
     toast.info('已添加模拟图片(粘贴)');
   };
   const submit = async () => {
@@ -156,7 +224,7 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
       </div>
       <div className="field">
         <label>需求描述</label>
-        <textarea rows={5} value={body} onChange={(e) => setBody(e.target.value)} placeholder="支持文本 / Markdown;可上传文档或添加图片" />
+        <textarea rows={5} value={body} onChange={(e) => setBody(e.target.value)} onPaste={onPasteImage} placeholder="支持文本 / Markdown;可直接粘贴图片作为附件" />
       </div>
       <div className="field">
         <label>附件与图片</label>
@@ -728,21 +796,76 @@ export function RequirementDetailPage() {
 }
 
 function AttachmentRow({ attachments, visionSupported }: { attachments: Attachment[]; visionSupported: boolean }) {
+  const [preview, setPreview] = useState<Attachment | null>(null);
   if (!attachments.length) return <div className="att-row"><span className="muted small">无附件</span></div>;
   return (
-    <div className="att-row">
-      {attachments.map((a) => {
-        const [label, color] = attachmentStatus(a, visionSupported);
-        return (
-          <span className="att-chip" key={a.id}>
-            <span className={`att-kind ${a.kind}`}>{a.kind.toUpperCase().slice(0, 4)}</span>
-            <span>{a.filename}</span>
-            <span className="muted">{fmtBytes(a.size_bytes)}</span>
-            <Badge color={color}>{label}</Badge>
-          </span>
-        );
-      })}
-    </div>
+    <>
+      <div className="att-row">
+        {attachments.map((a) => {
+          const [label, color] = attachmentStatus(a, visionSupported);
+          return (
+            <button type="button" className="att-chip att-chip-btn" key={a.id} onClick={() => setPreview(a)} title="点击预览附件">
+              <span className={`att-kind ${a.kind}`}>{a.kind.toUpperCase().slice(0, 4)}</span>
+              <span>{a.filename}</span>
+              <span className="muted">{fmtBytes(a.size_bytes)}</span>
+              <Badge color={color}>{label}</Badge>
+            </button>
+          );
+        })}
+      </div>
+      {preview ? <AttachmentPreview a={preview} visionSupported={visionSupported} onClose={() => setPreview(null)} /> : null}
+    </>
+  );
+}
+
+function AttachmentPreview({ a, visionSupported, onClose }: { a: Attachment; visionSupported: boolean; onClose: () => void }) {
+  const isImage = a.kind === 'png' || a.kind === 'jpg' || a.kind === 'jpeg' || a.kind === 'webp' || a.mime_type.startsWith('image/');
+  const isText = !isImage && (a.kind === 'md' || a.mime_type.startsWith('text/'));
+  const [text, setText] = useState('');
+  const [loadErr, setLoadErr] = useState('');
+  const url = `/api/attachments/${a.id}/content`;
+  useEffect(() => {
+    if (!isText || !a.has_content) return;
+    let alive = true;
+    fetch(url, { credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error('load failed'))))
+      .then((t) => {
+        if (alive) setText(t);
+      })
+      .catch(() => {
+        if (alive) setLoadErr('文本内容加载失败');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [url, isText, a.has_content]);
+  const [label, color] = attachmentStatus(a, visionSupported);
+  const missing = <div className="empty small">该示例附件仅保存元数据,没有可预览的文件内容。</div>;
+  return (
+    <Modal
+      title={`附件预览 · ${a.filename}`}
+      onClose={onClose}
+      footer={<button type="button" className="btn" onClick={onClose}>关闭</button>}
+    >
+      <div className="att-preview-meta">
+        <span className={`att-kind ${a.kind}`}>{a.kind.toUpperCase().slice(0, 4)}</span>
+        <span>{a.filename}</span>
+        <span className="muted">{fmtBytes(a.size_bytes)}</span>
+        <Badge color={color}>{label}</Badge>
+      </div>
+      {isImage ? (
+        a.has_content ? <img className="att-preview-img" src={url} alt={a.filename} /> : missing
+      ) : isText ? (
+        !a.has_content ? missing : loadErr ? <div className="error-text">{loadErr}</div> : <pre className="att-preview-text">{text || '加载中...'}</pre>
+      ) : a.has_content ? (
+        <div className="att-preview-file">
+          <div className="muted">该类型暂不支持内嵌预览。</div>
+          <a className="btn small" href={url} target="_blank" rel="noreferrer">在新窗口打开 / 下载</a>
+        </div>
+      ) : (
+        missing
+      )}
+    </Modal>
   );
 }
 

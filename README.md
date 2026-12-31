@@ -25,7 +25,7 @@ Mini Workflow 是一个以 Gitea 为起点的 **AI 原生研发工作台**：把
 
 | 模块 | 已实现能力 |
 |---|---|
-| 登录与账号 | `/login` 填写 Gitea 网址 + 用户名 + 密码；本地账号 PBKDF2 校验或服务端 Basic Auth 校验 Gitea `/api/v1/user`；`/register` 创建本地账号并可选同步 Gitea Admin API；HttpOnly session Cookie + CSRF；退出登录 |
+| 登录与账号 | `/login` 先选代码托管平台（GitHub / Gitea）再填凭据；本地账号 PBKDF2 校验，GitHub 调 `/user` 校验 PAT，Gitea 调自建实例 `/api/v1/user` 校验账号密码；`/register` 创建本地账号并可选同步 Gitea Admin API；HttpOnly session Cookie + CSRF；退出登录 |
 | 需求与附件 | 需求列表/详情、Markdown 正文、附件上传/模拟粘贴、异步解析状态（`pending → parsing → ready/failed`，图片 `skipped`）、vision 能力提示 |
 | AI 拆解与人工定稿 | `@需求助手 拆解需求` 生成结构化草稿任务与仓库建议；人类可编辑标题/说明、新增人工任务、删除未绑定草稿；编辑已绑定 Issue 的任务会模拟投递 Issue 同步 |
 | 仓库绑定与异步 Issue | 任务×仓库多选绑定；确认后异步创建 Issue（`creating → open` 回填 `repo#number`），失败可重试同步；未建 Issue 不能派发 |
@@ -98,7 +98,7 @@ Go HTTP Server（net/http 路由 + 鉴权/CSRF 中间件 + 静态 SPA 托管）
 | AI | MockProvider（脚本化执行） | OpenAI-compatible / 可扩展 Provider + 工具 loop + Docker 沙箱 |
 | SCM | Mock 仓库/Issue/PR/CI（内置种子数据） | Gitea Adapter（后续 GitHub/GitLab） |
 | 实时 | SSE + 轮询兜底 | Nginx SSE 调优 + 多 worker 扩展 |
-| 登录 | Gitea 网址 + 用户名/密码（Basic Auth 校验或本地 PBKDF2 账号） | 可选 OAuth2 Authorization Code + 会话安全加固 |
+| 登录 | GitHub 访问令牌 / 自建 Gitea 实例地址 + 用户名密码（各调自身 User API 校验或本地 PBKDF2 账号） | 多 SCM 平台（GitLab/Gitee/自建 GitLab）、可选 OAuth2 Authorization Code + 会话安全加固 |
 
 > **当前实现与生产文档的差异**：为了在没有 Docker / PostgreSQL / Gitea 的开发机上一键运行，当前仓库使用 **SQLite 文件存储 + 进程内 SSE broker + Mock Provider/SCM/Sandbox**。API 契约、状态机、资源调度、门禁、accept-fix、SSE 事件与前端页面按文档落地；后续可按 `docs/tech-implementation.md` 替换为 PostgreSQL、真 Gitea Adapter 与 Docker 沙箱。目标架构详见文档。
 
@@ -106,7 +106,7 @@ Go HTTP Server（net/http 路由 + 鉴权/CSRF 中间件 + 静态 SPA 托管）
 
 以下截图均来自本地实际运行的生产构建（`http://localhost:8080`，Go + SQLite + MockProvider；登录页使用开发兜底演示登录）。
 
-### 登录页（Gitea 网址 + 用户名 + 密码，支持注册）
+### 登录页（选择 GitHub / Gitea，再填用户名与密码或访问令牌，支持注册）
 
 ![登录页](docs/screenshots/login.png)
 
@@ -160,15 +160,16 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 
 打开 `http://localhost:8080`，未登录会跳转 `/login`（页面提供「立即注册」入口 -> `/register`）。
 
-**Gitea 网址说明**：真实对接时需要填写**服务端可访问的** Gitea 地址，例如 `https://git.example.com`；Docker Compose 内可填 `http://gitea:3000`。浏览器不需要直接访问该地址，因为工作台后端会调用它校验/注册。必须含 `http://` 或 `https://`，不要带 `/api` 或仓库路径。
+**Gitea 网址说明**：登录页（选 Gitea 平台时）与注册页需要填写**服务端可访问的**自建 Gitea 地址，例如 `https://git.example.com`；Docker Compose 内可填 `http://gitea:3000`。浏览器不需要直接访问该地址，因为工作台后端会调用它校验/注册。必须含 `http://` 或 `https://`，不要带 `/api` 或仓库路径。
 
 **登录 `/login`**：
 
-- 字段：Gitea 网址、用户名、密码；
-- 若用户名是已注册的本地账号：服务端校验 PBKDF2-SHA256 密码哈希，不调用 Gitea，登录后 `auth_method=local`；
-- 否则服务端调用 `GET {gitea_url}/api/v1/user`（HTTP Basic Auth，4s 超时）验证 Gitea 身份；
-- Gitea 返回 401/403 直接提示用户名或密码错误，不会兜底；
-- Gitea 不可达且 `WB_ALLOW_DEV_FALLBACK=1` 时进入演示登录（`demo_fallback=true`），任意非空用户名/密码可进入（推荐 `kexer` 获取 admin 演示权限）；生产建议设 `WB_ALLOW_DEV_FALLBACK=0`；
+- 先选择代码托管平台：GitHub（`github.com`）或 Gitea（自建实例，需填地址）；暂不支持其他自建平台（如 GitLab）；
+- GitHub：填写 GitHub 用户名 + Personal Access Token（需 `read:user` 权限，GitHub 已不支持账号密码调 API），服务端调用 `GET https://api.github.com/user` 校验；
+- Gitea：填写自建 Gitea 实例地址（含 `http://` 或 `https://`）、用户名 + 密码，服务端调用 `GET {gitea_url}/api/v1/user`（HTTP Basic Auth，4s 超时）校验；
+- 若用户名是已注册的本地账号：服务端校验 PBKDF2-SHA256 密码哈希，不调用托管平台，登录后 `auth_method=local`；
+- 平台返回 401/403 直接提示凭据错误，不会兜底；
+- 平台不可达且 `WB_ALLOW_DEV_FALLBACK=1` 时进入演示登录（`demo_fallback=true`），任意非空用户名/密码可进入（推荐 `kexer` 获取 admin 演示权限）；生产建议设 `WB_ALLOW_DEV_FALLBACK=0`；
 - 成功后写入 HttpOnly `wb_session` Cookie 与 session 级 CSRF token；所有 `/api/*`（除 `/api/auth/*`）都需要会话，非 GET 需要 `X-CSRF-Token`。
 
 **注册 `/register`**：

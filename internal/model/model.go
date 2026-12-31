@@ -93,6 +93,7 @@ type Attachment struct {
 	ParseError  string `json:"parse_error,omitempty"`
 	ParsedAt    string `json:"parsed_at,omitempty"`
 	CreatedAt   string `json:"created_at"`
+	HasContent  bool   `json:"has_content"`
 }
 
 type TaskSuggestion struct {
@@ -194,6 +195,12 @@ type ReplySnapshot struct {
 	CreatedAt  string `json:"created_at"`
 }
 
+type ReplyRef struct {
+	ID         string `json:"id"`
+	AuthorName string `json:"author_name"`
+	AuthorType string `json:"author_type"`
+}
+
 type CommentAuthor struct {
 	Type     string `json:"type"` // human | assistant | system
 	Key      string `json:"key,omitempty"`
@@ -225,6 +232,7 @@ type Comment struct {
 	RunID      string          `json:"run_id,omitempty"`
 	ReplyToID  string          `json:"reply_to_id,omitempty"`
 	ReplyTo    *ReplySnapshot  `json:"reply_to,omitempty"`
+	Replies    []ReplyRef      `json:"replies,omitempty"`
 	Payload    map[string]any  `json:"payload"`
 	RunSummary *RunSummaryLite `json:"run_summary,omitempty"`
 	CreatedAt  string          `json:"created_at"`

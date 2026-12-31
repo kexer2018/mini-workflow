@@ -32,3 +32,5 @@ web/*.tsbuildinfo
 .idea/
 .vscode/
 *.swp
+/.codegraph/
+/.openidea/

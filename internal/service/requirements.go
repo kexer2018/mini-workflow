@@ -18,6 +18,7 @@ type UploadFile struct {
 	Size     int64
 	MimeType string
 	Kind     string
+	Content  []byte
 }
 
 type RequirementDetailResponse struct {
@@ -273,10 +274,39 @@ func displayReqStatus(persisted string, tasks []model.Task) string {
 }
 
 // ---------- requirements API ----------
-func (s *Service) ListRequirements() ([]model.RequirementListItem, error) {
-	rows, err := s.DB.Query(`SELECT id,title,body_md,author_id,author_name,status,created_at FROM requirements ORDER BY rowid DESC`)
+type RequirementListResult struct {
+	Items    []model.RequirementListItem `json:"items"`
+	Total    int                         `json:"total"`
+	Page     int                         `json:"page"`
+	PageSize int                         `json:"page_size"`
+}
+
+func (s *Service) ListRequirements(q string, page, pageSize int) (RequirementListResult, error) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	q = strings.TrimSpace(q)
+	where := ""
+	var args []any
+	if q != "" {
+		like := "%" + q + "%"
+		where = `WHERE (id LIKE ? OR title LIKE ? OR body_md LIKE ?)`
+		args = append(args, like, like, like)
+	}
+	var total int
+	if err := s.DB.QueryRow(`SELECT count(*) FROM requirements `+where, args...).Scan(&total); err != nil {
+		return RequirementListResult{}, err
+	}
+	queryArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
+	rows, err := s.DB.Query(`SELECT id,title,body_md,author_id,author_name,status,created_at FROM requirements `+where+` ORDER BY rowid DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
-		return nil, err
+		return RequirementListResult{}, err
 	}
 	defer rows.Close()
 	type rawReq struct{ id, title, body, authorID, authorName, status, created string }
@@ -284,18 +314,16 @@ func (s *Service) ListRequirements() ([]model.RequirementListItem, error) {
 	for rows.Next() {
 		var x rawReq
 		if err := rows.Scan(&x.id, &x.title, &x.body, &x.authorID, &x.authorName, &x.status, &x.created); err != nil {
-			rows.Close()
-			return nil, err
+			return RequirementListResult{}, err
 		}
 		raws = append(raws, x)
 	}
-	rows.Close()
-	out := []model.RequirementListItem{}
+	out := RequirementListResult{Items: []model.RequirementListItem{}, Total: total, Page: page, PageSize: pageSize}
 	for _, x := range raws {
 		tasks, _ := s.tasksForRequirement(x.id)
 		progress := s.requirementProgress(tasks)
 		counts := s.requirementCounts(x.id, tasks)
-		out = append(out, model.RequirementListItem{
+		out.Items = append(out.Items, model.RequirementListItem{
 			ID: x.id, Title: x.title, Excerpt: truncateRunes(strings.ReplaceAll(x.body, "\n", " "), 96),
 			Status: x.status, DisplayStatus: displayReqStatus(x.status, tasks),
 			Author:    model.AuthorRef{ID: x.authorID, Name: x.authorName, Username: x.authorName},
@@ -340,7 +368,7 @@ func (s *Service) GetRequirement(id string) (RequirementDetailResponse, error) {
 }
 
 func (s *Service) attachmentsForRequirement(reqID string) ([]model.Attachment, error) {
-	rows, err := s.DB.Query(`SELECT id,kind,filename,size_bytes,mime_type,parse_status,parse_error,parsed_at,created_at FROM attachments WHERE requirement_id=? ORDER BY rowid`, reqID)
+	rows, err := s.DB.Query(`SELECT id,kind,filename,size_bytes,mime_type,parse_status,parse_error,parsed_at,created_at,(content IS NOT NULL AND length(content)>0) FROM attachments WHERE requirement_id=? ORDER BY rowid`, reqID)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +376,9 @@ func (s *Service) attachmentsForRequirement(reqID string) ([]model.Attachment, e
 	var out []model.Attachment
 	for rows.Next() {
 		var a model.Attachment
-		if err := rows.Scan(&a.ID, &a.Kind, &a.Filename, &a.SizeBytes, &a.MimeType, &a.ParseStatus, &a.ParseError, &a.ParsedAt, &a.CreatedAt); err == nil {
+		var hasContent int
+		if err := rows.Scan(&a.ID, &a.Kind, &a.Filename, &a.SizeBytes, &a.MimeType, &a.ParseStatus, &a.ParseError, &a.ParsedAt, &a.CreatedAt, &hasContent); err == nil {
+			a.HasContent = hasContent > 0
 			out = append(out, a)
 		}
 	}
@@ -378,6 +408,9 @@ func (s *Service) CreateRequirement(title, body string, files []UploadFile) (Req
 		return RequirementDetailResponse{}, err
 	}
 	for _, f := range files {
+		if f.Size > 20<<20 || len(f.Content) > 20<<20 {
+			return RequirementDetailResponse{}, errf(http.StatusBadRequest, "FILE_TOO_LARGE", "单个附件不超过 20MB")
+		}
 		kind := f.Kind
 		if kind == "" {
 			kind = fileKindOf(f.Filename, f.MimeType)
@@ -387,8 +420,8 @@ func (s *Service) CreateRequirement(title, body string, files []UploadFile) (Req
 			parseStatus = "skipped"
 		}
 		attID := s.nextID("att")
-		_, _ = s.DB.Exec(`INSERT INTO attachments(id,requirement_id,kind,filename,size_bytes,mime_type,parse_status,parse_error,parsed_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-			attID, id, kind, f.Filename, f.Size, f.MimeType, parseStatus, "", "", now)
+		_, _ = s.DB.Exec(`INSERT INTO attachments(id,requirement_id,kind,filename,size_bytes,mime_type,parse_status,parse_error,parsed_at,created_at,content) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			attID, id, kind, f.Filename, f.Size, f.MimeType, parseStatus, "", "", now, f.Content)
 		if parseStatus == "pending" {
 			go s.simulateAttachmentParse(id, attID, f.Filename)
 		}
@@ -397,6 +430,22 @@ func (s *Service) CreateRequirement(title, body string, files []UploadFile) (Req
 	s.Hub.Publish("requirement.created", map[string]any{"requirement_id": id})
 	s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": id})
 	return s.GetRequirement(id)
+}
+
+func (s *Service) GetAttachmentContent(id string) (model.Attachment, []byte, error) {
+	var a model.Attachment
+	var data []byte
+	err := s.DB.QueryRow(`SELECT filename,mime_type,content FROM attachments WHERE id=?`, id).Scan(&a.Filename, &a.MimeType, &data)
+	if err == sql.ErrNoRows {
+		return a, nil, errf(http.StatusNotFound, "ATTACHMENT_NOT_FOUND", "附件不存在")
+	}
+	if err != nil {
+		return a, nil, err
+	}
+	if len(data) == 0 {
+		return a, nil, errf(http.StatusNotFound, "ATTACHMENT_CONTENT_MISSING", "该附件没有可预览的文件内容")
+	}
+	return a, data, nil
 }
 
 func (s *Service) simulateAttachmentParse(reqID, attID, filename string) {
@@ -797,8 +846,12 @@ func (s *Service) ListComments(q CommentQuery) ([]model.Comment, error) {
 	}
 	rows.Close()
 	byID := map[string]model.Comment{}
+	repliesByTarget := map[string][]model.ReplyRef{}
 	for _, c := range comments {
 		byID[c.ID] = c
+		if c.ReplyToID != "" {
+			repliesByTarget[c.ReplyToID] = append(repliesByTarget[c.ReplyToID], model.ReplyRef{ID: c.ID, AuthorName: c.Author.Name, AuthorType: c.Author.Type})
+		}
 	}
 	// enrich replies, decomposition payload, run summaries
 	var qinfo map[string]queueInfo
@@ -810,8 +863,11 @@ func (s *Service) ListComments(q CommentQuery) ([]model.Comment, error) {
 		if c.ReplyToID != "" {
 			if t, ok := byID[c.ReplyToID]; ok {
 				c.ReplyTo = &model.ReplySnapshot{ID: t.ID, AuthorName: t.Author.Name, Excerpt: commentExcerpt(t.Payload), CreatedAt: t.CreatedAt}
+			} else if t, err := s.loadComment(c.ReplyToID); err == nil {
+				c.ReplyTo = &model.ReplySnapshot{ID: t.ID, AuthorName: t.Author.Name, Excerpt: commentExcerpt(t.Payload), CreatedAt: t.CreatedAt}
 			}
 		}
+		c.Replies = repliesByTarget[c.ID]
 		s.enrichCommentPayload(c)
 		if c.RunID != "" {
 			c.RunSummary = s.runSummaryForComment(c.RunID, qinfo)
@@ -919,6 +975,12 @@ func (s *Service) CreateComment(scopeType, scopeID, bodyMD, replyToID string) (C
 	default:
 		return CommentCreateResult{}, errf(http.StatusBadRequest, "INVALID_SCOPE", "无效的评论 scope")
 	}
+	if replyToID != "" {
+		var n int
+		if err := s.DB.QueryRow(`SELECT count(*) FROM comments WHERE id=? AND scope_type=? AND scope_id=?`, replyToID, scopeType, scopeID).Scan(&n); err != nil || n == 0 {
+			return CommentCreateResult{}, errf(http.StatusBadRequest, "REPLY_TARGET_INVALID", "回复的评论不存在或不属于当前对话")
+		}
+	}
 	u := s.currentUser()
 	c := model.Comment{
 		ID: s.nextID("c"), ScopeType: scopeType, ScopeID: scopeID,
@@ -945,7 +1007,7 @@ func (s *Service) CreateComment(scopeType, scopeID, bodyMD, replyToID string) (C
 			}
 			run, placeholder, err := s.enqueueRun(enqueueOpts{
 				Kind: model.RunKindDecompose, RequirementID: scopeID, TriggerCommentID: c.ID,
-				Summary: "需求拆解", ScopeType: scopeType, ScopeID: scopeID,
+				Summary: "需求拆解", ScopeType: scopeType, ScopeID: scopeID, ReplyTo: c.ID,
 			})
 			if err != nil {
 				g := s.addAssistantText(scopeType, scopeID, "req", "需求助手已在执行中,请等待本轮拆解完成。", c.ID)
@@ -1005,7 +1067,7 @@ func (s *Service) CreateComment(scopeType, scopeID, bodyMD, replyToID string) (C
 		if strings.Contains(bodyMD, "评审助手") || strings.Contains(lower, "bot-review") {
 			run, placeholder, err := s.enqueueRun(enqueueOpts{
 				Kind: model.RunKindReview, PullRequestID: scopeID, TriggerCommentID: c.ID,
-				Summary: "PR 评审", ScopeType: scopeType, ScopeID: scopeID,
+				Summary: "PR 评审", ScopeType: scopeType, ScopeID: scopeID, ReplyTo: c.ID,
 			})
 			if err != nil {
 				s.addAssistantText(scopeType, scopeID, "review", err.(*APIError).Message, c.ID)
@@ -1016,7 +1078,7 @@ func (s *Service) CreateComment(scopeType, scopeID, bodyMD, replyToID string) (C
 		} else if strings.Contains(bodyMD, "运维助手") || strings.Contains(lower, "bot-ops") {
 			run, placeholder, err := s.enqueueRun(enqueueOpts{
 				Kind: model.RunKindDiagnose, PullRequestID: scopeID, TriggerCommentID: c.ID,
-				Summary: "CI 诊断", ScopeType: scopeType, ScopeID: scopeID,
+				Summary: "CI 诊断", ScopeType: scopeType, ScopeID: scopeID, ReplyTo: c.ID,
 			})
 			if err != nil {
 				s.addAssistantText(scopeType, scopeID, "ops", err.(*APIError).Message, c.ID)

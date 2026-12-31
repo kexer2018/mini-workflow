@@ -23,6 +23,7 @@ import (
 )
 
 type LoginInput struct {
+	Provider string `json:"provider"`
 	GiteaURL string `json:"gitea_url"`
 	Username string `json:"username"`
 	Password string `json:"password"`
@@ -67,11 +68,11 @@ func randomToken(bytesLen int) string {
 func normalizeGiteaURL(raw string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
-		return "", errf(http.StatusBadRequest, "GITEA_URL_REQUIRED", "请填写 Gitea 网址")
+		return "", errf(http.StatusBadRequest, "GITEA_URL_REQUIRED", "请填写仓库地址")
 	}
 	u, err := url.Parse(v)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", errf(http.StatusBadRequest, "GITEA_URL_INVALID", "Gitea 网址格式不正确,需要以 http:// 或 https:// 开头")
+		return "", errf(http.StatusBadRequest, "GITEA_URL_INVALID", "仓库地址格式不正确,需要以 http:// 或 https:// 开头")
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawQuery = ""
@@ -217,6 +218,46 @@ func verifyGitea(giteaURL, username, password string) (giteaUser, bool, error) {
 // WB_GITEA_ADMIN_TOKEN. reachable=false means network/endpoint failure and the
 // caller may apply the dev fallback; reachable=true with err means Gitea
 // explicitly rejected the request and must be surfaced.
+type githubUser struct {
+	Login string `json:"login"`
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
+// verifyGitHub calls GET https://api.github.com/user with the personal access
+// token supplied as the password. GitHub no longer accepts account passwords
+// for API auth.
+func verifyGitHub(username, token string) (giteaUser, bool, error) {
+	client := &http.Client{Timeout: 4 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/user", nil)
+	if err != nil {
+		return giteaUser{}, false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "mini-workflow")
+	resp, err := client.Do(req)
+	if err != nil {
+		return giteaUser{}, false, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return giteaUser{}, true, errf(http.StatusUnauthorized, "GITHUB_AUTH_FAILED", "GitHub 访问令牌无效")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return giteaUser{}, true, errf(http.StatusBadGateway, "GITHUB_AUTH_FAILED", "GitHub 校验失败(HTTP "+strconv.Itoa(resp.StatusCode)+")")
+	}
+	var u githubUser
+	if err := json.Unmarshal(body, &u); err != nil || u.Login == "" {
+		return giteaUser{}, false, fmt.Errorf("invalid github response")
+	}
+	if username != "" && !strings.EqualFold(username, u.Login) {
+		return giteaUser{}, true, errf(http.StatusUnauthorized, "GITHUB_AUTH_FAILED", "GitHub 用户名与访问令牌不匹配")
+	}
+	return giteaUser{Login: u.Login, FullName: u.Name, Email: u.Email}, true, nil
+}
+
 func createGiteaUser(giteaURL, adminToken, username, email, password, fullName string) (linked bool, reachable bool, err error) {
 	payload, _ := json.Marshal(map[string]any{
 		"username":             username,
@@ -285,15 +326,29 @@ func (s *Service) createSession(user model.User, giteaURL string, demoMeta map[s
 	return Session{Token: token, User: user, GiteaURL: giteaURL, CSRFToken: csrf, ExpiresAt: expires.Format(time.RFC3339)}, nil
 }
 
-// LoginGitea supports both locally registered accounts and Gitea credentials.
-// For local accounts the password hash is verified locally; otherwise the
-// entered Gitea URL/credentials are verified via /api/v1/user. When the Gitea
-// endpoint is unreachable, local development falls back to a demo login unless
+// Login supports locally registered accounts and credentials from the selected
+// code hosting provider (gitea or github). For local accounts the password hash
+// is verified locally; otherwise the provider's user API is called with the
+// entered username and password/token. When the provider endpoint is
+// unreachable, local development falls back to a demo login unless
 // WB_ALLOW_DEV_FALLBACK=0.
-func (s *Service) LoginGitea(in LoginInput) (Session, bool, error) {
-	giteaURL, err := normalizeGiteaURL(in.GiteaURL)
-	if err != nil {
-		return Session{}, false, err
+func (s *Service) Login(in LoginInput) (Session, bool, error) {
+	provider := strings.ToLower(strings.TrimSpace(in.Provider))
+	if provider == "" {
+		provider = "gitea"
+	}
+	var giteaURL string
+	switch provider {
+	case "github":
+		giteaURL = "https://github.com"
+	case "gitea":
+		u, err := normalizeGiteaURL(in.GiteaURL)
+		if err != nil {
+			return Session{}, false, err
+		}
+		giteaURL = u
+	default:
+		return Session{}, false, errf(http.StatusBadRequest, "PROVIDER_INVALID", "不支持的代码托管平台")
 	}
 	username := strings.TrimSpace(in.Username)
 	if username == "" {
@@ -326,18 +381,20 @@ func (s *Service) LoginGitea(in LoginInput) (Session, bool, error) {
 	}
 
 	demoFallback := false
-	gu, reachable, verifyErr := verifyGitea(giteaURL, username, in.Password)
-	if verifyErr != nil {
-		if reachable {
-			return Session{}, false, verifyErr
-		}
+	var gu giteaUser
+	var reachable bool
+	var verifyErr error
+	if provider == "github" {
+		gu, reachable, verifyErr = verifyGitHub(username, in.Password)
+	} else {
+		gu, reachable, verifyErr = verifyGitea(giteaURL, username, in.Password)
+	}
+	if verifyErr != nil && reachable {
+		return Session{}, false, verifyErr
+	}
+	if verifyErr != nil || !reachable {
 		if !devFallbackAllowed() {
-			return Session{}, false, errf(http.StatusBadGateway, "GITEA_UNREACHABLE", "无法连接 Gitea,请检查网址或稍后重试")
-		}
-		demoFallback = true
-	} else if !reachable {
-		if !devFallbackAllowed() {
-			return Session{}, false, errf(http.StatusBadGateway, "GITEA_UNREACHABLE", "无法连接 Gitea,请检查网址或稍后重试")
+			return Session{}, false, errf(http.StatusBadGateway, "SCM_UNREACHABLE", "无法连接代码托管平台,请检查网址或稍后重试")
 		}
 		demoFallback = true
 	}
@@ -355,7 +412,7 @@ func (s *Service) LoginGitea(in LoginInput) (Session, bool, error) {
 			display = username
 		}
 		email = gu.Email
-		authMethod = "gitea"
+		authMethod = provider
 		if gu.IsAdmin || username == "kexer" {
 			role = model.RoleAdmin
 		} else {
