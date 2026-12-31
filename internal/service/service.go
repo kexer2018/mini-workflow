@@ -305,12 +305,14 @@ func (s *Service) requirementIDForScope(scopeType, scopeID string) string {
 // ---------- repositories ----------
 func scanRepo(sc interface{ Scan(...any) error }) (model.Repository, error) {
 	var r model.Repository
-	var checks, protected, branches string
+	var checks, protected, branches, tags, topFiles string
 	var allow, created string
-	err := sc.Scan(&r.ID, &r.Name, &r.FullName, &r.Lang, &r.Description, &r.DefaultBranch, &checks, &protected, &allow, &r.ProtectedAckMinRole, &branches, &r.SSHURL, &created)
+	err := sc.Scan(&r.ID, &r.Name, &r.FullName, &r.Lang, &r.Description, &r.DefaultBranch, &checks, &protected, &allow, &r.ProtectedAckMinRole, &branches, &r.SSHURL, &created, &tags, &r.ReadmeSummary, &topFiles)
 	if err != nil {
 		return r, err
 	}
+	_ = json.Unmarshal([]byte(tags), &r.Tags)
+	_ = json.Unmarshal([]byte(topFiles), &r.TopFiles)
 	_ = json.Unmarshal([]byte(checks), &r.RequiredChecks)
 	if r.RequiredChecks == nil {
 		r.RequiredChecks = []string{}
@@ -335,7 +337,7 @@ func atoi(s string) int {
 }
 
 func (s *Service) getRepo(id string) (model.Repository, error) {
-	r, err := scanRepo(s.DB.QueryRow(`SELECT id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at FROM repositories WHERE id=?`, id))
+	r, err := scanRepo(s.DB.QueryRow(`SELECT id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at,tags,readme_summary,top_files FROM repositories WHERE id=?`, id))
 	if err == sql.ErrNoRows {
 		return r, errf(http.StatusNotFound, "REPO_NOT_FOUND", "仓库不存在")
 	}
@@ -343,7 +345,7 @@ func (s *Service) getRepo(id string) (model.Repository, error) {
 }
 
 func (s *Service) ListRepos(query string, includeBranches, includePRs bool) ([]model.Repository, error) {
-	rows, err := s.DB.Query(`SELECT id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at FROM repositories ORDER BY rowid`)
+	rows, err := s.DB.Query(`SELECT id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at,tags,readme_summary,top_files FROM repositories ORDER BY rowid`)
 	if err != nil {
 		return nil, err
 	}

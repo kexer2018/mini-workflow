@@ -272,6 +272,16 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		if body == "" {
 			body = r.FormValue("body")
 		}
+		var repoIDs []string
+		if r.MultipartForm != nil {
+			for _, v := range r.MultipartForm.Value["repo_ids"] {
+				for _, rid := range strings.Split(v, ",") {
+					if rid = strings.TrimSpace(rid); rid != "" {
+						repoIDs = append(repoIDs, rid)
+					}
+				}
+			}
+		}
 		var files []service.UploadFile
 		if r.MultipartForm != nil {
 			addUpload := func(fh *multipart.FileHeader) {
@@ -293,7 +303,7 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 				addUpload(fh)
 			}
 		}
-		d, err := s.svc.CreateRequirement(title, body, files)
+		d, err := s.svc.CreateRequirement(title, body, repoIDs, files)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -302,10 +312,11 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in struct {
-		Title  string               `json:"title"`
-		BodyMD string               `json:"body_md"`
-		Body   string               `json:"body"`
-		Files  []service.UploadFile `json:"files"`
+		Title   string               `json:"title"`
+		BodyMD  string               `json:"body_md"`
+		Body    string               `json:"body"`
+		RepoIDs []string             `json:"repo_ids"`
+		Files   []service.UploadFile `json:"files"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, err)
@@ -315,7 +326,7 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 	if body == "" {
 		body = in.Body
 	}
-	d, err := s.svc.CreateRequirement(in.Title, body, in.Files)
+	d, err := s.svc.CreateRequirement(in.Title, body, in.RepoIDs, in.Files)
 	if err != nil {
 		writeError(w, err)
 		return

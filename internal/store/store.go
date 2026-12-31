@@ -46,6 +46,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := st.backfillSeedData(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -101,7 +105,15 @@ func (s *Store) ensureSchema() error {
 			description TEXT NOT NULL DEFAULT '', default_branch TEXT NOT NULL DEFAULT 'main',
 			required_checks TEXT NOT NULL DEFAULT '[]', protected_paths TEXT NOT NULL DEFAULT '[]',
 			allow_partial_review INTEGER NOT NULL DEFAULT 0, protected_ack_min_role TEXT NOT NULL DEFAULT 'admin',
-			branches TEXT NOT NULL DEFAULT '[]', ssh_url TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
+			branches TEXT NOT NULL DEFAULT '[]', ssh_url TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+			tags TEXT NOT NULL DEFAULT '[]', readme_summary TEXT NOT NULL DEFAULT '', top_files TEXT NOT NULL DEFAULT '[]')`,
+		`CREATE TABLE IF NOT EXISTS requirement_repos(
+			requirement_id TEXT NOT NULL, repository_id TEXT NOT NULL, created_at TEXT NOT NULL,
+			PRIMARY KEY(requirement_id, repository_id))`,
+		`CREATE TABLE IF NOT EXISTS repo_snapshots(
+			repo_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'missing', branch TEXT NOT NULL DEFAULT '',
+			commit_sha TEXT NOT NULL DEFAULT '', files_json TEXT NOT NULL DEFAULT '[]',
+			error TEXT NOT NULL DEFAULT '', indexed_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS pull_requests(
 			id TEXT PRIMARY KEY, number INTEGER NOT NULL, repository_id TEXT NOT NULL,
 			task_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, body_md TEXT NOT NULL DEFAULT '',
@@ -170,24 +182,92 @@ func (s *Store) ensureSchema() error {
 		}
 	}
 	// 旧库补列：content 保存上传/粘贴附件的原始字节，供预览接口读取
-	hasContent := false
-	if rows, err := s.DB.Query(`PRAGMA table_info(attachments)`); err == nil {
-		for rows.Next() {
-			var cid, notnull, pk int
-			var name, ctype string
-			var dflt any
-			if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && name == "content" {
-				hasContent = true
-			}
-		}
-		rows.Close()
+	if err := s.ensureColumn("attachments", "content", "content BLOB"); err != nil {
+		return err
 	}
-	if !hasContent {
-		if _, err := s.DB.Exec(`ALTER TABLE attachments ADD COLUMN content BLOB`); err != nil {
-			return fmt.Errorf("schema: %w", err)
-		}
+	// 旧库补列：仓库上下文快照（tags / readme 摘要 / 关键文件），供拆解专家检索
+	if err := s.ensureColumn("repositories", "tags", "tags TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("repositories", "readme_summary", "readme_summary TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("repositories", "top_files", "top_files TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
 	}
 	return nil
+}
+
+func (s *Store) ensureColumn(table, column, ddl string) error {
+	rows, err := s.DB.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return fmt.Errorf("schema: %w", err)
+	}
+	found := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt any
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && name == column {
+			found = true
+		}
+	}
+	rows.Close()
+	if found {
+		return nil
+	}
+	if _, err := s.DB.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + ddl); err != nil {
+		return fmt.Errorf("schema: %w", err)
+	}
+	return nil
+}
+
+type repoSeed struct {
+	id, name, full, lang, desc, branch string
+	checks, protected, branches        []string
+	tags                               []string
+	readme                             string
+	topFiles                           []string
+}
+
+// seedRepos 同时提供演示种子与旧库的仓库上下文回填数据。
+var seedRepos = []repoSeed{
+	{
+		"repo-api", "shop-api", "acme/shop-api", "Go", "Go 后端:订单、库存、退款 API", "main",
+		[]string{"lint", "unit-test"}, []string{".gitea/workflows/**", "go.mod", "Makefile"}, []string{"main"},
+		[]string{"go", "后端", "api", "订单", "库存", "退款", "支付", "并发"},
+		"Go HTTP 服务,提供订单、库存、退款与支付相关 API;金额以分(int64)存储,数据库事务与行锁保证并发一致性。internal/service 按领域拆分 order/refund/inventory,入口 cmd/server,接口文档 docs/api.md。",
+		[]string{"cmd/server/main.go", "internal/service/order.go", "internal/service/refund.go", "internal/service/inventory.go", "internal/store/store.go", "docs/api.md", "Makefile", "go.mod"},
+	},
+	{
+		"repo-web", "shop-web", "acme/shop-web", "TypeScript", "React 前端商城与用户中心", "main",
+		[]string{"typecheck"}, []string{".gitea/workflows/**", "package.json", "package-lock.json"}, []string{"main", "fix/refund-ui-typo"},
+		[]string{"typescript", "react", "前端", "ui", "商城", "用户中心", "退款", "页面"},
+		"React + TypeScript 商城前端与用户中心,包含订单列表、退款申请页、支付页与通用表单组件;Vite 构建,请求封装在 src/api.ts,页面在 src/pages。",
+		[]string{"src/main.tsx", "src/api.ts", "src/pages/Orders.tsx", "src/pages/Refund.tsx", "src/pages/UserCenter.tsx", "src/components/RefundForm.tsx", "package.json", "vite.config.ts"},
+	},
+	{
+		"repo-infra", "shop-infra", "acme/shop-infra", "YAML", "部署、CI workflow 与基础设施配置", "main",
+		[]string{}, []string{".gitea/workflows/**"}, []string{"main"},
+		[]string{"yaml", "infra", "ci", "部署", "流水线", "docker", "测试", "workflow"},
+		"部署与 CI 基础设施:Gitea Actions workflow、Docker Compose 与测试流水线,负责 lint、unit-test、typecheck 与发布流程。",
+		[]string{".gitea/workflows/ci.yml", ".gitea/workflows/release.yml", "docker-compose.yml", "deploy/", "Makefile"},
+	},
+}
+
+// backfillSeedData 让已初始化的旧开发库也具备仓库上下文与需求绑定演示数据。
+func (s *Store) backfillSeedData() error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, r := range seedRepos {
+		if _, err := s.DB.Exec(`UPDATE repositories SET tags=?, readme_summary=?, top_files=? WHERE id=? AND readme_summary=''`,
+			jsonStr(r.tags), r.readme, jsonStr(r.topFiles), r.id); err != nil {
+			return err
+		}
+	}
+	_, err := s.DB.Exec(`INSERT OR IGNORE INTO requirement_repos(requirement_id,repository_id,created_at)
+		SELECT 'req-1', id, ? FROM repositories
+		WHERE id IN ('repo-api','repo-web') AND EXISTS(SELECT 1 FROM requirements WHERE id='req-1')`, now)
+	return err
 }
 
 func jsonStr(v any) string {
@@ -244,21 +324,16 @@ func (s *Store) seed() error {
 		}
 	}
 	// repos
-	type repoSeed struct {
-		id, name, full, lang, desc, branch string
-		checks, protected, branches        []string
-	}
-	repos := []repoSeed{
-		{"repo-api", "shop-api", "acme/shop-api", "Go", "Go 后端:订单、库存、退款 API", "main", []string{"lint", "unit-test"}, []string{".gitea/workflows/**", "go.mod", "Makefile"}, []string{"main"}},
-		{"repo-web", "shop-web", "acme/shop-web", "TypeScript", "React 前端商城与用户中心", "main", []string{"typecheck"}, []string{".gitea/workflows/**", "package.json", "package-lock.json"}, []string{"main", "fix/refund-ui-typo"}},
-		{"repo-infra", "shop-infra", "acme/shop-infra", "YAML", "部署、CI workflow 与基础设施配置", "main", []string{}, []string{".gitea/workflows/**"}, []string{"main"}},
-	}
-	for _, r := range repos {
-		if err := exec(`INSERT INTO repositories(id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at) VALUES(?,?,?,?,?,?,?,?,0,'admin',?,?,?)`,
+	for _, r := range seedRepos {
+		if err := exec(`INSERT INTO repositories(id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at,tags,readme_summary,top_files) VALUES(?,?,?,?,?,?,?,?,0,'admin',?,?,?,?,?,?)`,
 			r.id, r.name, r.full, r.lang, r.desc, r.branch, jsonStr(r.checks), jsonStr(r.protected), jsonStr(r.branches),
-			"ssh://git@git.internal:2222/"+r.full+".git", t(-10*24*time.Hour)); err != nil {
+			"ssh://git@git.internal:2222/"+r.full+".git", t(-10*24*time.Hour), jsonStr(r.tags), r.readme, jsonStr(r.topFiles)); err != nil {
 			return err
 		}
+	}
+	if err := exec(`INSERT INTO requirement_repos(requirement_id,repository_id,created_at) VALUES('req-1','repo-api',?),('req-1','repo-web',?)`,
+		t(-2*time.Hour), t(-2*time.Hour)); err != nil {
+		return err
 	}
 	// assistants
 	type asstSeed struct {

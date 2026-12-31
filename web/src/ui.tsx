@@ -96,6 +96,7 @@ export const WAIT_REASON_LABEL: Record<string, string> = {
   sandbox_slot: '等待沙箱槽位',
   provider_semaphore: '等待模型并发',
   worker_busy: 'Worker 执行容量已满',
+  repo_index: '等待仓库索引',
 };
 
 export const RUN_KIND_LABEL: Record<string, string> = {
@@ -103,6 +104,7 @@ export const RUN_KIND_LABEL: Record<string, string> = {
   implement: '代码实现',
   review: '代码评审',
   diagnose: 'CI 诊断',
+  repo_index: '仓库索引',
 };
 
 export const RUN_PHASE_LABEL: Record<string, string> = {

@@ -2,7 +2,9 @@ package service
 
 import (
 	"fmt"
+	"math"
 	"path"
+	"sort"
 	"strings"
 
 	"mini-workflow/internal/model"
@@ -260,47 +262,241 @@ type decomposeDraft struct {
 	Reason  string
 }
 
-func DecomposeDrafts(title, body string, repos []model.Repository) []decomposeDraft {
-	has := func(id string) bool {
-		for _, r := range repos {
-			if r.ID == id {
-				return true
+var requirementStopBigrams = map[string]bool{
+	"支持": true, "用户": true, "可以": true, "需要": true, "实现": true, "进行": true,
+	"并且": true, "以及": true, "当前": true, "目前": true, "功能": true, "需求": true,
+	"任务": true, "期望": true, "能力": true, "场景": true, "方式": true, "提供": true,
+	"一个": true, "多个": true, "通过": true, "如果": true, "不能": true, "不会": true,
+	"以上": true, "不超过": true,
+}
+
+// requirementTerms 抽取需求关键词:英文按词拆分,中文按 2-gram(对应文档中的 BM25 召回口径)。
+func requirementTerms(text string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(t string) {
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	var cjk []rune
+	var word []rune
+	flushCJK := func() {
+		for i := 0; i+1 < len(cjk); i++ {
+			if bg := string(cjk[i : i+2]); !requirementStopBigrams[bg] {
+				add(bg)
 			}
 		}
-		return false
+		cjk = cjk[:0]
 	}
-	api, web, infra := "repo-api", "repo-web", "repo-infra"
-	if !has(api) && len(repos) > 0 {
-		api = repos[0].ID
+	flushWord := func() {
+		if len(word) >= 2 {
+			add(strings.ToLower(string(word)))
+		}
+		word = word[:0]
 	}
-	if !has(web) {
-		web = api
-		if len(repos) > 1 {
-			web = repos[1].ID
+	for _, r := range text {
+		switch {
+		case r >= 0x4e00 && r <= 0x9fff:
+			flushWord()
+			cjk = append(cjk, r)
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-':
+			flushCJK()
+			word = append(word, r)
+		default:
+			flushCJK()
+			flushWord()
 		}
 	}
-	if !has(infra) {
-		infra = api
-		if len(repos) > 2 {
-			infra = repos[2].ID
+	flushCJK()
+	flushWord()
+	return out
+}
+
+type matchedRepo struct {
+	Repo   model.Repository
+	Role   string
+	Score  float64
+	Hits   []string
+	Files  []string
+	Reason string
+}
+
+func repoRole(r model.Repository) string {
+	text := strings.ToLower(r.Name + " " + r.Lang + " " + r.Description + " " + strings.Join(r.Tags, " "))
+	switch {
+	case strings.Contains(text, "infra"), strings.Contains(text, "ci"), strings.Contains(text, "部署"), strings.Contains(text, "yaml"):
+		return "infra"
+	case strings.Contains(text, "react"), strings.Contains(text, "前端"), strings.Contains(text, "typescript"), strings.Contains(text, "javascript"):
+		return "web"
+	}
+	return "api"
+}
+
+// matchRepos 用需求关键词对仓库元数据与已索引代码片段(路径/摘要/符号)打分,
+// 模拟需求助手在候选集(用户绑定仓库)内的 BM25 召回;返回按分数降序排列的候选。
+func matchRepos(title, body string, repos []model.Repository, filesByRepo map[string][]RepoSnapshotFile) []matchedRepo {
+	terms := requirementTerms(title + " " + body)
+	out := make([]matchedRepo, 0, len(repos))
+	for _, r := range repos {
+		parts := []string{
+			r.Name, r.FullName, r.Lang, r.Description, strings.Join(r.Tags, " "),
+			r.ReadmeSummary, strings.Join(r.TopFiles, " "),
+		}
+		var matchedFiles []string
+		for _, f := range filesByRepo[r.ID] {
+			fctx := strings.ToLower(f.Path + " " + f.Summary + " " + strings.Join(f.Symbols, " "))
+			parts = append(parts, fctx)
+			if f.Kind == "readme" {
+				continue
+			}
+			for _, t := range terms {
+				if strings.Contains(fctx, t) {
+					matchedFiles = append(matchedFiles, f.Path)
+					break
+				}
+			}
+		}
+		if len(matchedFiles) > 3 {
+			matchedFiles = matchedFiles[:3]
+		}
+		ctx := strings.ToLower(strings.Join(parts, " "))
+		var hits []string
+		for _, t := range terms {
+			if strings.Contains(ctx, t) {
+				hits = append(hits, t)
+			}
+		}
+		denom := len(terms)
+		if denom > 8 {
+			denom = 8
+		}
+		score := 0.5
+		if len(hits) > 0 && denom > 0 {
+			n := len(hits)
+			if n > denom {
+				n = denom
+			}
+			score = 0.58 + 0.4*float64(n)/float64(denom)
+			if score > 0.97 {
+				score = 0.97
+			}
+		}
+		score = math.Round(score*100) / 100
+		reasonParts := []string{}
+		if len(hits) > 0 {
+			shown := hits
+			if len(shown) > 5 {
+				shown = shown[:5]
+			}
+			reasonParts = append(reasonParts, "命中关键词:"+strings.Join(shown, "、"))
+		} else {
+			reasonParts = append(reasonParts, "用户需求绑定仓库")
+		}
+		if len(matchedFiles) > 0 {
+			reasonParts = append(reasonParts, "命中代码:"+strings.Join(matchedFiles, ", "))
+		}
+		if r.ReadmeSummary != "" {
+			reasonParts = append(reasonParts, "摘要:"+truncateRunes(r.ReadmeSummary, 42))
+		}
+		if len(matchedFiles) == 0 && len(r.TopFiles) > 0 {
+			files := r.TopFiles
+			if len(files) > 2 {
+				files = files[:2]
+			}
+			reasonParts = append(reasonParts, "目录:"+strings.Join(files, ", "))
+		}
+		out = append(out, matchedRepo{Repo: r, Role: repoRole(r), Score: score, Hits: hits, Files: matchedFiles, Reason: strings.Join(reasonParts, "; ")})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	return out
+}
+
+func repoFileHint(r model.Repository) string {
+	if len(r.TopFiles) == 0 {
+		return ""
+	}
+	files := r.TopFiles
+	if len(files) > 2 {
+		files = files[:2]
+	}
+	return "（参考 " + strings.Join(files, "、") + "）"
+}
+
+func matchedFileHint(m matchedRepo) string {
+	if len(m.Files) > 0 {
+		files := m.Files
+		if len(files) > 2 {
+			files = files[:2]
+		}
+		return "（涉及 " + strings.Join(files, "、") + "）"
+	}
+	return repoFileHint(m.Repo)
+}
+
+// DecomposeDrafts 只在传入的候选仓库(即用户创建需求时绑定的仓库)内做匹配与建议,
+// 并优先引用已索引代码快照命中的文件。
+func DecomposeDrafts(title, body string, repos []model.Repository, filesByRepo map[string][]RepoSnapshotFile) []decomposeDraft {
+	matched := matchRepos(title, body, repos, filesByRepo)
+	bestByRole := map[string]matchedRepo{}
+	for _, m := range matched {
+		if _, ok := bestByRole[m.Role]; !ok {
+			bestByRole[m.Role] = m
 		}
 	}
 	if isRefundText(title + body) {
-		return []decomposeDraft{
-			{"退款接口支持部分金额与多次退款", "在订单服务新增部分退款接口,金额以分存储,累计退款不超过实付金额,并发下不超退。", api, 0.92, "需求包含订单/退款/并发一致性,优先命中 Go 后端仓库"},
-			{"退款申请页支持输入部分金额并展示明细", "退款申请页支持输入部分退款金额、展示可退余额与退款明细状态。", web, 0.86, "需求包含用户端退款申请页面与交互"},
-			{"为退款服务补充 CI 检查与 workflow 配置", "在 CI 中新增退款服务 race 单测 job,确保并发退款回归。", infra, 0.81, "涉及测试流水线与部署配置"},
+		var out []decomposeDraft
+		if m, ok := bestByRole["api"]; ok {
+			out = append(out, decomposeDraft{
+				"退款接口支持部分金额与多次退款",
+				"在 " + m.Repo.Name + " 新增部分退款接口,金额以分存储,累计退款不超过实付金额,并发下不超退" + matchedFileHint(m) + "。",
+				m.Repo.ID, m.Score, m.Reason,
+			})
+		}
+		if m, ok := bestByRole["web"]; ok {
+			out = append(out, decomposeDraft{
+				"退款申请页支持输入部分金额并展示明细",
+				"在 " + m.Repo.Name + " 的退款申请页支持输入部分退款金额、展示可退余额与退款明细状态" + matchedFileHint(m) + "。",
+				m.Repo.ID, m.Score, m.Reason,
+			})
+		}
+		if m, ok := bestByRole["infra"]; ok {
+			out = append(out, decomposeDraft{
+				"为退款服务补充 CI 检查与 workflow 配置",
+				"在 " + m.Repo.Name + " 中新增退款服务 race 单测 job,确保并发退款回归" + matchedFileHint(m) + "。",
+				m.Repo.ID, m.Score, m.Reason,
+			})
+		}
+		if len(out) > 0 {
+			return out
 		}
 	}
 	t := title
 	if len([]rune(t)) > 20 {
 		t = string([]rune(t)[:20])
 	}
-	return []decomposeDraft{
-		{"后端接口与数据模型:" + t, "在 " + title + " 中补充接口、数据模型与参数校验。", api, 0.88, "需求主要涉及后端业务能力"},
-		{"前端页面与交互:" + t, "在 " + title + " 中补充页面交互与接口调用。", web, 0.84, "需求包含用户可见交互变更"},
-		{"测试与 CI 检查:" + t, "为 " + title + " 补充自动化测试与 CI 检查。", infra, 0.78, "需要回归保护与流水线配置"},
+	out := make([]decomposeDraft, 0, len(matched))
+	for _, m := range matched {
+		if len(out) >= 12 {
+			break
+		}
+		titlePrefix, summary := "后端接口与数据模型:", "在 "+m.Repo.Name+" 中补充「"+title+"」相关的接口、数据模型与参数校验"
+		switch m.Role {
+		case "web":
+			titlePrefix, summary = "前端页面与交互:", "在 "+m.Repo.Name+" 中补充「"+title+"」相关的页面交互与后端接口调用"
+		case "infra":
+			titlePrefix, summary = "测试与 CI 检查:", "在 "+m.Repo.Name+" 中为「"+title+"」补充自动化测试与 CI 检查"
+		}
+		out = append(out, decomposeDraft{
+			Title:   titlePrefix + t,
+			Summary: summary + matchedFileHint(m) + "。",
+			RepoID:  m.Repo.ID,
+			Score:   m.Score,
+			Reason:  m.Reason,
+		})
 	}
+	return out
 }
 
 func milestones(kind, mode string) []string {
@@ -315,7 +511,9 @@ func milestones(kind, mode string) []string {
 	}
 	switch kind {
 	case model.RunKindDecompose:
-		return []string{"读取需求正文与附件", "检索仓库元数据: shop-api / shop-web / shop-infra", "调用 propose_tasks 生成草稿任务", "校验任务结构与建议仓库置信度"}
+		return []string{"读取需求正文与附件", "等待/读取仓库代码索引并召回片段", "调用 propose_tasks 生成草稿任务", "校验任务结构与建议仓库置信度"}
+	case model.RunKindRepoIndex:
+		return []string{"拉取仓库快照(浅克隆)", "提取目录树 / README / 清单与关键符号", "切分并写入快照索引"}
 	case model.RunKindImplement:
 		return []string{"获取沙箱槽位(lease 2m,host_id=default)", "宿主 clone 并注入 base_sha 仓库快照", "检索代码并组装上下文(Skill 固定版本)", "apply_patch / write_file(受保护路径工具层校验)", "sandbox_exec 运行测试(egress 仅缓存代理)", "CollectPatch -> 宿主 push 分支", "CreatePR 并写入 pull_request 投影"}
 	case model.RunKindReview:
@@ -336,6 +534,8 @@ func assistantName(key string) string {
 		return "评审助手"
 	case "ops":
 		return "运维助手"
+	case "index":
+		return "索引器"
 	}
 	return key
 }
@@ -350,6 +550,8 @@ func assistantBot(key string) string {
 		return "bot-review"
 	case "ops":
 		return "bot-ops"
+	case "index":
+		return "bot-index"
 	}
 	return key
 }
@@ -364,6 +566,8 @@ func assistantKeyForKind(kind string) string {
 		return "review"
 	case model.RunKindDiagnose:
 		return "ops"
+	case model.RunKindRepoIndex:
+		return "index"
 	}
 	return "req"
 }
@@ -378,6 +582,8 @@ func runKindLabel(kind string) string {
 		return "代码评审"
 	case model.RunKindDiagnose:
 		return "CI 诊断"
+	case model.RunKindRepoIndex:
+		return "仓库索引"
 	}
 	return kind
 }

@@ -42,6 +42,9 @@ func (s *Service) activeRunExists(kind, mode, requirementID, taskID, repoID, prI
 	case kind == model.RunKindDecompose:
 		q += ` AND requirement_id=?`
 		args = append(args, requirementID)
+	case kind == model.RunKindRepoIndex:
+		q += ` AND repository_id=?`
+		args = append(args, repoID)
 	case kind == model.RunKindReview || kind == model.RunKindDiagnose:
 		q += ` AND pull_request_id=?`
 		args = append(args, prID)
@@ -77,6 +80,10 @@ func (s *Service) enqueueRun(opts enqueueOpts) (model.Run, *model.Comment, error
 		}
 		return model.Run{}, nil, errf(http.StatusConflict, code, msg)
 	}
+	isIndex := opts.Kind == model.RunKindRepoIndex
+	if opts.Kind == model.RunKindDecompose {
+		s.ensureRequirementRepoIndex(opts.RequirementID)
+	}
 	key := assistantKeyForKind(opts.Kind)
 	ms := milestones(opts.Kind, opts.Mode)
 	total := len(ms)
@@ -95,6 +102,12 @@ func (s *Service) enqueueRun(opts enqueueOpts) (model.Run, *model.Comment, error
 		"", opts.TriggerCommentID, opts.RequirementID, opts.TaskID, opts.RepositoryID, opts.PullRequestID, total, "", now, now, jstr(meta))
 	if err != nil {
 		return model.Run{}, nil, err
+	}
+	if isIndex {
+		run, _ := s.loadRun(runID, nil, 0)
+		s.Hub.Publish("run.updated", map[string]any{"run_id": runID, "status": model.RunQueued, "kind": opts.Kind, "mode": opts.Mode, "repository_id": opts.RepositoryID})
+		s.Wake()
+		return run, nil, nil
 	}
 	// placeholder comment (stream)
 	payload := s.streamPayload(opts.Kind, opts.Mode, ms, "queued", "prepare", 0, "")
@@ -347,6 +360,9 @@ func (s *Service) snapshot() runSnapshot {
 }
 
 func (s *Service) waitReasonFor(q queueRow, snap runSnapshot, cap model.HostCapacity) string {
+	if q.Kind == model.RunKindDecompose && s.decomposeWaitingForIndex(q.RequirementID) {
+		return "repo_index"
+	}
 	if snap.requesterRun[q.Requester] >= s.Config.PerUserLimit {
 		return "user_quota"
 	}
@@ -404,6 +420,10 @@ func (s *Service) dispatchQueued() {
 		}
 		claimed := false
 		for _, q := range snap.queued {
+			if q.Kind == model.RunKindDecompose && s.decomposeWaitingForIndex(q.RequirementID) {
+				s.ensureRequirementRepoIndex(q.RequirementID)
+				continue
+			}
 			if snap.requesterRun[q.Requester] >= s.Config.PerUserLimit {
 				continue
 			}
@@ -426,6 +446,9 @@ func (s *Service) dispatchQueued() {
 			}
 			// update placeholder stream
 			run, _ := s.loadRun(q.ID, nil, 0)
+			if run.Kind == model.RunKindRepoIndex {
+				s.setRepoSnapshotStatus(run.RepositoryID, "indexing", "")
+			}
 			if run.PlaceholderCommentID != "" {
 				ms := milestones(run.Kind, run.Mode)
 				p := s.streamPayload(run.Kind, run.Mode, ms, "running", "prepare", 0, firstMilestone(q))
@@ -537,6 +560,7 @@ func (s *Service) failRun(run model.Run, err error) {
 	if run.Mode == model.RunModeFixFinding {
 		s.resetFixingFindings(run.ID)
 	}
+	s.markRepoIndexFailed(run, msg)
 	s.Hub.Publish("run.updated", map[string]any{"run_id": run.ID, "status": model.RunFailed, "error": msg, "kind": run.Kind, "task_id": run.TaskID, "requirement_id": run.RequirementID, "pull_request_id": run.PullRequestID, "comment_id": run.PlaceholderCommentID})
 	s.Wake()
 }
@@ -579,6 +603,7 @@ func (s *Service) finalizeCancelledRun(runID string) {
 	if run.Mode == model.RunModeFixFinding {
 		s.resetFixingFindings(run.ID)
 	}
+	s.markRepoIndexFailed(run, "已取消")
 	s.Hub.Publish("run.updated", map[string]any{"run_id": run.ID, "status": model.RunCancelled, "kind": run.Kind, "task_id": run.TaskID, "requirement_id": run.RequirementID, "pull_request_id": run.PullRequestID, "comment_id": run.PlaceholderCommentID})
 	s.Wake()
 }
@@ -606,6 +631,7 @@ func (s *Service) CancelRun(id string) (model.Run, error) {
 		if run.Mode == model.RunModeFixFinding {
 			s.resetFixingFindings(id)
 		}
+		s.markRepoIndexFailed(run, "已取消")
 		s.audit("run.cancel", "run", id, nil)
 		s.Hub.Publish("run.updated", map[string]any{"run_id": id, "status": model.RunCancelled, "kind": run.Kind, "task_id": run.TaskID, "requirement_id": run.RequirementID, "pull_request_id": run.PullRequestID, "comment_id": run.PlaceholderCommentID})
 		s.Wake()
@@ -741,6 +767,13 @@ func (s *Service) enrichRun(r *model.Run, qinfo map[string]queueInfo) {
 			Type: "requirement", ID: r.RequirementID, Title: "需求:" + title,
 			RequirementID: r.RequirementID, RequirementTitle: title, Href: "/requirements/" + r.RequirementID,
 		}
+	case r.RepositoryID != "":
+		var name string
+		_ = s.DB.QueryRow(`SELECT name FROM repositories WHERE id=?`, r.RepositoryID).Scan(&name)
+		if name == "" {
+			name = r.RepositoryID
+		}
+		r.Subject = model.RunSubject{Type: "repository", ID: r.RepositoryID, Title: "仓库:" + name}
 	default:
 		r.Subject = model.RunSubject{Type: "run", ID: r.ID, Title: runKindLabel(r.Kind)}
 	}

@@ -105,7 +105,7 @@ export function RequirementsPage() {
                     <Badge color={color}>{label}</Badge>
                     <h3>{req.title}</h3>
                   </div>
-                  {req.excerpt ? <p className="req-row-excerpt">{req.excerpt}</p> : null}
+                  <p className="req-row-excerpt">{req.excerpt}</p>
                   <div className="req-row-meta">
                     <span className="req-metric" title="任务数"><Icon name="task" />{req.counts.tasks}</span>
                     <span className="req-metric" title="PR 数"><Icon name="pr" />{req.counts.prs}</span>
@@ -148,9 +148,15 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [files, setFiles] = useState<File[]>([]);
+  const [repoIds, setRepoIds] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const { data: reposData } = useQuery({
+    queryKey: ['repos', 'plain'],
+    queryFn: () => api<ReposResponse>('/api/repos'),
+  });
+  const repoOptions = reposData?.items || [];
   const addFiles = (list: File[] | FileList | null) => {
     if (!list) return;
     const accepted: File[] = [];
@@ -189,12 +195,17 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
       setError('请填写需求标题');
       return;
     }
+    if (!repoIds.length) {
+      setError('请至少绑定一个代码仓库');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
       const fd = new FormData();
       fd.append('title', title.trim());
       fd.append('body_md', body);
+      repoIds.forEach((rid) => fd.append('repo_ids', rid));
       files.forEach((f) => fd.append('files', f, f.name));
       const detail = await api<RequirementDetail>('/api/requirements', { method: 'POST', formData: fd, idempotencyKey: uidempotencyKey() });
       toast.success('需求已创建');
@@ -221,6 +232,34 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
       <div className="field">
         <label>标题</label>
         <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如:订单退款流程支持部分退款" autoFocus />
+      </div>
+      <div className="req-repo-pick">
+        <div className="field">
+          <label>绑定代码仓库(可多选,AI 拆解只会在已绑定仓库中匹配)</label>
+        </div>
+        {repoOptions.length === 0 ? (
+          <div className="hint">暂无可选仓库</div>
+        ) : (
+          <div className="repo-pick-list">
+            {repoOptions.map((r) => (
+              <label key={r.id} className="repo-pick-row">
+                <input
+                  type="checkbox"
+                  checked={repoIds.includes(r.id)}
+                  onChange={() => setRepoIds((prev) => (prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id]))}
+                />
+                <div className="repo-pick-main">
+                  <div className="repo-pick-name">
+                    <span className="mono">{r.name}</span>
+                    <span className="repo-pick-lang">{r.lang}</span>
+                    {r.tags?.length ? <span className="muted small">{r.tags.slice(0, 4).join(' / ')}</span> : null}
+                  </div>
+                  <div className="muted small">{r.description}</div>
+                </div>
+              </label>
+            ))}
+          </div>
+        )}
       </div>
       <div className="field">
         <label>需求描述</label>
@@ -348,6 +387,9 @@ export function RequirementDetailPage() {
     );
   }
   const { requirement, attachments, progress, tasks } = data;
+  const requirementRepos = data.repos || [];
+  // 任务绑定仓库限定为需求创建时绑定的仓库;旧需求无绑定记录时回退为全部仓库。
+  const taskRepoChoices = requirementRepos.length ? requirementRepos : repos;
   const comments = commentsData?.items || [];
   const [statusLabel, statusColor] = REQ_STATUS_LABEL[requirement.display_status] || [requirement.display_status, 'slate'];
   const submitted = progress.submitted_pr;
@@ -525,6 +567,16 @@ export function RequirementDetailPage() {
           <span className="muted">创建人 {requirement.author.name} · {fmtDateTime(requirement.created_at)}</span>
         </div>
         <h1>{requirement.title}</h1>
+        <div className="req-repos">
+          <span className="task-bind-label">需求仓库</span>
+          {requirementRepos.length ? (
+            requirementRepos.map((r) => (
+              <span className="repo-chip mono" key={r.id} title={r.description}>{r.name} · {r.lang}</span>
+            ))
+          ) : (
+            <span className="muted small">未绑定仓库(旧需求,拆解将匹配全部仓库)</span>
+          )}
+        </div>
         <div className="req-body"><Markdown text={requirement.body_md || requirement.excerpt} /></div>
         <AttachmentRow attachments={attachments} visionSupported={!!reqAsst?.supports_vision} />
       </div>
@@ -771,7 +823,7 @@ export function RequirementDetailPage() {
             return (
               <RepoPickerModal
                 task={task}
-                repos={repos}
+                repos={taskRepoChoices}
                 picked={draftUnboundIds(task.id, task)}
                 onToggle={(rid) => togglePick(task.id, rid)}
                 onClose={() => setModal(null)}
@@ -995,7 +1047,7 @@ function RepoPickerModal({
           })
         )}
       </div>
-      <div className="hint">可复选多个仓库;每个 (task, repository) 生成一条 Issue 与一个 PR。</div>
+      <div className="hint">可复选多个仓库;每个 (task, repository) 生成一条 Issue 与一个 PR。列表仅包含需求创建时绑定的仓库。</div>
     </Modal>
   );
 }

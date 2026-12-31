@@ -26,8 +26,8 @@ Mini Workflow 是一个以 Gitea 为起点的 **AI 原生研发工作台**：把
 | 模块 | 已实现能力 |
 |---|---|
 | 登录与账号 | `/login` 先选代码托管平台（GitHub / Gitea）再填凭据；本地账号 PBKDF2 校验，GitHub 调 `/user` 校验 PAT，Gitea 调自建实例 `/api/v1/user` 校验账号密码；`/register` 创建本地账号并可选同步 Gitea Admin API；HttpOnly session Cookie + CSRF；退出登录 |
-| 需求与附件 | 需求列表/详情、Markdown 正文、附件上传/模拟粘贴、异步解析状态（`pending → parsing → ready/failed`，图片 `skipped`）、vision 能力提示 |
-| AI 拆解与人工定稿 | `@需求助手 拆解需求` 生成结构化草稿任务与仓库建议；人类可编辑标题/说明、新增人工任务、删除未绑定草稿；编辑已绑定 Issue 的任务会模拟投递 Issue 同步 |
+| 需求与附件 | 需求列表/详情、Markdown 正文、创建需求时绑定一个或多个代码仓库（AI 拆解仅在这些仓库内匹配）、附件上传/模拟粘贴、异步解析状态（`pending → parsing → ready/failed`，图片 `skipped`）、vision 能力提示 |
+| AI 拆解与人工定稿 | 拆解前由后台 `repo_index` 作业为绑定仓库构建并缓存代码快照索引（目录树 / README / 关键文件与符号；快照 10 分钟内复用，过期自动刷新），索引未就绪时拆解 run 保持排队并显示「等待仓库索引」，失败则回退元数据匹配；`@需求助手 拆解需求` 基于索引片段做关键词召回并生成结构化草稿任务与仓库建议；人类可编辑标题/说明、新增人工任务、删除未绑定草稿；编辑已绑定 Issue 的任务会模拟投递 Issue 同步 |
 | 仓库绑定与异步 Issue | 任务×仓库多选绑定；确认后异步创建 Issue（`creating → open` 回填 `repo#number`），失败可重试同步；未建 Issue 不能派发 |
 | AI 助手与 Skill | 需求/开发/评审/运维四个业务账号；Provider/Model/System Prompt/vision 配置；Skill 版本化；工具白名单服务端固定 |
 | 资源感知运行队列 | 沙箱槽位（2）、per-user running 上限（3）、provider 并发、worker 容量；公平轮转排队；四类等待原因（槽位/配额/模型并发/worker）；排队位次实时计算；取消排队/运行 |

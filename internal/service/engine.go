@@ -33,6 +33,8 @@ func (s *Service) completeRun(run model.Run) error {
 		return s.completeReview(run)
 	case model.RunKindDiagnose:
 		return s.completeDiagnose(run)
+	case model.RunKindRepoIndex:
+		return s.completeRepoIndex(run)
 	}
 	return fmt.Errorf("unknown run kind %s", run.Kind)
 }
@@ -56,13 +58,28 @@ func (s *Service) completeDecompose(run model.Run) error {
 	if err := s.DB.QueryRow(`SELECT title,body_md FROM requirements WHERE id=?`, run.RequirementID).Scan(&reqTitle, &reqBody); err != nil {
 		return err
 	}
-	repos, _ := s.ListRepos("", false, false)
+	// 只在用户创建需求时绑定的仓库里匹配;旧需求没有绑定记录时回退到全部仓库。
+	repos, _ := s.requirementRepos(run.RequirementID)
+	if len(repos) == 0 {
+		repos, _ = s.ListRepos("", false, false)
+	}
+	filesByRepo := map[string][]RepoSnapshotFile{}
+	indexedRepos := []string{}
+	fallbackRepos := []string{}
+	for _, r := range repos {
+		if files, ok := s.repoSnapshotFiles(r.ID); ok {
+			filesByRepo[r.ID] = files
+			indexedRepos = append(indexedRepos, r.Name)
+		} else {
+			fallbackRepos = append(fallbackRepos, r.Name)
+		}
+	}
 	var existing int
 	_ = s.DB.QueryRow(`SELECT count(*) FROM tasks WHERE requirement_id=?`, run.RequirementID).Scan(&existing)
 	payloadTasks := []map[string]any{}
 	created := 0
 	if existing == 0 {
-		drafts := DecomposeDrafts(reqTitle, reqBody, repos)
+		drafts := DecomposeDrafts(reqTitle, reqBody, repos, filesByRepo)
 		repoNames := map[string]string{}
 		for _, r := range repos {
 			repoNames[r.ID] = r.Name
@@ -90,6 +107,9 @@ func (s *Service) completeDecompose(run model.Run) error {
 		"version": 1, "type": "decomposition",
 		"summary": fmt.Sprintf("识别到 %d 个候选任务,已按仓库维度给出建议(草稿,尚未创建 Issue)。", created),
 		"tasks":   payloadTasks,
+		"repo_context": map[string]any{
+			"indexed": indexedRepos, "fallback": fallbackRepos,
+		},
 	}
 	if run.PlaceholderCommentID != "" {
 		s.finishComment(run.PlaceholderCommentID, payload)

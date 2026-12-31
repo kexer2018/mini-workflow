@@ -24,6 +24,7 @@ type UploadFile struct {
 type RequirementDetailResponse struct {
 	Requirement model.RequirementListItem `json:"requirement"`
 	Attachments []model.Attachment        `json:"attachments"`
+	Repos       []model.Repository        `json:"repos"`
 	Progress    model.RequirementProgress `json:"progress"`
 	Tasks       []model.Task              `json:"tasks"`
 	CanEdit     bool                      `json:"can_edit"`
@@ -360,11 +361,43 @@ func (s *Service) GetRequirement(id string) (RequirementDetailResponse, error) {
 		Author:    model.AuthorRef{ID: authorID, Name: authorName, Username: authorName},
 		CreatedAt: created, Counts: counts, Progress: progress,
 	}
+	repos, _ := s.requirementRepos(id)
+	if repos == nil {
+		repos = []model.Repository{}
+	}
 	resp.Attachments = atts
+	resp.Repos = repos
 	resp.Progress = progress
 	resp.Tasks = tasks
 	resp.CanEdit = true
 	return resp, nil
+}
+
+// requirementRepos returns the repositories bound to the requirement at creation
+// time (ordered by binding order). Empty means a legacy requirement without a
+// repo set; callers fall back to all repositories.
+func (s *Service) requirementRepos(reqID string) ([]model.Repository, error) {
+	rows, err := s.DB.Query(`SELECT repository_id FROM requirement_repos WHERE requirement_id=? ORDER BY rowid`, reqID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	var out []model.Repository
+	for _, id := range ids {
+		r, err := s.getRepo(id)
+		if err != nil {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 func (s *Service) attachmentsForRequirement(reqID string) ([]model.Attachment, error) {
@@ -388,7 +421,7 @@ func (s *Service) attachmentsForRequirement(reqID string) ([]model.Attachment, e
 	return out, nil
 }
 
-func (s *Service) CreateRequirement(title, body string, files []UploadFile) (RequirementDetailResponse, error) {
+func (s *Service) CreateRequirement(title, body string, repoIDs []string, files []UploadFile) (RequirementDetailResponse, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "TITLE_REQUIRED", "请填写需求标题")
@@ -399,6 +432,22 @@ func (s *Service) CreateRequirement(title, body string, files []UploadFile) (Req
 	if len(files) > 12 {
 		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "TOO_MANY_FILES", "一次最多上传 12 个附件")
 	}
+	seenRepo := map[string]bool{}
+	var repos []string
+	for _, rid := range repoIDs {
+		rid = strings.TrimSpace(rid)
+		if rid == "" || seenRepo[rid] {
+			continue
+		}
+		if _, err := s.getRepo(rid); err != nil {
+			return RequirementDetailResponse{}, errf(http.StatusBadRequest, "INVALID_REPO", "仓库不存在: "+rid)
+		}
+		seenRepo[rid] = true
+		repos = append(repos, rid)
+	}
+	if len(repos) == 0 {
+		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "REPO_REQUIRED", "请至少绑定一个代码仓库")
+	}
 	id := fmt.Sprintf("req-%d", s.nextCounter("next_req_number"))
 	now := nowRFC()
 	u := s.currentUser()
@@ -406,6 +455,11 @@ func (s *Service) CreateRequirement(title, body string, files []UploadFile) (Req
 		id, title, strings.TrimSpace(body), u.ID, u.Username, "open", now, now)
 	if err != nil {
 		return RequirementDetailResponse{}, err
+	}
+	for _, rid := range repos {
+		if _, err := s.DB.Exec(`INSERT INTO requirement_repos(requirement_id,repository_id,created_at) VALUES(?,?,?)`, id, rid, now); err != nil {
+			return RequirementDetailResponse{}, err
+		}
 	}
 	for _, f := range files {
 		if f.Size > 20<<20 || len(f.Content) > 20<<20 {
@@ -426,7 +480,7 @@ func (s *Service) CreateRequirement(title, body string, files []UploadFile) (Req
 			go s.simulateAttachmentParse(id, attID, f.Filename)
 		}
 	}
-	s.audit("requirement.create", "requirement", id, map[string]any{"attachments": len(files)})
+	s.audit("requirement.create", "requirement", id, map[string]any{"attachments": len(files), "repos": repos})
 	s.Hub.Publish("requirement.created", map[string]any{"requirement_id": id})
 	s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": id})
 	return s.GetRequirement(id)

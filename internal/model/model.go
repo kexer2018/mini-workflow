@@ -23,6 +23,7 @@ const (
 	RunKindImplement = "implement"
 	RunKindReview    = "review"
 	RunKindDiagnose  = "diagnose"
+	RunKindRepoIndex = "repo_index"
 
 	RunModeNormal     = "normal"
 	RunModeContinuePR = "continue_pr"
@@ -374,6 +375,9 @@ type Repository struct {
 	FullName            string      `json:"full_name"`
 	Lang                string      `json:"lang"`
 	Description         string      `json:"description"`
+	Tags                []string    `json:"tags,omitempty"`
+	ReadmeSummary       string      `json:"readme_summary,omitempty"`
+	TopFiles            []string    `json:"top_files,omitempty"`
 	DefaultBranch       string      `json:"default_branch"`
 	RequiredChecks      []string    `json:"required_checks"`
 	ProtectedPaths      []string    `json:"protected_paths"`
