@@ -16,6 +16,7 @@ import type {
 import { CommentItem } from '../CommentView';
 import {
   Badge,
+  HelpTip,
   Icon,
   Markdown,
   Modal,
@@ -43,6 +44,10 @@ export function RequirementsPage() {
   const [searchInput, setSearchInput] = useState('');
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
+  const [editDetail, setEditDetail] = useState<RequirementDetail | null>(null);
+  const [deleteReq, setDeleteReq] = useState<RequirementListItem | null>(null);
+  const [reqBusy, setReqBusy] = useState(false);
+  const [reqError, setReqError] = useState('');
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setQuery(searchInput.trim());
@@ -65,11 +70,33 @@ export function RequirementsPage() {
     setQuery('');
     setPage(1);
   };
+  const openEditReq = async (req: RequirementListItem) => {
+    try {
+      const d = await api<RequirementDetail>(`/api/requirements/${req.id}`);
+      setReqError('');
+      setEditDetail(d);
+    } catch (err) {
+      toast.error(errorText(err));
+    }
+  };
+  const confirmDeleteReq = () => {
+    if (!deleteReq) return;
+    setReqBusy(true);
+    setReqError('');
+    api(`/api/requirements/${deleteReq.id}`, { method: 'DELETE', idempotencyKey: uidempotencyKey() })
+      .then(async () => {
+        toast.success('需求已删除');
+        qc.invalidateQueries({ queryKey: ['requirements'] });
+        qc.invalidateQueries({ queryKey: ['summary'] });
+        setDeleteReq(null);
+      })
+      .catch((err) => setReqError(errorText(err)))
+      .finally(() => setReqBusy(false));
+  };
   return (
     <>
       <PageHead
         title="需求"
-        sub="提需求 -> @AI 拆解 -> 人工编辑/绑定仓库并创建 Issue -> 派发开发并提交 PR(评审助手在 PR 页手动唤起)"
         actions={<button type="button" className="btn primary" onClick={() => setOpen(true)}>+ 新建需求</button>}
       />
       <div className="req-toolbar">
@@ -99,8 +126,8 @@ export function RequirementsPage() {
           {items.map((req) => {
             const [label, color] = REQ_STATUS_LABEL[req.display_status] || [req.display_status, 'slate'];
             return (
-              <Link key={req.id} className="card req-row" to={`/requirements/${req.id}`}>
-                <div className="req-row-main">
+              <div key={req.id} className="card req-row">
+                <Link className="req-row-main" to={`/requirements/${req.id}`}>
                   <div className="req-row-head">
                     <Badge color={color}>{label}</Badge>
                     <h3>{req.title}</h3>
@@ -111,12 +138,20 @@ export function RequirementsPage() {
                     <span className="req-metric" title="PR 数"><Icon name="pr" />{req.counts.prs}</span>
                     <span className="req-metric" title="评论数"><Icon name="comment" />{req.counts.comments}</span>
                   </div>
-                </div>
+                </Link>
                 <div className="req-row-side">
-                  <span className="mono muted req-row-id">{req.id}</span>
-                  <span className="req-row-time">{req.author.name} · {fmtDateTime(req.created_at)}</span>
+                  <div className="req-row-side-top">
+                    <span className="mono req-row-id">{req.id}</span>
+                    <span className="req-row-time">{req.author.name} · {fmtDateTime(req.created_at)}</span>
+                  </div>
+                  {req.counts.tasks === 0 ? (
+                    <div className="req-row-actions">
+                      <button type="button" className="btn small ghost" onClick={() => { void openEditReq(req); }}>编辑</button>
+                      <button type="button" className="btn small danger-ghost" onClick={() => { setReqError(''); setDeleteReq(req); }}>删除</button>
+                    </div>
+                  ) : null}
                 </div>
-              </Link>
+              </div>
             );
           })}
         </div>
@@ -130,9 +165,10 @@ export function RequirementsPage() {
         </div>
       ) : null}
       {open ? (
-        <NewRequirementModal
+        <RequirementFormModal
+          mode="create"
           onClose={() => setOpen(false)}
-          onCreated={(detail) => {
+          onSaved={(detail) => {
             qc.invalidateQueries({ queryKey: ['requirements'] });
             qc.invalidateQueries({ queryKey: ['summary'] });
             setOpen(false);
@@ -140,21 +176,81 @@ export function RequirementsPage() {
           }}
         />
       ) : null}
+      {editDetail ? (
+        <RequirementFormModal
+          mode="edit"
+          requirementId={editDetail.requirement.id}
+          initialTitle={editDetail.requirement.title}
+          initialBody={editDetail.requirement.body_md || ''}
+          initialSelections={(editDetail.repos || []).map((r) => ({
+            repo_id: r.id,
+            branches: r.bound_branches?.length ? r.bound_branches : [r.default_branch],
+          }))}
+          initialAttachments={editDetail.attachments || []}
+          onClose={() => setEditDetail(null)}
+          onSaved={(detail) => {
+            qc.invalidateQueries({ queryKey: ['requirements'] });
+            qc.invalidateQueries({ queryKey: ['requirement', detail.requirement.id] });
+            qc.invalidateQueries({ queryKey: ['summary'] });
+            setEditDetail(null);
+          }}
+        />
+      ) : null}
+      {deleteReq ? (
+        <Modal
+          title="删除需求"
+          onClose={() => setDeleteReq(null)}
+          onSubmit={confirmDeleteReq}
+          error={reqError}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => setDeleteReq(null)}>取消</button>
+              <button type="submit" className="btn danger-ghost" disabled={reqBusy}>{reqBusy ? '删除中...' : '确认删除'}</button>
+            </>
+          }
+        >
+          <p>确认删除需求 <b>「{deleteReq.title}」</b>？</p>
+          <div className="warn-line">删除后附件与评论一并移除；已拆解的需求不可删除。</div>
+        </Modal>
+      ) : null}
     </>
   );
 }
 
-function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCreated: (d: RequirementDetail) => void }) {
-  const [title, setTitle] = useState('');
-  const [body, setBody] = useState('');
+type RepoSelection = { repo_id: string; branches: string[] };
+
+function RequirementFormModal({
+  mode,
+  requirementId,
+  initialTitle = '',
+  initialBody = '',
+  initialSelections = [],
+  initialAttachments = [],
+  onClose,
+  onSaved,
+}: {
+  mode: 'create' | 'edit';
+  requirementId?: string;
+  initialTitle?: string;
+  initialBody?: string;
+  initialSelections?: RepoSelection[];
+  initialAttachments?: Attachment[];
+  onClose: () => void;
+  onSaved: (d: RequirementDetail) => void;
+}) {
+  const [title, setTitle] = useState(initialTitle);
+  const [body, setBody] = useState(initialBody);
   const [files, setFiles] = useState<File[]>([]);
-  const [repoIds, setRepoIds] = useState<string[]>([]);
+  const [selections, setSelections] = useState<RepoSelection[]>(initialSelections);
+  const [existingAtts, setExistingAtts] = useState<Attachment[]>(initialAttachments);
+  const [removedAttIds, setRemovedAttIds] = useState<string[]>([]);
+  const [assocOpen, setAssocOpen] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
-  const { data: reposData } = useQuery({
-    queryKey: ['repos', 'plain'],
-    queryFn: () => api<ReposResponse>('/api/repos'),
+  const { data: reposData, refetch: refetchRepos } = useQuery({
+    queryKey: ['repos'],
+    queryFn: () => api<ReposResponse>('/api/repos?include=branches,prs'),
   });
   const repoOptions = reposData?.items || [];
   const addFiles = (list: File[] | FileList | null) => {
@@ -195,8 +291,12 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
       setError('请填写需求标题');
       return;
     }
-    if (!repoIds.length) {
+    if (!selections.length) {
       setError('请至少绑定一个代码仓库');
+      return;
+    }
+    if (selections.some((s) => s.branches.length === 0)) {
+      setError('请为每个仓库选择至少一个分支');
       return;
     }
     setBusy(true);
@@ -205,11 +305,19 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
       const fd = new FormData();
       fd.append('title', title.trim());
       fd.append('body_md', body);
-      repoIds.forEach((rid) => fd.append('repo_ids', rid));
+      fd.append('repo_bindings', JSON.stringify(selections));
       files.forEach((f) => fd.append('files', f, f.name));
-      const detail = await api<RequirementDetail>('/api/requirements', { method: 'POST', formData: fd, idempotencyKey: uidempotencyKey() });
-      toast.success('需求已创建');
-      onCreated(detail);
+      if (mode === 'edit' && removedAttIds.length) {
+        fd.append('remove_attachment_ids', JSON.stringify(removedAttIds));
+      }
+      const url = mode === 'create' ? '/api/requirements' : `/api/requirements/${requirementId}`;
+      const detail = await api<RequirementDetail>(url, {
+        method: mode === 'create' ? 'POST' : 'PATCH',
+        formData: fd,
+        idempotencyKey: uidempotencyKey(),
+      });
+      toast.success(mode === 'create' ? '需求已创建' : '需求已更新');
+      onSaved(detail);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -217,15 +325,18 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
     }
   };
   return (
+    <>
     <Modal
-      title="新建需求"
+      title={mode === 'create' ? '新建需求' : '编辑需求'}
       onClose={onClose}
       onSubmit={submit}
       error={error}
       footer={
         <>
           <button type="button" className="btn" onClick={onClose}>取消</button>
-          <button type="submit" className="btn primary" disabled={busy}>{busy ? '创建中...' : '创建需求'}</button>
+          <button type="submit" className="btn primary" disabled={busy}>
+            {mode === 'create' ? (busy ? '创建中...' : '创建需求') : (busy ? '保存中...' : '保存修改')}
+          </button>
         </>
       }
     >
@@ -233,43 +344,31 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
         <label>标题</label>
         <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如:订单退款流程支持部分退款" autoFocus />
       </div>
-      <div className="req-repo-pick">
-        <div className="field">
-          <label>绑定代码仓库(可多选,AI 拆解只会在已绑定仓库中匹配)</label>
+      <div className="field">
+        <label>关联代码仓库<HelpTip text="AI 拆解只会在已关联仓库内匹配" /></label>
+        <div className="req-repo-assoc">
+          {selections.length === 0 ? <span className="muted small">尚未添加代码仓库</span> : null}
+          {selections.map((s) => {
+            const repo = repoOptions.find((r) => r.id === s.repo_id);
+            return (
+              <span className="repo-pick-chip" key={s.repo_id}>
+                <span className="mono">{repo?.name || s.repo_id} · {s.branches.join(', ')}</span>
+                <button type="button" className="chip-x" title="移除" onClick={() => setSelections((prev) => prev.filter((x) => x.repo_id !== s.repo_id))}>×</button>
+              </span>
+            );
+          })}
+          <button type="button" className="btn small" onClick={() => setAssocOpen(true)}>添加关联项</button>
         </div>
-        {repoOptions.length === 0 ? (
-          <div className="hint">暂无可选仓库</div>
-        ) : (
-          <div className="repo-pick-list">
-            {repoOptions.map((r) => (
-              <label key={r.id} className="repo-pick-row">
-                <input
-                  type="checkbox"
-                  checked={repoIds.includes(r.id)}
-                  onChange={() => setRepoIds((prev) => (prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id]))}
-                />
-                <div className="repo-pick-main">
-                  <div className="repo-pick-name">
-                    <span className="mono">{r.name}</span>
-                    <span className="repo-pick-lang">{r.lang}</span>
-                    {r.tags?.length ? <span className="muted small">{r.tags.slice(0, 4).join(' / ')}</span> : null}
-                  </div>
-                  <div className="muted small">{r.description}</div>
-                </div>
-              </label>
-            ))}
-          </div>
-        )}
       </div>
       <div className="field">
-        <label>需求描述</label>
-        <textarea rows={5} value={body} onChange={(e) => setBody(e.target.value)} onPaste={onPasteImage} placeholder="支持文本 / Markdown;可直接粘贴图片作为附件" />
+        <label>需求描述<HelpTip text="支持文本 / Markdown;可直接粘贴图片作为附件" /></label>
+        <textarea rows={5} value={body} onChange={(e) => setBody(e.target.value)} onPaste={onPasteImage} placeholder="请输入需求描述" />
       </div>
       <div className="field">
-        <label>附件与图片</label>
+        <label>附件与图片<HelpTip text="支持 .md / .pdf / .docx / png / jpg,单个文件不超过 20MB" /></label>
         <div className="att-inputs">
           <button type="button" className="btn small" onClick={() => fileRef.current?.click()}>上传文档 / 图片</button>
-          <button type="button" className="btn small" onClick={addMockImage}>添加图片(模拟粘贴)</button>
+          <button type="button" className="btn small" onClick={addMockImage}>添加图片</button>
           <input
             ref={fileRef}
             type="file"
@@ -281,10 +380,24 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
               e.target.value = '';
             }}
           />
-          <span className="muted small">支持 .md / .pdf / .docx / png / jpg(≤20MB)</span>
         </div>
-        {files.length > 0 ? (
+        {existingAtts.length > 0 || files.length > 0 ? (
           <div className="att-row" style={{ marginTop: 8 }}>
+            {existingAtts.map((a) => (
+              <span className="att-chip" key={a.id}>
+                <span className={`att-kind ${a.kind}`}>{a.kind.toUpperCase().slice(0, 4)}</span>
+                {a.filename} <span className="muted">{fmtBytes(a.size_bytes)}</span>
+                <button
+                  type="button"
+                  className="x-btn"
+                  aria-label="移除附件"
+                  onClick={() => {
+                    setExistingAtts((prev) => prev.filter((x) => x.id !== a.id));
+                    setRemovedAttIds((prev) => [...prev, a.id]);
+                  }}
+                >✕</button>
+              </span>
+            ))}
             {files.map((f, idx) => (
               <span className="att-chip" key={`${f.name}-${idx}`}>
                 <span className="att-kind">{f.name.split('.').pop()?.toUpperCase().slice(0, 4) || 'FILE'}</span>
@@ -294,7 +407,165 @@ function NewRequirementModal({ onClose, onCreated }: { onClose: () => void; onCr
             ))}
           </div>
         ) : null}
-        <div className="hint">文档由解析容器(--network none)异步抽取文本(parse_status: pending -&gt; parsing -&gt; ready/failed),不阻塞需求创建;图片 parse_status=skipped,在需求助手支持 vision 时作为多模态输入。</div>
+      </div>
+    </Modal>
+    {assocOpen ? (
+      <RepoAssociationModal
+        repos={repoOptions}
+        value={selections}
+        onConfirm={(next) => {
+          setSelections(next);
+          setAssocOpen(false);
+        }}
+        onClose={() => setAssocOpen(false)}
+        onRefresh={() => { void refetchRepos(); }}
+      />
+    ) : null}
+    </>
+  );
+}
+
+function RepoAssociationModal({
+  repos,
+  value,
+  onConfirm,
+  onClose,
+  onRefresh,
+}: {
+  repos: Repository[];
+  value: RepoSelection[];
+  onConfirm: (next: RepoSelection[]) => void;
+  onClose: () => void;
+  onRefresh: () => void;
+}) {
+  const [draft, setDraft] = useState<RepoSelection[]>(value);
+  const [activeId, setActiveId] = useState(value[0]?.repo_id || repos[0]?.id || '');
+  const [repoQuery, setRepoQuery] = useState('');
+  const [branchQuery, setBranchQuery] = useState('');
+  const activeRepo = repos.find((r) => r.id === activeId) || repos[0] || null;
+  const repoList = useMemo(() => {
+    const kw = repoQuery.trim().toLowerCase();
+    if (!kw) return repos;
+    return repos.filter((r) => `${r.name} ${r.full_name} ${r.description} ${r.lang}`.toLowerCase().includes(kw));
+  }, [repoQuery, repos]);
+  const current = activeRepo ? draft.find((s) => s.repo_id === activeRepo.id) : undefined;
+  const branches = useMemo(() => {
+    const list = activeRepo?.branches || [];
+    const kw = branchQuery.trim().toLowerCase();
+    return kw ? list.filter((b) => b.toLowerCase().includes(kw)) : list;
+  }, [activeRepo, branchQuery]);
+  const selectedCount = draft.reduce((n, s) => n + s.branches.length, 0);
+  const toggleBranch = (repoId: string, branch: string) => {
+    const cur = draft.find((s) => s.repo_id === repoId);
+    const nextBranches = cur
+      ? cur.branches.includes(branch)
+        ? cur.branches.filter((b) => b !== branch)
+        : [...cur.branches, branch]
+      : [branch];
+    if (nextBranches.length === 0) setDraft(draft.filter((s) => s.repo_id !== repoId));
+    else setDraft([...draft.filter((s) => s.repo_id !== repoId), { repo_id: repoId, branches: nextBranches }]);
+  };
+  return (
+    <Modal
+      title="添加关联项"
+      onClose={onClose}
+      wide
+      footer={
+        <>
+          <div className="assoc-foot-picked">
+            <span className="assoc-foot-count">已选 {selectedCount} 项</span>
+            {draft.length > 0 ? (
+              <div className="assoc-chips">
+                {draft.flatMap((s) =>
+                  s.branches.map((br) => {
+                    const repo = repos.find((r) => r.id === s.repo_id);
+                    return (
+                      <span className="repo-pick-chip" key={`${s.repo_id}-${br}`}>
+                        <span className="mono">{repo?.name || s.repo_id} · {br}</span>
+                        <button type="button" className="chip-x" title="移除" onClick={() => toggleBranch(s.repo_id, br)}>×</button>
+                      </span>
+                    );
+                  }),
+                )}
+              </div>
+            ) : null}
+          </div>
+          <button type="button" className="btn" onClick={onClose}>取消</button>
+          <button type="button" className="btn primary" disabled={selectedCount === 0} onClick={() => onConfirm(draft)}>添加</button>
+        </>
+      }
+    >
+      <div className="assoc-layout">
+        <div className="assoc-nav">
+          <button type="button" className="assoc-nav-item active">
+            <Icon name="repo" />代码仓库
+          </button>
+        </div>
+        <div className="assoc-col">
+          <div className="assoc-search">
+            <input value={repoQuery} onChange={(e) => setRepoQuery(e.target.value)} placeholder="请输入代码仓库名称查找" aria-label="搜索代码仓库" />
+            <button type="button" className="btn small icon-btn" onClick={onRefresh} title="刷新仓库列表" aria-label="刷新仓库列表">
+              <Icon name="refresh" />
+            </button>
+          </div>
+          <div className="assoc-list">
+            {repoList.length === 0 ? (
+              <div className="empty small">没有匹配的代码仓库</div>
+            ) : (
+              repoList.map((r) => {
+                const sel = draft.find((s) => s.repo_id === r.id);
+                const active = activeRepo?.id === r.id;
+                return (
+                  <button
+                    type="button"
+                    key={r.id}
+                    className={`assoc-row ${active ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveId(r.id);
+                      setBranchQuery('');
+                    }}
+                  >
+                    <span className="assoc-row-main">
+                      <span className="mono">{r.full_name}</span>
+                      <span className="assoc-sub">{r.description}</span>
+                    </span>
+                    {sel ? <span className="assoc-picked">{sel.branches.join(', ')}</span> : null}
+                    {active ? <span className="assoc-tick">✓</span> : null}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+        <div className="assoc-col">
+          <div className="assoc-search">
+            <input value={branchQuery} onChange={(e) => setBranchQuery(e.target.value)} placeholder="请输入分支 / 标签名称查找" aria-label="搜索分支或标签" />
+            <button type="button" className="btn small icon-btn" onClick={onRefresh} title="刷新分支列表" aria-label="刷新分支列表">
+              <Icon name="refresh" />
+            </button>
+          </div>
+          <div className="assoc-list">
+            {!activeRepo ? (
+              <div className="empty small">请先选择代码仓库</div>
+            ) : (
+              <>
+                {branches.map((br) => (
+                  <label key={br} className="assoc-row">
+                    <input
+                      type="checkbox"
+                      className="assoc-check"
+                      checked={!!current && current.branches.includes(br)}
+                      onChange={() => toggleBranch(activeRepo.id, br)}
+                    />
+                    <Icon name="branch" />
+                    <span className="mono">{br}</span>
+                  </label>
+                ))}
+                {branches.length === 0 ? <div className="empty small">没有匹配的分支 / 标签</div> : null}
+              </>
+            )}
+          </div>
+        </div>
       </div>
     </Modal>
   );
@@ -307,16 +578,21 @@ type ModalState =
   | { type: 'task-delete'; task: Task }
   | { type: 'repo-picker'; taskId: string }
   | { type: 'dispatch'; preset?: string }
+  | { type: 'req-edit' }
+  | { type: 'req-delete' }
   | null;
 
 export function RequirementDetailPage() {
   const { id = '' } = useParams();
+  const navigate = useNavigate();
   const qc = useQueryClient();
   const [modal, setModal] = useState<ModalState>(null);
   const [draftPicks, setDraftPicks] = useState<Record<string, string[]>>({});
   const [draft, setDraft] = useState('');
   const [mentionOpen, setMentionOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [reqBusy, setReqBusy] = useState(false);
+  const [reqError, setReqError] = useState('');
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['requirement', id],
@@ -423,7 +699,7 @@ export function RequirementDetailPage() {
       }
     });
     setDraftPicks(next);
-    toast(adopted ? `已采纳 ${adopted} 条 AI 建议(可继续手动调整)` : '没有新的 AI 建议可采纳');
+    toast(adopted ? `已采纳 ${adopted} 条 AI 建议,可继续手动调整` : '没有新的 AI 建议可采纳');
   };
   const confirmBindings = () =>
     run('bindings', async () => {
@@ -483,7 +759,7 @@ export function RequirementDetailPage() {
       const binds = tasks.flatMap((t) => t.bindings.map((b) => ({ t, b })));
       if (!tasks.length) toast.info('请先 @需求助手 拆解或手动新增任务,再绑定仓库派发');
       else if (!binds.length) toast.info('请先在任务卡片确认绑定并创建 Issue');
-      else if (binds.some((x) => x.b.issue_state === 'creating')) toast.info('Issue 正在创建中(issue_state=creating),请稍候再派发');
+      else if (binds.some((x) => x.b.issue_state === 'creating')) toast.info('Issue 正在创建中,请稍候再派发');
       else if (binds.some((x) => x.b.issue_state === 'failed')) toast.warning('存在创建失败的 Issue,请先在任务卡片重试同步');
       else toast.info('所有绑定的开发 run 都在进行中、已有 PR 或 Issue 已关闭');
       return;
@@ -501,7 +777,7 @@ export function RequirementDetailPage() {
   const syncIssues = (taskId: string) =>
     run(`sync-${taskId}`, async () => {
       await api(`/api/tasks/${taskId}/sync-issues`, { method: 'POST', body: {}, idempotencyKey: uidempotencyKey() });
-      toast.info('已重试同步 Issue(issue_state=creating)');
+      toast.info('已重试同步 Issue,正在创建中');
       await refresh();
     });
 
@@ -538,6 +814,20 @@ export function RequirementDetailPage() {
       .finally(() => setBusyAction(null));
   };
 
+  const confirmDeleteReq = () => {
+    setReqBusy(true);
+    setReqError('');
+    api(`/api/requirements/${id}`, { method: 'DELETE', idempotencyKey: uidempotencyKey() })
+      .then(async () => {
+        toast.success('需求已删除');
+        qc.invalidateQueries({ queryKey: ['requirements'] });
+        qc.invalidateQueries({ queryKey: ['summary'] });
+        navigate('/requirements');
+      })
+      .catch((err) => setReqError(errorText(err)))
+      .finally(() => setReqBusy(false));
+  };
+
   const submitTaskDelete = (task: Task) => {
     setBusyAction('task-delete');
     api(`/api/tasks/${task.id}`, { method: 'DELETE', idempotencyKey: uidempotencyKey() })
@@ -565,16 +855,24 @@ export function RequirementDetailPage() {
           <Badge color={statusColor}>{statusLabel}</Badge>
           <span className="mono muted">{requirement.id}</span>
           <span className="muted">创建人 {requirement.author.name} · {fmtDateTime(requirement.created_at)}</span>
+          {data.can_edit ? (
+            <div className="req-top-actions">
+              <button type="button" className="btn small ghost" onClick={() => setModal({ type: 'req-edit' })}>编辑</button>
+              <button type="button" className="btn small danger-ghost" onClick={() => { setReqError(''); setModal({ type: 'req-delete' }); }}>删除</button>
+            </div>
+          ) : null}
         </div>
         <h1>{requirement.title}</h1>
         <div className="req-repos">
           <span className="task-bind-label">需求仓库</span>
           {requirementRepos.length ? (
             requirementRepos.map((r) => (
-              <span className="repo-chip mono" key={r.id} title={r.description}>{r.name} · {r.lang}</span>
+              <span className="repo-chip mono" key={r.id} title={r.description}>
+                {r.name} · {r.bound_branches?.length ? r.bound_branches.join(', ') : r.default_branch}
+              </span>
             ))
           ) : (
-            <span className="muted small">未绑定仓库(旧需求,拆解将匹配全部仓库)</span>
+            <span className="muted small">未绑定仓库<HelpTip text="旧需求,拆解将匹配全部仓库" /></span>
           )}
         </div>
         <div className="req-body"><Markdown text={requirement.body_md || requirement.excerpt} /></div>
@@ -597,14 +895,12 @@ export function RequirementDetailPage() {
         <div className="req-progress-bar">
           <span style={{ transform: `scaleX(${(progress.percent / 100 || 0).toFixed(3)})` }} />
         </div>
-        <div className="req-progress-note">需求页进度统计到「已提交 PR」;任务徽标为 canonical 状态(待评审/已完成),全部绑定 Issue 关闭(合并后)任务才「已完成」;评审、合并与 CI 在对应 PR 页面处理。</div>
       </div>
 
       {tasks.length === 0 ? (
         <div className="hint-banner">
-          点击下方快捷指令「@需求助手 拆解需求」开始;AI 输出为结构化草稿任务,不会自动创建 Issue。也可以{' '}
-          <button type="button" className="link-btn" onClick={() => setModal({ type: 'task-create' })}>手动新增任务</button>{' '}
-          自行拆分。
+          暂无任务，点击下方「@需求助手 拆解需求」开始，或
+          <button type="button" className="link-btn" onClick={() => setModal({ type: 'task-create' })}>手动新增任务</button>。
         </div>
       ) : null}
 
@@ -613,7 +909,6 @@ export function RequirementDetailPage() {
           <div className="card-head">
             <div>
               <h2>任务拆解与仓库绑定</h2>
-              <p className="sub">AI 只建议,人类可编辑 / 新增 / 删除草稿任务并确认后创建 Issue;未绑定不可派发。仓库较多时通过搜索选择。</p>
             </div>
             <div className="head-actions">
               <button type="button" className="btn small" onClick={() => setModal({ type: 'task-create' })}>+ 新增任务</button>
@@ -668,7 +963,7 @@ export function RequirementDetailPage() {
                     {t.suggestion ? (
                       <div className="suggest-line">AI 建议:{t.suggestion.repo_name} · 置信度 {t.suggestion.score.toFixed(2)} — {t.suggestion.reason}</div>
                     ) : (
-                      <div className="suggest-line manual">人工新增任务 · 暂无 AI 仓库建议;请点击「选择仓库」手动绑定仓库(建议仅作参考)</div>
+                      <div className="suggest-line manual">人工新增任务 · 暂无仓库建议</div>
                     )}
                   </div>
                   <div className="task-side">
@@ -715,9 +1010,6 @@ export function RequirementDetailPage() {
               );
             })}
           </div>
-          <div className="matrix-foot">
-            人工编辑 / 新增 / 删除任务会写系统评论与审计;编辑已绑定 Issue 的任务会投递 outbox <code>issue.update_requested</code> 同步 Issue 标题/描述(已完成/已关闭不可编辑);仅未绑定仓库的草稿可删除。确认绑定后异步创建 Issue,成功后回填 <code>repo#number</code> 并置 open。
-          </div>
         </section>
       ) : null}
 
@@ -725,7 +1017,6 @@ export function RequirementDetailPage() {
         <div className="card-head">
           <div>
             <h2>评论与活动</h2>
-            <p className="sub">人类与 AI 共用同一时间线;输入 @ 或点击快捷指令触发 agent run;派发评论落在 task scope,需求页聚合展示</p>
           </div>
           <Badge color="slate">{comments.length} 条</Badge>
         </div>
@@ -759,7 +1050,7 @@ export function RequirementDetailPage() {
                   sendComment();
                 }
               }}
-              placeholder="写下评论... 输入 @ 选择助手;每条指令按幂等约束处理"
+              placeholder="写下评论... 输入 @ 选择助手"
             />
             {mentionOpen ? (
               <div className="mention-pop">
@@ -780,21 +1071,54 @@ export function RequirementDetailPage() {
             ) : null}
             <div className="composer-bar">
               <button type="button" className="btn small" onClick={() => setMentionOpen((v) => !v)}>@ 提及助手</button>
-              <span className="composer-hint">AI 输出为结构化评论,不直接改代码 / 不合并</span>
               <button type="submit" className="btn primary">发送</button>
             </div>
           </div>
         </form>
       </section>
 
-      {modal?.type === 'task-create' ? <TaskFormModal title="新增任务(人工)" mode="create" onClose={() => setModal(null)} onSubmit={submitTaskCreate} busy={busyAction === 'task-create'} /> : null}
+      {modal?.type === 'req-edit' ? (
+        <RequirementFormModal
+          mode="edit"
+          requirementId={id}
+          initialTitle={requirement.title}
+          initialBody={requirement.body_md || ''}
+          initialSelections={requirementRepos.map((r) => ({
+            repo_id: r.id,
+            branches: r.bound_branches?.length ? r.bound_branches : [r.default_branch],
+          }))}
+          initialAttachments={attachments}
+          onClose={() => setModal(null)}
+          onSaved={async () => {
+            setModal(null);
+            await refresh();
+          }}
+        />
+      ) : null}
+      {modal?.type === 'req-delete' ? (
+        <Modal
+          title="删除需求"
+          onClose={() => setModal(null)}
+          onSubmit={confirmDeleteReq}
+          error={reqError}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => setModal(null)}>取消</button>
+              <button type="submit" className="btn danger-ghost" disabled={reqBusy}>{reqBusy ? '删除中...' : '确认删除'}</button>
+            </>
+          }
+        >
+          <p>确认删除需求 <b>「{requirement.title}」</b>？</p>
+          <div className="warn-line">删除后附件与评论一并移除；已拆解的需求不可删除。</div>
+        </Modal>
+      ) : null}
+      {modal?.type === 'task-create' ? <TaskFormModal title="手动新增任务" mode="create" onClose={() => setModal(null)} onSubmit={submitTaskCreate} busy={busyAction === 'task-create'} /> : null}
       {modal?.type === 'task-edit' ? (
         <TaskFormModal
           title="编辑任务"
           mode="edit"
           initialTitle={modal.task.title}
           initialSummary={modal.task.summary}
-          hint={`需求:${requirement.title} · 当前状态 ${(TASK_STATUS_META[modal.task.status] || [modal.task.status])[0]}${modal.task.bindings.length ? ';已绑定 Issue:投递 outbox issue.update_requested 同步 Gitea 标题/描述' : ';尚未绑定 Issue:仅更新本地草稿'}`}
           onClose={() => setModal(null)}
           onSubmit={(title, summary, setError) => submitTaskEdit(modal.task, title, summary, setError)}
           busy={busyAction === 'task-edit'}
@@ -813,7 +1137,7 @@ export function RequirementDetailPage() {
           }
         >
           <p>确认删除任务 <b>「{modal.task.title}」</b>?</p>
-          <div className="warn-line">仅未绑定仓库 / 未产生 run 或 PR 的草稿任务可删除;删除会写系统评论与审计(<code>task.delete</code>),并从拆解评论的草稿快照中移除。</div>
+          <div className="warn-line">仅未绑定仓库 / 未产生 run 或 PR 的草稿任务可删除。</div>
         </Modal>
       ) : null}
       {modal?.type === 'repo-picker'
@@ -892,7 +1216,7 @@ function AttachmentPreview({ a, visionSupported, onClose }: { a: Attachment; vis
     };
   }, [url, isText, a.has_content]);
   const [label, color] = attachmentStatus(a, visionSupported);
-  const missing = <div className="empty small">该示例附件仅保存元数据,没有可预览的文件内容。</div>;
+  const missing = <div className="empty small">该附件没有可预览的文件内容。</div>;
   return (
     <Modal
       title={`附件预览 · ${a.filename}`}
@@ -942,7 +1266,6 @@ function TaskFormModal({
   mode,
   initialTitle = '',
   initialSummary = '',
-  hint,
   onClose,
   onSubmit,
   busy,
@@ -951,7 +1274,6 @@ function TaskFormModal({
   mode: 'create' | 'edit';
   initialTitle?: string;
   initialSummary?: string;
-  hint?: string;
   onClose: () => void;
   onSubmit: (title: string, summary: string, setError: (s: string) => void) => void;
   busy: boolean;
@@ -972,24 +1294,14 @@ function TaskFormModal({
         </>
       }
     >
-      {hint ? <div className="hint">{hint}</div> : null}
       <div className="field">
         <label>任务标题</label>
         <input value={t} onChange={(e) => setT(e.target.value)} placeholder="例如:退款接口支持部分金额与多次退款" autoFocus maxLength={120} />
       </div>
       <div className="field">
         <label>任务说明</label>
-        <textarea rows={4} value={s} onChange={(e) => setS(e.target.value)} placeholder="一句话说明范围 / 验收要点;仓库建议可在创建或编辑后调整" maxLength={500} />
+        <textarea rows={4} value={s} onChange={(e) => setS(e.target.value)} placeholder="一句话说明范围与验收要点" maxLength={500} />
       </div>
-      {mode === 'edit' ? (
-        <ul className="accept-effects">
-          <li>仅人类可编辑;已完成/已关闭的任务不可编辑</li>
-          <li>编辑写系统评论与审计;若已绑定 open Issue,投递 outbox <code>issue.update_requested</code> 同步 Gitea 标题/描述</li>
-          <li>AI 原始建议记录保留;人工修改以「人工已修改」标记;仓库绑定在任务卡片中单独调整</li>
-        </ul>
-      ) : (
-        <div className="hint">人工任务默认 <code>source=manual,status=draft</code>,没有 AI 建议;创建后在任务卡片中手动选择仓库并确认绑定(创建 Issue)。</div>
-      )}
     </Modal>
   );
 }
@@ -1020,7 +1332,7 @@ function RepoPickerModal({
       footer={<button type="button" className="btn primary" onClick={onClose}>完成({task.bindings.filter((b) => b.issue_state !== 'failed').length + picked.length} 个仓库)</button>}
     >
       <div className="field">
-        <label>搜索仓库(名称 / 描述 / 语言)</label>
+        <label>搜索仓库<HelpTip text="可按仓库名称 / 描述 / 语言搜索" /></label>
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="例如 shop-api / Go / 订单" autoFocus />
       </div>
       <div className="repo-pick-list">
@@ -1047,7 +1359,6 @@ function RepoPickerModal({
           })
         )}
       </div>
-      <div className="hint">可复选多个仓库;每个 (task, repository) 生成一条 Issue 与一个 PR。列表仅包含需求创建时绑定的仓库。</div>
     </Modal>
   );
 }
@@ -1111,7 +1422,7 @@ function DispatchModal({
       }
     >
       <div className="field">
-        <label>选择任务 + 绑定仓库(单个 binding 对应一次 implement run)</label>
+        <label>选择任务与仓库</label>
         <select value={value} onChange={(e) => setValue(e.target.value)}>
           {options.length === 0 ? <option value="">没有可派发的绑定</option> : null}
           {options.map((o) => (
@@ -1122,10 +1433,9 @@ function DispatchModal({
         </select>
       </div>
       <div className="field">
-        <label>评论(可选)</label>
-        <textarea rows={3} value={comment} onChange={(e) => setComment(e.target.value)} placeholder="未输入时自动生成「@开发助手 实现任务 -> 仓库」" />
+        <label>评论<HelpTip text="可选,补充说明会一并交给开发助手" /></label>
+        <textarea rows={3} value={comment} onChange={(e) => setComment(e.target.value)} placeholder="补充说明" />
       </div>
-      <div className="hint">同一 task+binding 同时只允许 1 个活跃 implement run;Agent 在无凭证沙箱中执行,patch 由宿主回收后 push 开 PR。</div>
     </Modal>
   );
 }

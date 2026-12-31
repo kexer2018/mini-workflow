@@ -7,6 +7,7 @@ import { CommentItem } from '../CommentView';
 import {
   Badge,
   Empty,
+  HelpTip,
   Markdown,
   Modal,
   PageHead,
@@ -58,7 +59,7 @@ export function PullsPage() {
   const items = data?.items || [];
   return (
     <>
-      <PageHead title="Pull Requests" sub="PR / review / check 来自本地投影表,合并门禁在服务端实时校验" />
+      <PageHead title="Pull Requests" />
       {isLoading ? (
         <div className="card empty">加载 Pull Requests 中...</div>
       ) : items.length === 0 ? (
@@ -72,7 +73,7 @@ export function PullsPage() {
                 <div className="pr-list-main">
                   <div className="pr-list-title">{pr.title} <span className="mono muted">#{pr.number}</span></div>
                   <div className="pr-list-meta">
-                    <span>{pr.repository.name}</span> · <span className="mono">{pr.head_ref}</span> -&gt; <span className="mono">{pr.base_ref}</span> · 作者 {pr.author.name}{pr.author.is_bot ? ' (bot)' : ''} · {fmtDateTime(pr.created_at)}
+                    <span>{pr.repository.name}</span> · <span className="mono">{pr.head_ref}</span> -&gt; <span className="mono">{pr.base_ref}</span> · 作者 {pr.author.name}{pr.author.is_bot ? ' · bot' : ''} · {fmtDateTime(pr.created_at)}
                   </div>
                 </div>
                 <div className="pr-list-side">
@@ -241,7 +242,7 @@ export function PullDetailPage() {
     setModalError('');
     try {
       await api(`/api/pulls/${id}/fix-findings`, { method: 'POST', body: { finding_ids: ids }, idempotencyKey: uidempotencyKey() });
-      toast.info(`已交给开发助手修复 ${ids.length} 项建议(当前 PR 分支追加提交)`);
+      toast.info(`已交给开发助手修复 ${ids.length} 项建议,将在当前 PR 分支追加提交`);
       setSelected(new Set());
       setModal(null);
       await refresh();
@@ -279,7 +280,7 @@ export function PullDetailPage() {
   const refreshPull = () =>
     action('refresh', async () => {
       await api(`/api/pulls/${id}/refresh`, { method: 'POST', body: {}, idempotencyKey: uidempotencyKey() });
-      toast.info('已刷新 PR 投影');
+      toast.info('已刷新 PR');
       await refresh();
     });
 
@@ -327,13 +328,20 @@ export function PullDetailPage() {
         <div className="pr-crumbs">
           <span>{pr.repository.full_name}</span><span>/</span><span className="mono">PR #{pr.number}</span>
           <Badge color={stateColor}>{stateLabel}</Badge>
-          {pr.source === 'manual' ? <Badge color="slate">manual</Badge> : <Badge color="violet">agent</Badge>}
+          {pr.source === 'manual' ? (
+            <>
+              <Badge color="slate">manual</Badge>
+              <HelpTip text="人类本地 IDE push 分支后从工作台创建 PR,不产生 agent run,但进入同一评审 / 门禁 / CI 流程" />
+            </>
+          ) : (
+            <Badge color="violet">agent</Badge>
+          )}
         </div>
         <h1>{pr.title}</h1>
         <div className="pr-meta-row">
           <span className="mono">{pr.head_ref}</span> -&gt; <span className="mono">{pr.base_ref}</span>
           <span className="kv-inline">head <code className="mono">{shortSha(pr.head_sha)}</code></span>
-          <span>作者 {pr.author.name}{pr.author.is_bot ? ' (bot)' : ''}</span>
+          <span>作者 {pr.author.name}{pr.author.is_bot ? <HelpTip text="机器人账号" /> : null}</span>
           {pr.task ? (
             <span>关联任务 <Link to={`/requirements/${pr.task.requirement_id}`}>{pr.task.title}</Link></span>
           ) : null}
@@ -341,21 +349,18 @@ export function PullDetailPage() {
         </div>
         {pr.state === 'merged' ? (
           <div className="banner green">
-            已由 {pr.merged_by || 'kexer'} 合并到 <code>{pr.base_ref}</code> · merge commit <code className="mono">{shortSha(pr.merge_commit_sha)}</code> · 关联 Issue 已显式关闭(CloseIssue)
+            已由 {pr.merged_by || 'kexer'} 合并到 <code>{pr.base_ref}</code> · merge commit <code className="mono">{shortSha(pr.merge_commit_sha)}</code> · 关联 Issue 已显式关闭
           </div>
         ) : null}
-        {pr.state === 'closed' ? <div className="banner slate">PR 已关闭(未合并)。</div> : null}
+        {pr.state === 'closed' ? <div className="banner slate">PR 已关闭,未合并。</div> : null}
         {pr.state === 'open' && pr.protected_hits?.length ? (
-          <div className="banner amber">命中受保护路径:{pr.protected_hits.join(', ')};合并前必须由 admin 角色人类在合并确认中勾选确认(写审计)。</div>
-        ) : null}
-        {pr.source === 'manual' ? (
-          <div className="banner slate">人类本地 IDE push 分支后从工作台创建 PR(manual),不产生 agent run,但进入同一评审 / 门禁 / CI 流程。</div>
+          <div className="banner amber">命中受保护路径:{pr.protected_hits.join(', ')};合并前必须由 admin 角色人类在合并确认中勾选确认并写入审计日志。</div>
         ) : null}
         {pr.state === 'open' ? (
           <div className="pr-actions" style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
             <button type="button" className="btn small ai" onClick={() => quickComment(`@评审助手 评审 PR #${pr.number}`)} disabled={busy === 'quick-comment'}>@评审助手 评审 PR</button>
             <button type="button" className="btn small ai" onClick={() => quickComment('@运维助手 诊断 CI 失败')} disabled={busy === 'quick-comment'}>@运维助手 诊断 CI 失败</button>
-            <button type="button" className="btn small" onClick={refreshPull} disabled={busy === 'refresh'}>刷新投影</button>
+            <button type="button" className="btn small" onClick={refreshPull} disabled={busy === 'refresh'}>刷新</button>
           </div>
         ) : null}
       </div>
@@ -366,7 +371,7 @@ export function PullDetailPage() {
             <div className="card-head">
               <div>
                 <h2>变更文件({files.length})</h2>
-                <p className="sub">PR 投影 head <code className="mono">{shortSha(pr.head_sha)}</code> · 双栏对比(按文件可折叠) · 行内意见锚定到 review 的 head + 行号</p>
+                <p className="sub">head <code className="mono">{shortSha(pr.head_sha)}</code></p>
               </div>
               <div className="diff-head-actions">
                 <button type="button" className="btn small" onClick={toggleAllFiles}>{files.every((f) => collapsedFiles.has(f.path)) ? '全部展开' : '全部折叠'}</button>
@@ -390,7 +395,7 @@ export function PullDetailPage() {
             ))}
             {orphanFindings.length > 0 ? (
               <div className="card section" style={{ boxShadow: 'none' }}>
-                <div className="card-head"><div><h2>孤儿审查意见(文件不在当前 diff 中)</h2><p className="sub">评审基于旧 commit,当前文件清单已变化</p></div></div>
+                <div className="card-head"><div><h2>孤儿审查意见<HelpTip text="这些意见指向的文件不在当前 diff 中" /></h2><p className="sub">评审基于旧 commit</p></div></div>
                 {orphanFindings.map((f) => (
                   <FindingCard key={f.id} f={f} pr={pr} fresh={reviewFresh} selected={validSelected} onToggleSelect={toggleSelect} onAction={setFindingStatus} busy={busy} />
                 ))}
@@ -400,7 +405,7 @@ export function PullDetailPage() {
               <div className="accept-bar" style={{ marginTop: 12 }}>
                 <div className="accept-bar-info">
                   <b>应用审查建议修复</b>
-                  <span>已选 {validSelected.size} 项;开发助手将在当前 PR 分支追加提交(不新建 PR),旧评审永久 stale,不会自动复审。</span>
+                  <span>已选 {validSelected.size} 项；开发助手将在当前 PR 分支追加提交。</span>
                 </div>
                 <div className="accept-bar-actions">
                   <button type="button" className="btn small" onClick={selectAll}>全选可修复建议({selectable.length})</button>
@@ -420,13 +425,13 @@ export function PullDetailPage() {
               </div>
             ) : null}
             {reviewFresh && selectable.length === 0 && findings.length > 0 ? (
-              <div className="hint-banner" style={{ marginTop: 12 }}>当前评审没有可修复的 open + suggestion 意见;可 {findings.some((f) => f.status === 'open' && f.severity === 'blocker') ? '人工 resolve/dismiss blocker 后合并' : '直接合并'}。</div>
+              <div className="hint-banner" style={{ marginTop: 12 }}>当前评审没有可自动修复的建议；{findings.some((f) => f.status === 'open' && f.severity === 'blocker') ? '请先处理阻塞项后再合并。' : '可直接合并。'}</div>
             ) : null}
           </section>
 
           <section className="card comments-card" id="comments-pull">
             <div className="card-head">
-              <div><h2>评审与讨论</h2><p className="sub">人类与 AI 共用 PR 时间线;review / diagnose 结果以结构化卡片呈现;旧评审会因 head 变化自动 stale</p></div>
+              <div><h2>评审与讨论</h2></div>
               <Badge color="slate">{comments.length} 条</Badge>
             </div>
             <div className="quick-row">
@@ -449,7 +454,7 @@ export function PullDetailPage() {
                       submitComment();
                     }
                   }}
-                  placeholder="写下评论... 输入 @ 选择助手;评审/运维指令会触发对应 run"
+                  placeholder="写下评论... 输入 @ 选择助手"
                 />
                 {mentionOpen ? (
                   <div className="mention-pop">
@@ -470,7 +475,6 @@ export function PullDetailPage() {
                 ) : null}
                 <div className="composer-bar">
                   <button type="button" className="btn small" onClick={() => setMentionOpen((v) => !v)}>@ 提及助手</button>
-                  <span className="composer-hint">AI 输出为结构化评论,不直接改代码 / 不合并</span>
                   <button type="submit" className="btn primary">发送</button>
                 </div>
               </div>
@@ -481,7 +485,7 @@ export function PullDetailPage() {
         <aside className="pr-aside">
           <section className="card gate-card" id="gate-card">
             <div className="card-head">
-              <div><h2>合并门禁</h2><p className="sub">服务端 gate 预览(投影 + 缓存的 diff protected_hits);合并时以 live head 重算</p></div>
+              <div><h2>合并门禁</h2></div>
             </div>
             {gate ? (
               <>
@@ -507,7 +511,7 @@ export function PullDetailPage() {
                   </div>
                 ) : null}
                 {gate.needs_ack && pr.state === 'open' ? (
-                  <div className="gate-note">受保护路径变更需在合并确认弹窗中勾选确认(当前角色可确认:admin)。</div>
+                  <div className="gate-note">受保护路径变更需在合并确认弹窗中勾选确认。</div>
                 ) : null}
                 <div style={{ marginTop: 12 }}>
                   <button
@@ -523,7 +527,7 @@ export function PullDetailPage() {
                   >
                     {pr.state !== 'open' ? `PR 已${stateLabel}` : canOpenMerge ? (gate.needs_ack ? '确认受保护路径并合并' : '合并 PR') : '合并 PR(门禁未通过)'}
                   </button>
-                  {pr.state === 'open' && !canOpenMerge ? <div className="gate-note">解决上述阻断项后按钮可用;门禁最终结果由服务端合并接口重新计算。</div> : null}
+                  {pr.state === 'open' && !canOpenMerge ? <div className="gate-note">解决上述阻断项后可合并。</div> : null}
                 </div>
               </>
             ) : (
@@ -533,16 +537,15 @@ export function PullDetailPage() {
 
           <section className="card checks-card" id="checks-card">
             <div className="card-head">
-              <div><h2>CI 检查</h2><p className="sub">Gitea Actions -&gt; check_run 投影;required_checks 为空才是未配置</p></div>
+              <div><h2>CI 检查</h2></div>
               {checksBadge}
             </div>
             <div className="checks-list">
-              {checks.length === 0 && required.length === 0 ? <div className="empty small">该仓库未配置 required checks</div> : null}
+              {checks.length === 0 && required.length === 0 ? <div className="empty small">该仓库未配置必过检查</div> : null}
               {checks.map((c) => (
                 <div className="check-row" key={c.id}>
                   <div>
                     <span className="check-name">{c.name}</span>
-                    <span className="check-ver muted">run_version {c.run_version}</span>
                   </div>
                   <div>{checkChip(c)}</div>
                 </div>
@@ -562,10 +565,9 @@ export function PullDetailPage() {
                 <button type="button" className="btn small" style={{ width: '100%' }} onClick={rerunChecks} disabled={busy === 'rerun'}>
                   {busy === 'rerun' ? '重跑中...' : `人工重跑失败检查(${failed.map((c) => c.name).join(', ')})`}
                 </button>
-                <div className="gate-note">重跑仅人类可触发(写审计);运维助手没有 rerun 工具。</div>
               </div>
             ) : null}
-            {inProgress && pr.state === 'open' ? <div className="gate-note">CI 运行中,完成后自动刷新 check_run 投影(SSE check.updated + 轮询兜底)。</div> : null}
+            {inProgress && pr.state === 'open' ? <div className="gate-note">CI 运行中，完成后自动刷新。</div> : null}
           </section>
         </aside>
       </div>
@@ -583,7 +585,7 @@ export function PullDetailPage() {
             </>
           }
         >
-          <p>将由 <b>开发助手</b> 在沙箱内应用以下选中修改,并向 <b>当前 PR 分支</b>追加 1 个提交(不新建 PR)。</p>
+          <p>将由 <b>开发助手</b> 应用以下选中修改，并提交到 <b>当前 PR 分支</b>。</p>
           <div className="diag-block">
             <div className="diag-label">将接受的审查意见</div>
             <ul className="accept-list">
@@ -592,8 +594,7 @@ export function PullDetailPage() {
               ))}
             </ul>
           </div>
-          <div className="warn-line">未选中的意见保持「待处理」,不会被标记为已解决。PR head_sha 将变化,因此旧评审永久过期(stale),需手动重新唤起评审助手;不会伪造新 verdict。</div>
-          <div className="hint">若修复 run 失败或被取消,findings 自动从 fixing 回到 open,并写系统评论。</div>
+          <div className="warn-line">未选中的意见保持「待处理」。提交后旧评审将失效，需重新唤起评审助手。</div>
         </Modal>
       ) : null}
 
@@ -612,7 +613,7 @@ export function PullDetailPage() {
             </>
           }
         >
-          <p>确认将 <b>{pr.title}</b> 合并到 <code>{pr.base_ref}</code> 吗?门禁已由服务端复核(合并时会再次以 live head 重算):</p>
+          <p>确认将 <b>{pr.title}</b> 合并到 <code>{pr.base_ref}</code> 吗？当前门禁检查结果：</p>
           <div className="gate-rows">
             {(gate?.rows || []).map((r) => (
               <div className="gate-row" key={r.key}>
@@ -627,10 +628,9 @@ export function PullDetailPage() {
           {gate?.needs_ack ? (
             <label className="ack-row" style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 12 }}>
               <input type="checkbox" checked={protectedAck} onChange={(e) => setProtectedAck(e.target.checked)} />
-              <span>我已审阅受保护路径变更({pr.protected_hits.join(', ')}),确认合并(仅 admin 可确认,写审计)。</span>
+              <span>我已审阅受保护路径变更({pr.protected_hits.join(', ')})，确认合并。</span>
             </label>
           ) : null}
-          <div className="hint">合并仅人类可触发(服务端校验 session + repo write/admin + 门禁);合并后工作台显式 CloseIssue,全部 binding Issue 关闭后任务变「已完成」。</div>
         </Modal>
       ) : null}
     </>
@@ -822,7 +822,7 @@ function FindingCard({
       {f.suggestion ? <div className="suggestion"><b>建议</b> <Markdown text={f.suggestion} /></div> : null}
       {accepted && f.fixed_commit_sha ? <div className="finding-note">已按接受建议修复并追加提交 <code>{shortSha(f.fixed_commit_sha)}</code>;旧评审已过期,请手动重新评审。</div> : null}
       {fixing ? <div className="finding-note">开发助手正在当前 PR 分支应用修改,不会新建 PR。</div> : null}
-      {dismissed ? <div className="finding-note">已由人类忽略;不计入当前 open blocker(仅 fresh review 可 reopen)。</div> : null}
+      {dismissed ? <div className="finding-note">已由人类忽略;不计入当前 open blocker,仅 fresh review 可重新打开。</div> : null}
       {f.severity === 'blocker' && freshForFinding && f.status === 'open' ? <div className="finding-note">blocker 未解决前合并门禁保持关闭;AI 不能 resolve blocker。</div> : null}
       <div className="finding-actions">{actions}</div>
     </div>

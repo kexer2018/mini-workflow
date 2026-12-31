@@ -54,7 +54,7 @@ function QueuedBox({ c }: { c: Comment }) {
         {pos}
       </div>
       <div className="run-queue-note">
-        {RUN_KIND_LABEL[p.run_kind || c.run_summary?.kind || ''] || '助手'} run 已入队:等待期间不消耗模型调用;调度顺序按 requester 轮转公平计算。
+        {RUN_KIND_LABEL[p.run_kind || c.run_summary?.kind || ''] || '助手'} run 已入队，等待调度执行。
         <Link className="link-btn" to="/runs" style={{ marginLeft: 8 }}>查看运行队列</Link>
       </div>
     </div>
@@ -128,7 +128,6 @@ function DecompositionPayload({ p }: { p: CommentPayload }) {
     <div className="payload-card decomposition">
       <div className="payload-head">
         <Badge color="violet">拆解结果 · {tasks.length} 个草稿任务</Badge>
-        <span className="payload-sub">AI 仅建议,人类可编辑 / 新增 / 删除草稿任务,确认绑定后才创建 Issue</span>
       </div>
       <div className="payload-summary">{p.summary || '已完成需求拆解。'}</div>
       {tasks.length > 0 ? (
@@ -154,10 +153,9 @@ function DecompositionPayload({ p }: { p: CommentPayload }) {
           ))}
         </div>
       ) : (
-        <div className="empty small">AI 草稿任务已全部被人工删除;可在任务卡片中点击「+ 新增任务」手动创建。</div>
+        <div className="empty small">暂无草稿任务。</div>
       )}
       <div className="payload-foot">
-        <span className="muted">任务草稿可人工编辑;确认仓库绑定后才创建 Issue。</span>
         <button
           type="button"
           className="btn small"
@@ -190,7 +188,6 @@ function DevResultPayload({ p }: { p: CommentPayload }) {
       </div>
       {prId ? (
         <div className="payload-foot">
-          <span className="muted">评审助手需在 PR 页面手动唤起;AI 不会自动合并。</span>
           <Link className="btn small primary" to={`/pulls/${prId}`}>查看 PR</Link>
         </div>
       ) : null}
@@ -209,7 +206,7 @@ function ReviewPayload({ p, pr }: { p: CommentPayload; pr?: PullRequest }) {
     <div className="payload-card review">
       <div className="payload-head">
         <Badge color={vcolor}>评审 {vlabel}</Badge>
-        {stale ? <Badge color="amber">已过期(stale)</Badge> : null}
+        {stale ? <Badge color="amber">已过期</Badge> : null}
         <span className="payload-sub mono">
           head {String(p.head_sha || '').slice(0, 7)} · {p.files_count ?? 0} 个文件 · {p.chunked ? '分块评审' : '未分块'}
         </span>
@@ -247,9 +244,6 @@ function DiagnosePayload({ p }: { p: CommentPayload }) {
           <ul className="diag-list">{p.suggestions.map((s, i) => <li key={i}>{s}</li>)}</ul>
         </div>
       ) : null}
-      <div className="payload-foot">
-        <span className="muted">运维助手无 rerun 工具;重跑必须由人类在 CI 检查卡中触发并写审计。</span>
-      </div>
     </div>
   );
 }

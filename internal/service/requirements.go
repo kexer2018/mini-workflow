@@ -21,6 +21,11 @@ type UploadFile struct {
 	Content  []byte
 }
 
+type RepoBindingInput struct {
+	RepoID   string   `json:"repo_id"`
+	Branches []string `json:"branches,omitempty"`
+}
+
 type RequirementDetailResponse struct {
 	Requirement model.RequirementListItem `json:"requirement"`
 	Attachments []model.Attachment        `json:"attachments"`
@@ -365,11 +370,17 @@ func (s *Service) GetRequirement(id string) (RequirementDetailResponse, error) {
 	if repos == nil {
 		repos = []model.Repository{}
 	}
+	editable := len(tasks) == 0
+	if editable {
+		var active int
+		_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE requirement_id=? AND kind='decompose' AND status IN ('queued','running')`, id).Scan(&active)
+		editable = active == 0
+	}
 	resp.Attachments = atts
 	resp.Repos = repos
 	resp.Progress = progress
 	resp.Tasks = tasks
-	resp.CanEdit = true
+	resp.CanEdit = editable
 	return resp, nil
 }
 
@@ -377,23 +388,33 @@ func (s *Service) GetRequirement(id string) (RequirementDetailResponse, error) {
 // time (ordered by binding order). Empty means a legacy requirement without a
 // repo set; callers fall back to all repositories.
 func (s *Service) requirementRepos(reqID string) ([]model.Repository, error) {
-	rows, err := s.DB.Query(`SELECT repository_id FROM requirement_repos WHERE requirement_id=? ORDER BY rowid`, reqID)
+	rows, err := s.DB.Query(`SELECT repository_id, branches FROM requirement_repos WHERE requirement_id=? ORDER BY rowid`, reqID)
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	type bound struct {
+		id       string
+		branches []string
+	}
+	var list []bound
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+		var id, brJSON string
+		if rows.Scan(&id, &brJSON) == nil {
+			var brs []string
+			_ = json.Unmarshal([]byte(brJSON), &brs)
+			list = append(list, bound{id: id, branches: brs})
 		}
 	}
 	rows.Close()
 	var out []model.Repository
-	for _, id := range ids {
-		r, err := s.getRepo(id)
+	for _, b := range list {
+		r, err := s.getRepo(b.id)
 		if err != nil {
 			continue
+		}
+		r.BoundBranches = b.branches
+		if len(r.BoundBranches) == 0 {
+			r.BoundBranches = []string{r.DefaultBranch}
 		}
 		out = append(out, r)
 	}
@@ -421,7 +442,7 @@ func (s *Service) attachmentsForRequirement(reqID string) ([]model.Attachment, e
 	return out, nil
 }
 
-func (s *Service) CreateRequirement(title, body string, repoIDs []string, files []UploadFile) (RequirementDetailResponse, error) {
+func (s *Service) CreateRequirement(title, body string, repoBindings []RepoBindingInput, files []UploadFile) (RequirementDetailResponse, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "TITLE_REQUIRED", "请填写需求标题")
@@ -432,32 +453,25 @@ func (s *Service) CreateRequirement(title, body string, repoIDs []string, files 
 	if len(files) > 12 {
 		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "TOO_MANY_FILES", "一次最多上传 12 个附件")
 	}
-	seenRepo := map[string]bool{}
-	var repos []string
-	for _, rid := range repoIDs {
-		rid = strings.TrimSpace(rid)
-		if rid == "" || seenRepo[rid] {
-			continue
-		}
-		if _, err := s.getRepo(rid); err != nil {
-			return RequirementDetailResponse{}, errf(http.StatusBadRequest, "INVALID_REPO", "仓库不存在: "+rid)
-		}
-		seenRepo[rid] = true
-		repos = append(repos, rid)
-	}
-	if len(repos) == 0 {
-		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "REPO_REQUIRED", "请至少绑定一个代码仓库")
+	bindings, err := s.validateRepoBindings(repoBindings)
+	if err != nil {
+		return RequirementDetailResponse{}, err
 	}
 	id := fmt.Sprintf("req-%d", s.nextCounter("next_req_number"))
 	now := nowRFC()
 	u := s.currentUser()
-	_, err := s.DB.Exec(`INSERT INTO requirements(id,title,body_md,author_id,author_name,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+	_, err = s.DB.Exec(`INSERT INTO requirements(id,title,body_md,author_id,author_name,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
 		id, title, strings.TrimSpace(body), u.ID, u.Username, "open", now, now)
 	if err != nil {
 		return RequirementDetailResponse{}, err
 	}
-	for _, rid := range repos {
-		if _, err := s.DB.Exec(`INSERT INTO requirement_repos(requirement_id,repository_id,created_at) VALUES(?,?,?)`, id, rid, now); err != nil {
+	for _, b := range bindings {
+		brJSON := "[]"
+		if len(b.Branches) > 0 {
+			raw, _ := json.Marshal(b.Branches)
+			brJSON = string(raw)
+		}
+		if _, err := s.DB.Exec(`INSERT INTO requirement_repos(requirement_id,repository_id,branches,created_at) VALUES(?,?,?,?)`, id, b.RepoID, brJSON, now); err != nil {
 			return RequirementDetailResponse{}, err
 		}
 	}
@@ -480,10 +494,247 @@ func (s *Service) CreateRequirement(title, body string, repoIDs []string, files 
 			go s.simulateAttachmentParse(id, attID, f.Filename)
 		}
 	}
-	s.audit("requirement.create", "requirement", id, map[string]any{"attachments": len(files), "repos": repos})
+	s.audit("requirement.create", "requirement", id, map[string]any{"attachments": len(files), "repos": bindings})
 	s.Hub.Publish("requirement.created", map[string]any{"requirement_id": id})
 	s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": id})
 	return s.GetRequirement(id)
+}
+
+func (s *Service) validateRepoBindings(repoBindings []RepoBindingInput) ([]RepoBindingInput, error) {
+	seenRepo := map[string]int{}
+	bindings := []RepoBindingInput{}
+	for _, b := range repoBindings {
+		rid := strings.TrimSpace(b.RepoID)
+		if rid == "" {
+			continue
+		}
+		repo, err := s.getRepo(rid)
+		if err != nil {
+			return nil, errf(http.StatusBadRequest, "INVALID_REPO", "仓库不存在: "+rid)
+		}
+		seenBranch := map[string]bool{}
+		var branches []string
+		for _, br := range b.Branches {
+			br = strings.TrimSpace(br)
+			if br == "" || seenBranch[br] {
+				continue
+			}
+			valid := false
+			for _, avail := range repo.Branches {
+				if avail == br {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return nil, errf(http.StatusBadRequest, "INVALID_BRANCH", "分支不存在: "+rid+"@"+br)
+			}
+			seenBranch[br] = true
+			branches = append(branches, br)
+		}
+		if len(branches) == 0 {
+			return nil, errf(http.StatusBadRequest, "BRANCH_REQUIRED", "请为仓库选择至少一个分支: "+rid)
+		}
+		if idx, ok := seenRepo[rid]; ok {
+			for _, br := range branches {
+				merged := false
+				for _, ex := range bindings[idx].Branches {
+					if ex == br {
+						merged = true
+						break
+					}
+				}
+				if !merged {
+					bindings[idx].Branches = append(bindings[idx].Branches, br)
+				}
+			}
+			continue
+		}
+		seenRepo[rid] = len(bindings)
+		bindings = append(bindings, RepoBindingInput{RepoID: rid, Branches: branches})
+	}
+	if len(bindings) == 0 {
+		return nil, errf(http.StatusBadRequest, "REPO_REQUIRED", "请至少绑定一个代码仓库")
+	}
+	return bindings, nil
+}
+
+type RequirementPatch struct {
+	Title               *string             `json:"title"`
+	BodyMD              *string             `json:"body_md"`
+	RepoBindings        *[]RepoBindingInput `json:"repo_bindings"`
+	RemoveAttachmentIDs []string            `json:"remove_attachment_ids"`
+	Files               []UploadFile        `json:"files"`
+}
+
+// requirementLockReason rejects edits/deletes once decomposition has started:
+// any task means the requirement was already decomposed; an active decompose
+// run means it is about to be.
+func (s *Service) requirementLockReason(id string) error {
+	var exists int
+	if err := s.DB.QueryRow(`SELECT count(*) FROM requirements WHERE id=?`, id).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return errf(http.StatusNotFound, "REQUIREMENT_NOT_FOUND", "需求不存在")
+	}
+	var tasks int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM tasks WHERE requirement_id=?`, id).Scan(&tasks)
+	if tasks > 0 {
+		return errf(http.StatusConflict, "REQUIREMENT_DECOMPOSED", "需求已拆解，无法修改或删除")
+	}
+	var active int
+	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE requirement_id=? AND kind='decompose' AND status IN ('queued','running')`, id).Scan(&active)
+	if active > 0 {
+		return errf(http.StatusConflict, "REQUIREMENT_DECOMPOSING", "需求助手正在拆解中，暂不能修改或删除")
+	}
+	return nil
+}
+
+func (s *Service) UpdateRequirement(id string, p RequirementPatch) (RequirementDetailResponse, error) {
+	if err := s.requirementLockReason(id); err != nil {
+		return RequirementDetailResponse{}, err
+	}
+	var title, body string
+	err := s.DB.QueryRow(`SELECT title,body_md FROM requirements WHERE id=?`, id).Scan(&title, &body)
+	if err == sql.ErrNoRows {
+		return RequirementDetailResponse{}, errf(http.StatusNotFound, "REQUIREMENT_NOT_FOUND", "需求不存在")
+	}
+	if err != nil {
+		return RequirementDetailResponse{}, err
+	}
+	if p.Title != nil {
+		title = strings.TrimSpace(*p.Title)
+	}
+	if p.BodyMD != nil {
+		body = strings.TrimSpace(*p.BodyMD)
+	}
+	if title == "" {
+		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "TITLE_REQUIRED", "请填写需求标题")
+	}
+	if utf8.RuneCountInString(title) > 120 {
+		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "TITLE_TOO_LONG", "需求标题不超过 120 字")
+	}
+	if len(body) > 20000 {
+		return RequirementDetailResponse{}, errf(http.StatusBadRequest, "BODY_TOO_LONG", "需求描述不超过 20000 字符")
+	}
+	var bindings []RepoBindingInput
+	if p.RepoBindings != nil {
+		validated, err := s.validateRepoBindings(*p.RepoBindings)
+		if err != nil {
+			return RequirementDetailResponse{}, err
+		}
+		bindings = validated
+	}
+	for _, f := range p.Files {
+		if f.Size > 20<<20 || len(f.Content) > 20<<20 {
+			return RequirementDetailResponse{}, errf(http.StatusBadRequest, "FILE_TOO_LARGE", "单个附件不超过 20MB")
+		}
+	}
+	type pendingAttachment struct {
+		id, filename, parseStatus string
+	}
+	now := nowRFC()
+	var newAttachments []pendingAttachment
+	for _, f := range p.Files {
+		kind := f.Kind
+		if kind == "" {
+			kind = fileKindOf(f.Filename, f.MimeType)
+		}
+		parseStatus := "pending"
+		if kind == "png" || strings.HasPrefix(f.MimeType, "image/") {
+			parseStatus = "skipped"
+		}
+		newAttachments = append(newAttachments, pendingAttachment{id: s.nextID("att"), filename: f.Filename, parseStatus: parseStatus})
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return RequirementDetailResponse{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE requirements SET title=?,body_md=?,updated_at=? WHERE id=?`, title, body, now, id); err != nil {
+		return RequirementDetailResponse{}, err
+	}
+	if p.RepoBindings != nil {
+		if _, err := tx.Exec(`DELETE FROM requirement_repos WHERE requirement_id=?`, id); err != nil {
+			return RequirementDetailResponse{}, err
+		}
+		for _, b := range bindings {
+			raw, _ := json.Marshal(b.Branches)
+			if _, err := tx.Exec(`INSERT INTO requirement_repos(requirement_id,repository_id,branches,created_at) VALUES(?,?,?,?)`, id, b.RepoID, string(raw), now); err != nil {
+				return RequirementDetailResponse{}, err
+			}
+		}
+	}
+	if len(p.RemoveAttachmentIDs) > 0 {
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(p.RemoveAttachmentIDs)), ",")
+		args := []any{id}
+		for _, aid := range p.RemoveAttachmentIDs {
+			args = append(args, aid)
+		}
+		if _, err := tx.Exec(`DELETE FROM attachments WHERE requirement_id=? AND id IN (`+ph+`)`, args...); err != nil {
+			return RequirementDetailResponse{}, err
+		}
+	}
+	for i, f := range p.Files {
+		pa := newAttachments[i]
+		kind := f.Kind
+		if kind == "" {
+			kind = fileKindOf(f.Filename, f.MimeType)
+		}
+		if _, err := tx.Exec(`INSERT INTO attachments(id,requirement_id,kind,filename,size_bytes,mime_type,parse_status,parse_error,parsed_at,created_at,content) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			pa.id, id, kind, f.Filename, f.Size, f.MimeType, pa.parseStatus, "", "", now, f.Content); err != nil {
+			return RequirementDetailResponse{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return RequirementDetailResponse{}, err
+	}
+	for _, pa := range newAttachments {
+		if pa.parseStatus == "pending" {
+			go s.simulateAttachmentParse(id, pa.id, pa.filename)
+		}
+	}
+	auditMeta := map[string]any{"title": title, "attachments_added": len(p.Files), "attachments_removed": len(p.RemoveAttachmentIDs)}
+	if p.RepoBindings != nil {
+		auditMeta["repos"] = bindings
+	}
+	s.audit("requirement.update", "requirement", id, auditMeta)
+	s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": id})
+	return s.GetRequirement(id)
+}
+
+func (s *Service) DeleteRequirement(id string) error {
+	if err := s.requirementLockReason(id); err != nil {
+		return err
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmts := []struct {
+		q    string
+		args []any
+	}{
+		{`DELETE FROM attachments WHERE requirement_id=?`, []any{id}},
+		{`DELETE FROM requirement_repos WHERE requirement_id=?`, []any{id}},
+		{`DELETE FROM comments WHERE scope_type='requirement' AND scope_id=?`, []any{id}},
+		{`DELETE FROM agent_runs WHERE requirement_id=?`, []any{id}},
+		{`DELETE FROM notifications WHERE route=?`, []any{"/requirements/" + id}},
+		{`DELETE FROM requirements WHERE id=?`, []any{id}},
+	}
+	for _, st := range stmts {
+		if _, err := tx.Exec(st.q, st.args...); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.audit("requirement.delete", "requirement", id, nil)
+	s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": id, "deleted": true})
+	return nil
 }
 
 func (s *Service) GetAttachmentContent(id string) (model.Attachment, []byte, error) {

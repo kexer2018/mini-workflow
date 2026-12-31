@@ -135,7 +135,7 @@ export type HostStatus = {
 export type PRListRef = { id: string; number: number; title: string; state: string };
 export type Repository = {
   id: string; name: string; full_name: string; lang: string; description: string; default_branch: string;
-  tags?: string[]; readme_summary?: string; top_files?: string[];
+  tags?: string[]; readme_summary?: string; top_files?: string[]; bound_branches?: string[];
   required_checks: string[]; protected_paths: string[]; allow_partial_review: boolean;
   protected_ack_min_role: string; branches?: string[]; ssh_url: string; clone_command?: string;
   prs?: PRListRef[];

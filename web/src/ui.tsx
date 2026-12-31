@@ -17,6 +17,7 @@ export const ICONS: Record<string, string> = {
   comment: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4V5z"/></svg>',
   search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.2-4.2"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/></svg>',
+  branch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 4-6 3-12 5"/></svg>',
 };
 
 export function Icon({ name }: { name: string }) {
@@ -276,6 +277,7 @@ export function Modal({
   children,
   footer,
   error,
+  wide,
 }: {
   title: ReactNode;
   onClose: () => void;
@@ -283,6 +285,7 @@ export function Modal({
   children: ReactNode;
   footer?: ReactNode;
   error?: string;
+  wide?: boolean;
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -318,7 +321,7 @@ export function Modal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal" role="dialog" aria-modal="true">
+      <div className={`modal${wide ? ' modal-wide' : ''}`} role="dialog" aria-modal="true">
         {onSubmit ? (
           <form
             onSubmit={(e) => {
@@ -351,6 +354,15 @@ export function PageHead({ title, sub, actions }: { title: string; sub?: string;
 
 export function Empty({ children, small }: { children: ReactNode; small?: boolean }) {
   return <div className={`empty ${small ? 'small' : ''}`}>{children}</div>;
+}
+
+export function HelpTip({ text }: { text: string }) {
+  return (
+    <span className="help-tip" tabIndex={0} aria-label={text}>
+      <span className="help-mark" aria-hidden="true">?</span>
+      <span className="help-bubble" role="tooltip">{text}</span>
+    </span>
+  );
 }
 
 // helper for attachments / vision note

@@ -378,6 +378,7 @@ type Repository struct {
 	Tags                []string    `json:"tags,omitempty"`
 	ReadmeSummary       string      `json:"readme_summary,omitempty"`
 	TopFiles            []string    `json:"top_files,omitempty"`
+	BoundBranches       []string    `json:"bound_branches,omitempty"`
 	DefaultBranch       string      `json:"default_branch"`
 	RequiredChecks      []string    `json:"required_checks"`
 	ProtectedPaths      []string    `json:"protected_paths"`

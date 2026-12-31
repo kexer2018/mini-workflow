@@ -108,8 +108,8 @@ func (s *Store) ensureSchema() error {
 			branches TEXT NOT NULL DEFAULT '[]', ssh_url TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
 			tags TEXT NOT NULL DEFAULT '[]', readme_summary TEXT NOT NULL DEFAULT '', top_files TEXT NOT NULL DEFAULT '[]')`,
 		`CREATE TABLE IF NOT EXISTS requirement_repos(
-			requirement_id TEXT NOT NULL, repository_id TEXT NOT NULL, created_at TEXT NOT NULL,
-			PRIMARY KEY(requirement_id, repository_id))`,
+			requirement_id TEXT NOT NULL, repository_id TEXT NOT NULL, branches TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL, PRIMARY KEY(requirement_id, repository_id))`,
 		`CREATE TABLE IF NOT EXISTS repo_snapshots(
 			repo_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'missing', branch TEXT NOT NULL DEFAULT '',
 			commit_sha TEXT NOT NULL DEFAULT '', files_json TEXT NOT NULL DEFAULT '[]',
@@ -195,6 +195,9 @@ func (s *Store) ensureSchema() error {
 	if err := s.ensureColumn("repositories", "top_files", "top_files TEXT NOT NULL DEFAULT '[]'"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn("requirement_repos", "branches", "branches TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -264,9 +267,13 @@ func (s *Store) backfillSeedData() error {
 			return err
 		}
 	}
-	_, err := s.DB.Exec(`INSERT OR IGNORE INTO requirement_repos(requirement_id,repository_id,created_at)
-		SELECT 'req-1', id, ? FROM repositories
-		WHERE id IN ('repo-api','repo-web') AND EXISTS(SELECT 1 FROM requirements WHERE id='req-1')`, now)
+	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO requirement_repos(requirement_id,repository_id,branches,created_at)
+		SELECT 'req-1', id, '["main"]', ? FROM repositories
+		WHERE id IN ('repo-api','repo-web') AND EXISTS(SELECT 1 FROM requirements WHERE id='req-1')`, now); err != nil {
+		return err
+	}
+	_, err := s.DB.Exec(`UPDATE requirement_repos SET branches='["' || COALESCE((SELECT default_branch FROM repositories WHERE repositories.id=requirement_repos.repository_id),'main') || '"]'
+		WHERE branches='[]' OR branches=''`)
 	return err
 }
 
@@ -331,7 +338,7 @@ func (s *Store) seed() error {
 			return err
 		}
 	}
-	if err := exec(`INSERT INTO requirement_repos(requirement_id,repository_id,created_at) VALUES('req-1','repo-api',?),('req-1','repo-web',?)`,
+	if err := exec(`INSERT INTO requirement_repos(requirement_id,repository_id,branches,created_at) VALUES('req-1','repo-api','["main"]',?),('req-1','repo-web','["main"]',?)`,
 		t(-2*time.Hour), t(-2*time.Hour)); err != nil {
 		return err
 	}

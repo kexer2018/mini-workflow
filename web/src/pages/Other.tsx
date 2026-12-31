@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api, errorText, setCsrfToken, uidempotencyKey } from '../api';
 import type { Assistant, Notification, ProviderInfo, PullRequest, Repository, Skill, SSHKey, Task } from '../types';
-import { Badge, Empty, Icon, Modal, PageHead, fmtDateTime, getTheme, setTheme, toast, type Theme } from '../ui';
+import { Badge, Empty, HelpTip, Icon, Modal, PageHead, fmtDateTime, getTheme, setTheme, toast, type Theme } from '../ui';
 
 // ---------------- Repos ----------------
 type ReposResponse = { items: Repository[] };
@@ -26,7 +26,7 @@ export function ReposPage() {
   const repos = data?.items || [];
   return (
     <>
-      <PageHead title="代码仓库" sub="Gitea 仓库与分支镜像视图;本地 IDE 通过 SSH Key 直接 clone / push;分支列表由服务端调 Gitea ListBranches 并缓存 30-60s" />
+      <PageHead title="代码仓库" />
       {isLoading ? (
         <div className="card empty">加载仓库中...</div>
       ) : (
@@ -75,7 +75,7 @@ export function ReposPage() {
                 )}
               </div>
               <div className="repo-foot">
-                <span className="muted small">分支加载 / 创建 PR 失败会展示可重试错误态</span>
+                <span className="muted small">失败可重试<HelpTip text="分支加载或创建 PR 失败时会展示错误原因与重试入口" /></span>
                 <button type="button" className="btn small primary" onClick={() => setPrRepo(r)}>从分支创建 PR</button>
               </div>
             </div>
@@ -123,10 +123,9 @@ function CloneModal({ repo, onClose }: { repo: Repository; onClose: () => void }
       }
     >
       <div className="field">
-        <label>本地 IDE clone 命令</label>
+        <label>本地 IDE clone 命令<HelpTip text="需先在 SSH Key 页绑定公钥后再 clone" /></label>
         <div className="preview-box mono" style={{ userSelect: 'all' }}>{`git clone ${repo.ssh_url}`}</div>
       </div>
-      <div className="hint">公钥需先在 SSH Key 页绑定到你的 Gitea 账号;Gitea Web UI 不对外暴露,git 协议直连 SSH 端口 2222。</div>
     </Modal>
   );
 }
@@ -196,7 +195,7 @@ function CreatePRModal({ repo, onClose }: { repo: Repository; onClose: () => voi
       }
     >
       {loadingBranches ? (
-        <div className="empty small inline-loading"><span className="spinner small" /> 从 Gitea ListBranches 拉取分支(服务端缓存 30-60s)...</div>
+        <div className="empty small inline-loading"><span className="spinner small" /> 正在从 Gitea 拉取分支,服务端缓存 30-60s...</div>
       ) : branchesQuery.isError ? (
         <div className="warn-line">
           分支加载失败:{errorText(branchesQuery.error)}{' '}
@@ -219,15 +218,14 @@ function CreatePRModal({ repo, onClose }: { repo: Repository; onClose: () => voi
             <input value={repo.default_branch} disabled />
           </div>
           <div className="field">
-            <label>关联任务(可选)</label>
+            <label>关联任务<HelpTip text="可选,关联后 PR 会出现在对应任务下" /></label>
             <select value={taskId} onChange={(e) => setTaskId(e.target.value)}>
-              <option value="">不关联任务(手动 PR)</option>
+              <option value="">不关联任务</option>
               {tasks.map((t) => (
                 <option key={t.id} value={t.id}>{t.requirement_title || t.requirement_id} / {t.title}</option>
               ))}
             </select>
           </div>
-          <div className="hint">分支来自 Gitea ListBranches(服务端缓存 30-60s);人类本地 IDE push 分支后创建 PR,不产生 agent run,但会进入同一评审 / 门禁 / CI 流程。</div>
         </>
       )}
     </Modal>
@@ -252,7 +250,7 @@ export function AssistantsPage() {
   const canEdit = data?.can_edit !== false;
   return (
     <>
-      <PageHead title="助手与 Skill" sub="4 个内置业务账号各对应一个 bot;配置 / Skill 修改仅 admin,版本化保存,run 固定引用版本" />
+      <PageHead title="助手与 Skill" />
       {isLoading ? (
         <div className="card empty">加载助手中...</div>
       ) : (
@@ -273,7 +271,7 @@ export function AssistantsPage() {
                 {a.supports_vision ? <Badge color="blue">vision</Badge> : null}
               </div>
               <div className="asst-field">
-                <span className="lbl">工具白名单(服务端强制)</span>
+                <span className="lbl">工具白名单<HelpTip text="服务端强制,助手只能使用这些工具" /></span>
                 <div className="chips">{a.tools.map((t) => <span className="chip mono" key={t}>{t}</span>)}</div>
               </div>
               <div className="asst-field">
@@ -361,7 +359,7 @@ function AssistantConfigModal({
         body: { provider_id: providerId, model: model.trim(), supports_vision: vision, system_prompt: prompt, version: assistant.version },
         idempotencyKey: uidempotencyKey(),
       });
-      toast.success('助手配置已保存(仅 admin · 新 run 生效)');
+      toast.success('助手配置已保存,仅 admin 可修改,新 run 生效');
       await onSaved();
     } catch (err) {
       setError(errorText(err));
@@ -403,7 +401,7 @@ function AssistantConfigModal({
       <div className="field">
         <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <input type="checkbox" checked={vision} onChange={(e) => setVision(e.target.checked)} style={{ width: 'auto' }} />
-          支持 vision 图片输入(supports_vision)
+          支持 vision 图片输入<HelpTip text="开启后助手可接收图片附件(supports_vision)" />
         </label>
       </div>
       <div className="field">
@@ -411,10 +409,9 @@ function AssistantConfigModal({
         <textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
       </div>
       <div className="field">
-        <label>工具白名单(服务端强制,不在本弹窗放宽)</label>
+        <label>工具白名单</label>
         <div className="chips">{assistant.tools.map((t) => <span className="chip mono" key={t}>{t}</span>)}</div>
       </div>
-      <div className="hint">仅 admin 可修改;provider 列表来自 <code>GET /api/providers</code>(不返回 API key);保存带版本/updated_at 条件(冲突 409 需刷新)。保存后新 run 生效;同一助手对应一个 Gitea bot 账号,审计可追溯到具体助手。</div>
     </Modal>
   );
 }
@@ -507,7 +504,7 @@ function SkillModal({
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如:退款领域术语" autoFocus maxLength={80} />
       </div>
       <div className="field">
-        <label>说明(可选)</label>
+        <label>说明<HelpTip text="可选,一句话说明 Skill 用途" /></label>
         <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="一句话说明用途" />
       </div>
       <div className="field">
@@ -517,7 +514,7 @@ function SkillModal({
         </select>
       </div>
       <div className="field">
-        <label>内容(Markdown,≤32KB)</label>
+        <label>内容<HelpTip text="支持 Markdown,最多 32KB" /></label>
         <div className="att-inputs" style={{ marginBottom: 6 }}>
           <button type="button" className="btn small" onClick={() => fileRef.current?.click()}>上传 .md 文件</button>
           {fileName ? <span className="muted small">已读取:{fileName}</span> : null}
@@ -535,7 +532,6 @@ function SkillModal({
         <textarea rows={10} value={content} onChange={(e) => setContent(e.target.value)} />
         <div className="muted small">{content.length} / 32768 字符</div>
       </div>
-      <div className="hint">modality / prompt 注入:Skill 版本化保存(乐观并发 version 条件防覆盖);run 记录引用版本,可回放。仅 .md 文本(≤32KB,服务端校验 UTF-8)注入 prompt,不执行任何脚本;仅 admin 可编辑。</div>
     </Modal>
   );
 }
@@ -596,7 +592,6 @@ export function NotificationsPage() {
     <>
       <PageHead
         title="通知"
-        sub="离线的 run 失败 / 评审 blocker / CI 结果通过通知呈现;SSE 负责在线实时更新"
         actions={
           <button type="button" className="btn small" onClick={markAll} disabled={unread === 0 || busy}>
             {busy ? '处理中...' : unread ? `全部已读 (${unread})` : '全部已读'}
@@ -630,6 +625,12 @@ export function NotificationsPage() {
 // ---------------- SSH keys ----------------
 type SSHKeysResponse = { items: SSHKey[]; clone_example: string };
 
+function maskPublicKey(key: string): string {
+  const [type, blob] = key.trim().split(/\s+/);
+  if (!type || !blob) return '****';
+  return `${type} ${blob.slice(0, 6)}****`;
+}
+
 export function SshKeysPage() {
   const qc = useQueryClient();
   const [title, setTitle] = useState('');
@@ -660,7 +661,7 @@ export function SshKeysPage() {
     setError('');
     try {
       await api('/api/me/ssh-keys', { method: 'POST', body: { title: title.trim(), public_key: publicKey.trim() }, idempotencyKey: uidempotencyKey() });
-      toast.success('公钥已通过 Gitea Admin API 绑定到账号');
+      toast.success('公钥已绑定到账号');
       setTitle('');
       setPublicKey('');
       await refresh();
@@ -685,10 +686,10 @@ export function SshKeysPage() {
   const cloneExample = data?.clone_example || 'ssh://git@git.internal:2222/acme/shop-api.git';
   return (
     <>
-      <PageHead title="SSH Key" sub="本地 IDE 通过 SSH 协议 clone / push;公钥经 Gitea Admin API 绑定到你的 Gitea 账号" />
+      <PageHead title="SSH Key" />
       <div className="card">
         <div className="card-head">
-          <div><h2>已绑定的公钥</h2><p className="sub">用户不能在 Gitea 原生页面操作;这里即唯一管理入口</p></div>
+          <div><h2>已绑定的公钥</h2></div>
           <Badge color="slate">{keys.length} 个</Badge>
         </div>
         {isLoading ? (
@@ -705,7 +706,7 @@ export function SshKeysPage() {
                       {k.title} <Badge color="green">Gitea key #{k.gitea_key_id}</Badge>
                     </div>
                     <div className="mono small muted">{k.fingerprint}</div>
-                    <div className="mono small ssh-pub">{k.public_key}</div>
+                    <div className="mono small ssh-pub">{maskPublicKey(k.public_key)}</div>
                   </div>
                   <div className="ssh-side">
                     <span className="muted small">{fmtDateTime(k.created_at)}</span>
@@ -721,7 +722,7 @@ export function SshKeysPage() {
       </div>
       <div className="card section">
         <div className="card-head">
-          <div><h2>添加 SSH 公钥</h2><p className="sub">只接受 OpenSSH 公钥;工作台校验后调用 <code>POST /api/v1/admin/users/{'{username}'}/keys</code></p></div>
+          <div><h2>添加 SSH 公钥</h2></div>
         </div>
         <form
           className="ssh-form"
@@ -735,12 +736,12 @@ export function SshKeysPage() {
             <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如:kexer@macbook" maxLength={64} />
           </div>
           <div className="field">
-            <label>公钥(OpenSSH 格式)</label>
+            <label>公钥<HelpTip text="需为 OpenSSH 公钥格式,例如 ssh-ed25519 AAAA..." /></label>
             <textarea rows={4} value={publicKey} onChange={(e) => setPublicKey(e.target.value)} placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5... kexer@macbook" />
           </div>
           {error ? <div className="error-text">{error}</div> : null}
           <div className="ssh-form-foot">
-            <span className="hint">示例 clone 地址:<code className="mono">{cloneExample}</code></span>
+            <span className="hint">示例 clone 地址<HelpTip text={cloneExample} /></span>
             <button type="submit" className="btn primary" disabled={busy}>{busy ? '绑定中...' : '绑定到 Gitea 账号'}</button>
           </div>
         </form>
@@ -864,7 +865,7 @@ export function LoginPage() {
       }
       qc.clear();
       if (res.me.auth_method === 'local') toast.success('登录成功');
-      else if (res.demo_fallback) toast.info(`未连接 ${platform.label},已使用演示登录进入工作台`);
+      else if (res.demo_fallback) toast.info(`未连接 ${platform.label}，已使用离线账号进入工作台`);
       else toast.success(`${platform.label} 连接成功`);
       navigate(next, { replace: true });
     } catch (err) {
@@ -900,7 +901,7 @@ export function LoginPage() {
           </div>
           <form className="login-form" onSubmit={submit}>
             <div className="field">
-              <label>代码托管平台</label>
+              <label>代码托管平台<HelpTip text="GitHub 使用用户名与访问令牌登录;Gitea 使用自建账号密码登录" /></label>
               <div className="platform-grid" role="radiogroup" aria-label="代码托管平台">
                 {LOGIN_PLATFORMS.map((p) => (
                   <button
@@ -918,13 +919,10 @@ export function LoginPage() {
                   </button>
                 ))}
               </div>
-              <div className="login-field-hint">
-                {platform.id === 'github' ? '通过 github.com 校验用户名与访问令牌' : '通过自建 Gitea 的 /api/v1/user 校验账号密码'}
-              </div>
             </div>
             {platform.id === 'gitea' ? (
               <div className="field">
-                <label htmlFor="login-gitea-url">Gitea 实例地址</label>
+                <label htmlFor="login-gitea-url">Gitea 实例地址<HelpTip text="填写服务端可访问的 Gitea 根地址(含 http:// 或 https://),不要带 /api 或仓库路径" /></label>
                 <input
                   id="login-gitea-url"
                   value={giteaUrl}
@@ -934,9 +932,6 @@ export function LoginPage() {
                   autoComplete="url"
                   disabled={busy}
                 />
-                <div className="login-field-hint">
-                  填写服务端可访问的自建 Gitea 根地址(含 http:// 或 https://,不要带 /api 或仓库路径;Compose 内可用 http://gitea:3000);浏览器无需直接访问该地址。
-                </div>
               </div>
             ) : null}
             <div className="field">
@@ -952,7 +947,10 @@ export function LoginPage() {
               />
             </div>
             <div className="field">
-              <label htmlFor="login-password">{platform.id === 'github' ? '访问令牌 (Personal Access Token)' : '密码'}</label>
+              <label htmlFor="login-password">
+                {platform.id === 'github' ? '访问令牌' : '密码'}
+                {platform.id === 'github' ? <HelpTip text="填写具有 read:user 权限的 Personal Access Token" /> : null}
+              </label>
               <div className="password-wrap">
                 <input
                   id="login-password"
@@ -972,11 +970,6 @@ export function LoginPage() {
                   {showPassword ? '隐藏' : '显示'}
                 </button>
               </div>
-              {platform.id === 'github' ? (
-                <div className="login-field-hint">
-                  GitHub 已不支持账号密码调用 API,请填写具有 <code>read:user</code> 权限的 Personal Access Token。
-                </div>
-              ) : null}
             </div>
             {error ? (
               <div className="login-error" role="alert">
@@ -990,12 +983,6 @@ export function LoginPage() {
           <div className="login-switch">
             还没有账号?
             <Link to={`/register?next=${encodeURIComponent(next)}`}>立即注册</Link>
-          </div>
-          <div className="login-foot">
-            <div>本地账号由服务端校验密码哈希;GitHub 由服务端调用 <code>/user</code> 校验访问令牌;Gitea 由服务端调用自建实例的 <code>/api/v1/user</code> 校验;登录成功后创建 HttpOnly 会话 Cookie。</div>
-            <div className="muted">
-              本地开发未连接代码托管平台时会自动使用演示登录兜底(可用环境变量 <code>WB_ALLOW_DEV_FALLBACK=0</code> 关闭)。
-            </div>
           </div>
         </div>
       </div>
@@ -1107,8 +1094,8 @@ export function RegisterPage() {
       }
       qc.clear();
       if (res.gitea_linked) toast.success('注册成功,已在 Gitea 创建用户并自动登录');
-      else if (res.demo_fallback) toast.info('注册成功,已创建本地演示账号并自动登录');
-      else if (res.local_only) toast.info('本地账号已创建并自动登录(未配置 Gitea Admin Token,未同步创建 Gitea 用户)');
+      else if (res.demo_fallback) toast.info('注册成功，已创建本地账号并自动登录');
+      else if (res.local_only) toast.info('本地账号已创建并自动登录');
       else toast.success('注册成功,已自动登录');
       navigate(next, { replace: true });
     } catch (err) {
@@ -1144,7 +1131,7 @@ export function RegisterPage() {
           </div>
           <form className="login-form" onSubmit={submit}>
             <div className="field">
-              <label htmlFor="register-gitea-url">Gitea 网址</label>
+              <label htmlFor="register-gitea-url">Gitea 实例地址<HelpTip text="填写服务端可访问的 Gitea 根地址" /></label>
               <input
                 id="register-gitea-url"
                 value={giteaUrl}
@@ -1154,17 +1141,14 @@ export function RegisterPage() {
                 autoComplete="url"
                 disabled={busy}
               />
-              <div className="login-field-hint">
-                填写服务端可访问的 Gitea 根地址;配置了 <code>WB_GITEA_ADMIN_TOKEN</code> 时会同时在 Gitea 创建用户,否则仅创建工作台本地账号。
-              </div>
             </div>
             <div className="field">
-              <label htmlFor="register-username">用户名</label>
+              <label htmlFor="register-username">用户名<HelpTip text="3-32 位字母 / 数字 / 下划线 / 连字符" /></label>
               <input
                 id="register-username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="3-32 位字母/数字/下划线/连字符"
+                placeholder="请输入用户名"
                 autoComplete="username"
                 disabled={busy}
               />
@@ -1182,7 +1166,7 @@ export function RegisterPage() {
               />
             </div>
             <div className="field">
-              <label htmlFor="register-display-name">显示名称(可选)</label>
+              <label htmlFor="register-display-name">显示名称<HelpTip text="可选,其他成员看到的名字" /></label>
               <input
                 id="register-display-name"
                 value={displayName}
@@ -1193,14 +1177,14 @@ export function RegisterPage() {
               />
             </div>
             <div className="field">
-              <label htmlFor="register-password">密码</label>
+              <label htmlFor="register-password">密码<HelpTip text="至少 8 位" /></label>
               <div className="password-wrap">
                 <input
                   id="register-password"
                   type={showPassword ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="至少 8 位"
+                  placeholder="请输入密码"
                   autoComplete="new-password"
                   disabled={busy}
                 />
@@ -1238,12 +1222,6 @@ export function RegisterPage() {
           <div className="login-switch">
             已有账号?
             <Link to={`/login?next=${encodeURIComponent(next)}`}>返回登录</Link>
-          </div>
-          <div className="login-foot">
-            <div>本地账号密码仅保存 PBKDF2-SHA256 哈希,不保存明文;Gitea Admin Token 只在服务端环境变量中使用。</div>
-            <div className="muted">
-              若 Gitea 不可达且开启开发兜底,将创建本地演示账号;可用 <code>WB_ALLOW_DEV_FALLBACK=0</code> 关闭。
-            </div>
           </div>
         </div>
       </div>

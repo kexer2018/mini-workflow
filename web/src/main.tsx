@@ -118,7 +118,7 @@ function AppShell() {
       <div className="app-boot">
         <div className="card" style={{ maxWidth: 460, padding: 24 }}>
           <h2 style={{ marginTop: 0 }}>无法连接后端服务</h2>
-          <p className="page-sub">请确认 Go 服务已在 :8080 运行(默认 MockProvider + SQLite 本地数据)。</p>
+          <p className="page-sub">请确认后端服务已启动。</p>
           <button type="button" className="btn primary" onClick={() => summaryQuery.refetch()}>重试</button>
         </div>
       </div>
@@ -152,7 +152,7 @@ function AppShell() {
           <div className="brand-mark">W</div>
           <div>
             <div className="brand-name">Mini Workflow</div>
-            <div className="brand-sub">AI 研发工作台 · v1.0</div>
+            <div className="brand-sub">AI 研发工作台</div>
           </div>
         </Link>
         <nav className="nav">
@@ -165,16 +165,6 @@ function AppShell() {
             </Link>
           ))}
         </nav>
-        <div className="sidebar-foot">
-          <div className="demo-note">
-            <b>黄金路径</b>
-            <br />
-            拆解需求 -&gt; 编辑/绑定 -&gt; 异步建 Issue -&gt; 派发开发 -&gt; PR 评审 / 修复 / 合并。
-            <br />
-            <b>运行队列</b>看真实槽位占用与排队。
-          </div>
-          <div className="foot-note">Go API + React · MockProvider · SQLite 本地持久化</div>
-        </div>
       </aside>
       <div className="main">
         <header className="topbar">
@@ -186,9 +176,6 @@ function AppShell() {
               <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
               <span>{theme === 'dark' ? '亮色' : '暗色'}</span>
             </button>
-            {summary.provider_mode === 'mock' ? (
-              <span className="mock-pill" title="provider_mode=mock 时显示;真实部署替换为 live 或隐藏">开发模式 · MockProvider</span>
-            ) : null}
             <Link className="icon-btn" to="/notifications" title="通知">
               <Icon name="bell" />
               {summary.unread_notifications ? <span className="icon-badge">{summary.unread_notifications}</span> : null}

@@ -67,7 +67,7 @@ function Metric({
 }: {
   label: string;
   value: string;
-  sub: string;
+  sub?: string;
   ratio: number;
   tone?: 'red' | 'green' | '';
 }) {
@@ -81,7 +81,7 @@ function Metric({
       <div className="metric-bar">
         <span className={tone || ''} style={{ transform: `scaleX(${clamped.toFixed(3)})` }} />
       </div>
-      <div className="metric-sub">{sub}</div>
+      {sub ? <div className="metric-sub">{sub}</div> : null}
     </div>
   );
 }
@@ -138,7 +138,6 @@ export function RunsPage() {
     <>
       <PageHead
         title="运行队列"
-        sub="单机 Docker host 的排队与占用;资源感知调度(沙箱槽位 / per-user 配额 / provider permit / worker 容量),等待期间不消耗模型调用"
         actions={
           <>
             <Badge color={queued.length ? 'amber' : 'slate'}>排队中 {queued.length}</Badge>
@@ -152,7 +151,6 @@ export function RunsPage() {
           <div className="card-head">
             <div>
               <h2>目标服务器 · {host.name}</h2>
-              <p className="sub">单机 Docker 部署(host_id={host.host_id});worker 独占 docker.sock,沙箱并发由槽位上限约束</p>
             </div>
             <div className="head-actions">
               <Badge color="slate">单机部署</Badge>
@@ -165,33 +163,29 @@ export function RunsPage() {
             <Metric
               label="沙箱槽位"
               value={`${slotsUsed} / ${capMax}`}
-              sub={`物理槽 ${cap?.physical_slots ?? 1} × overcommit ${cap?.overcommit ?? 2};needsSandbox(kind) 才占槽位`}
               ratio={slotsUsed / Math.max(1, capMax)}
               tone={slotsUsed >= capMax ? 'red' : 'green'}
             />
             <Metric
-              label="CPU(含超卖)"
+              label="CPU"
               value={`${cpuUsed.toFixed(1)} / ${cpuMax} 核`}
-              sub={`宿主 ${cap?.cpu_cores ?? 0} 核,预留 ${cap?.cpu_reserve ?? 0} 核;每容器 cpu_quota ${cap?.cpu_quota ?? 1}`}
               ratio={cpuUsed / Math.max(1, cpuMax)}
             />
             <Metric
-              label="内存(含超卖)"
+              label="内存"
               value={`${memUsed.toFixed(1)} / ${memMax} GiB`}
-              sub={`宿主 ${cap?.mem_gb ?? 0} GiB,预留 ${cap?.mem_reserve_gb ?? 0} GiB;每容器 ${cap?.mem_per_sandbox_gb ?? 2} GiB`}
               ratio={memUsed / Math.max(1, memMax)}
             />
             <Metric
               label="模型并发"
               value={`${providerUsed} / ${providerMax}`}
-              sub="provider permit 在 claim 前获取、run 终态释放;覆盖全部 run"
               ratio={providerUsed / Math.max(1, providerMax)}
             />
           </div>
           <div className="host-facts">
-            <span>并发上限公式 floor(min((CPU-2)/1, (Mem-6)/2)) × {cap?.overcommit ?? 2} = <b>{capMax}</b></span>
-            <span>每用户同时 running 上限 {cap?.per_user_limit ?? 3}(queued 不计入;全局队列上限 200)</span>
-            <span>工作区卷 {usage?.workspace_disk_used_gb?.toFixed(1) ?? '0'} / {usage?.workspace_disk_total_gb ?? 100} GiB(每 run 软上限 4 GiB)</span>
+            <span>并发上限 <b>{capMax}</b></span>
+            <span>每用户并发上限 {cap?.per_user_limit ?? 3}</span>
+            <span>工作区卷 {usage?.workspace_disk_used_gb?.toFixed(1) ?? '0'} / {usage?.workspace_disk_total_gb ?? 100} GiB</span>
             <span>镜像 <code className="mono">{host.sandbox.image}</code></span>
             {host.providers?.map((p) => (
               <span key={p.id}>provider {p.name}: {p.inflight}/{p.max_concurrency}</span>
@@ -206,7 +200,6 @@ export function RunsPage() {
         <div className="card-head">
           <div>
             <h2>排队中</h2>
-            <p className="sub">FIFO + requester 轮转公平;位置由调度查询实时计算、不入库;排队超时 30m 自动失败并写评论</p>
           </div>
           <Badge color={queued.length ? 'amber' : 'slate'}>排队中 {queued.length}</Badge>
         </div>
@@ -265,7 +258,6 @@ export function RunsPage() {
         <div className="card-head">
           <div>
             <h2>运行中</h2>
-            <p className="sub">worker 进程 goroutine-per-run;阶段 prepare -&gt; execute -&gt; publish -&gt; finalize,独立心跳 15s / 续租 30s</p>
           </div>
           <Badge color={running.length ? 'blue' : 'slate'}>运行中 {running.length}</Badge>
         </div>
@@ -318,7 +310,6 @@ export function RunsPage() {
         <div className="card-head">
           <div>
             <h2>最近结束</h2>
-            <p className="sub">终态后释放槽位并自动 promote 下一个排队 run;仅展示最近 8 条</p>
           </div>
           <Badge color="slate">最近结束 {terminal.length}</Badge>
         </div>
@@ -395,14 +386,14 @@ export function RunDetailPage() {
         <div className="card-head">
           <div>
             <h2>Run {run.id}</h2>
-            <p className="sub">{run.assistant.name} · {RUN_KIND_LABEL[run.kind] || run.kind}{run.mode === 'fix_findings' ? ' · fix_findings' : ''} · requester {run.requester}</p>
+            <p className="sub">{run.assistant.name} · {RUN_KIND_LABEL[run.kind] || run.kind} · {run.requester}</p>
           </div>
           <div className="head-actions">
             {runStatusBadge(run.status)}
             {run.can_cancel ? <button type="button" className="btn small danger-ghost" onClick={cancel}>取消 run</button> : null}
           </div>
         </div>
-        {run.error ? <div className="banner amber">{run.error}{run.retryable ? ' · retryable' : ''}{run.failed_phase ? ` · failed_phase=${run.failed_phase}` : ''}</div> : null}
+        {run.error ? <div className="banner amber">{run.error}</div> : null}
         <div className="host-facts">
           <span>目标 <RunSubjectLink run={run} /></span>
           <span>阶段 <b>{RUN_PHASE_LABEL[run.phase] || run.phase}</b></span>

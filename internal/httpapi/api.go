@@ -82,6 +82,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/requirements", s.handleListRequirements)
 	s.mux.HandleFunc("POST /api/requirements", s.handleCreateRequirement)
 	s.mux.HandleFunc("GET /api/requirements/{id}", s.handleGetRequirement)
+	s.mux.HandleFunc("PATCH /api/requirements/{id}", s.handleUpdateRequirement)
+	s.mux.HandleFunc("DELETE /api/requirements/{id}", s.handleDeleteRequirement)
 	s.mux.HandleFunc("POST /api/requirements/{id}/tasks", s.handleCreateTask)
 	s.mux.HandleFunc("POST /api/requirements/{id}/bindings", s.handleConfirmBindings)
 	s.mux.HandleFunc("GET /api/attachments/{id}/content", s.handleGetAttachmentContent)
@@ -260,6 +262,93 @@ func (s *Server) handleGetRequirement(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, d)
 }
 
+func parseMultipartRepoBindings(r *http.Request) ([]service.RepoBindingInput, error) {
+	raw := strings.TrimSpace(r.FormValue("repo_bindings"))
+	if raw == "" {
+		return nil, nil
+	}
+	var bindings []service.RepoBindingInput
+	if err := json.Unmarshal([]byte(raw), &bindings); err != nil {
+		return nil, &service.APIError{Status: 400, Code: "INVALID_FORM", Message: "repo_bindings 格式不正确"}
+	}
+	return bindings, nil
+}
+
+func parseMultipartFiles(r *http.Request) []service.UploadFile {
+	var files []service.UploadFile
+	if r.MultipartForm == nil {
+		return files
+	}
+	addUpload := func(fh *multipart.FileHeader) {
+		mimeType := fh.Header.Get("Content-Type")
+		if mimeType == "" {
+			mimeType = mime.TypeByExtension(filepath.Ext(fh.Filename))
+		}
+		var content []byte
+		if f, err := fh.Open(); err == nil {
+			content, _ = io.ReadAll(io.LimitReader(f, 20<<20+1))
+			_ = f.Close()
+		}
+		files = append(files, service.UploadFile{Filename: filepath.Base(fh.Filename), Size: fh.Size, MimeType: mimeType, Content: content})
+	}
+	for _, fh := range r.MultipartForm.File["files"] {
+		addUpload(fh)
+	}
+	for _, fh := range r.MultipartForm.File["attachments"] {
+		addUpload(fh)
+	}
+	return files
+}
+
+func (s *Server) handleUpdateRequirement(w http.ResponseWriter, r *http.Request) {
+	var p service.RequirementPatch
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		if err := r.ParseMultipartForm(64 << 20); err != nil {
+			writeError(w, &service.APIError{Status: 400, Code: "INVALID_FORM", Message: "无法解析上传内容"})
+			return
+		}
+		title := r.FormValue("title")
+		body := r.FormValue("body_md")
+		if body == "" {
+			body = r.FormValue("body")
+		}
+		p.Title = &title
+		p.BodyMD = &body
+		bindings, err := parseMultipartRepoBindings(r)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if bindings != nil {
+			p.RepoBindings = &bindings
+		}
+		if raw := strings.TrimSpace(r.FormValue("remove_attachment_ids")); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &p.RemoveAttachmentIDs); err != nil {
+				writeError(w, &service.APIError{Status: 400, Code: "INVALID_FORM", Message: "remove_attachment_ids 格式不正确"})
+				return
+			}
+		}
+		p.Files = parseMultipartFiles(r)
+	} else if err := decodeJSON(r, &p); err != nil {
+		writeError(w, err)
+		return
+	}
+	d, err := s.svc.UpdateRequirement(r.PathValue("id"), p)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, 200, d)
+}
+
+func (s *Server) handleDeleteRequirement(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.DeleteRequirement(r.PathValue("id")); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request) {
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(strings.ToLower(ct), "multipart/form-data") {
@@ -272,38 +361,13 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		if body == "" {
 			body = r.FormValue("body")
 		}
-		var repoIDs []string
-		if r.MultipartForm != nil {
-			for _, v := range r.MultipartForm.Value["repo_ids"] {
-				for _, rid := range strings.Split(v, ",") {
-					if rid = strings.TrimSpace(rid); rid != "" {
-						repoIDs = append(repoIDs, rid)
-					}
-				}
-			}
+		repoBindings, err := parseMultipartRepoBindings(r)
+		if err != nil {
+			writeError(w, err)
+			return
 		}
-		var files []service.UploadFile
-		if r.MultipartForm != nil {
-			addUpload := func(fh *multipart.FileHeader) {
-				mimeType := fh.Header.Get("Content-Type")
-				if mimeType == "" {
-					mimeType = mime.TypeByExtension(filepath.Ext(fh.Filename))
-				}
-				var content []byte
-				if f, err := fh.Open(); err == nil {
-					content, _ = io.ReadAll(io.LimitReader(f, 20<<20+1))
-					_ = f.Close()
-				}
-				files = append(files, service.UploadFile{Filename: filepath.Base(fh.Filename), Size: fh.Size, MimeType: mimeType, Content: content})
-			}
-			for _, fh := range r.MultipartForm.File["files"] {
-				addUpload(fh)
-			}
-			for _, fh := range r.MultipartForm.File["attachments"] {
-				addUpload(fh)
-			}
-		}
-		d, err := s.svc.CreateRequirement(title, body, repoIDs, files)
+		files := parseMultipartFiles(r)
+		d, err := s.svc.CreateRequirement(title, body, repoBindings, files)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -312,11 +376,11 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in struct {
-		Title   string               `json:"title"`
-		BodyMD  string               `json:"body_md"`
-		Body    string               `json:"body"`
-		RepoIDs []string             `json:"repo_ids"`
-		Files   []service.UploadFile `json:"files"`
+		Title        string                     `json:"title"`
+		BodyMD       string                     `json:"body_md"`
+		Body         string                     `json:"body"`
+		RepoBindings []service.RepoBindingInput `json:"repo_bindings"`
+		Files        []service.UploadFile       `json:"files"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, err)
@@ -326,7 +390,7 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 	if body == "" {
 		body = in.Body
 	}
-	d, err := s.svc.CreateRequirement(in.Title, body, in.RepoIDs, in.Files)
+	d, err := s.svc.CreateRequirement(in.Title, body, in.RepoBindings, in.Files)
 	if err != nil {
 		writeError(w, err)
 		return
