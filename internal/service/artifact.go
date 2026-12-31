@@ -38,11 +38,19 @@ func protectedHits(files []model.DiffFile, patterns []string) []string {
 }
 
 type decomposeDraft struct {
-	Title   string  `json:"title"`
-	Summary string  `json:"summary"`
-	RepoID  string  `json:"repo_id"`
-	Score   float64 `json:"score"`
-	Reason  string  `json:"reason"`
+	Title              string        `json:"title"`
+	Summary            string        `json:"summary"`
+	BodyMD             string        `json:"body_md,omitempty"`
+	RepoID             string        `json:"repo_id"`
+	Score              float64       `json:"score"`
+	Reason             string        `json:"reason"`
+	ScopeIn            []string      `json:"scope_in,omitempty"`
+	ScopeOut           []string      `json:"scope_out,omitempty"`
+	Evidence           []string      `json:"evidence,omitempty"`
+	AcceptanceCriteria []decomposeAC `json:"acceptance_criteria,omitempty"`
+	Verification       []string      `json:"verification,omitempty"`
+	DependsOn          []string      `json:"depends_on,omitempty"`
+	Risk               string        `json:"risk,omitempty"`
 }
 
 var requirementStopBigrams = map[string]bool{

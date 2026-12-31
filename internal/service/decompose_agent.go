@@ -1,0 +1,671 @@
+package service
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode"
+
+	"mini-workflow/internal/model"
+)
+
+const (
+	dshProviderKeyEnv   = "WB_DSH_PROVIDER_KEY"
+	dshMaxArchiveBytes  = 50 << 20
+	dshMaxExtractBytes  = 100 << 20
+	dshMaxArchiveEntries = 10000
+	dshMaxRepos         = 8
+	dshMaxTasks         = 10
+)
+
+type decomposeAC struct {
+	ID     string `json:"id,omitempty"`
+	Text   string `json:"text"`
+	Verify string `json:"verify,omitempty"`
+}
+
+type decomposeACList []decomposeAC
+
+func (l *decomposeACList) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || string(b) == "null" {
+		*l = nil
+		return nil
+	}
+	var raw []json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	out := make(decomposeACList, 0, len(raw))
+	for _, item := range raw {
+		item = bytes.TrimSpace(item)
+		if len(item) == 0 {
+			continue
+		}
+		if item[0] == '"' {
+			var s string
+			if err := json.Unmarshal(item, &s); err != nil {
+				return err
+			}
+			out = append(out, decomposeAC{Text: s})
+			continue
+		}
+		var ac decomposeAC
+		if err := json.Unmarshal(item, &ac); err != nil {
+			return err
+		}
+		out = append(out, ac)
+	}
+	*l = out
+	return nil
+}
+
+type dshDecomposeTask struct {
+	Title              string          `json:"title"`
+	Summary            string          `json:"summary"`
+	Goal               string          `json:"goal"`
+	RepoID             string          `json:"repo_id"`
+	ScopeIn            []string        `json:"scope_in"`
+	ScopeOut           []string        `json:"scope_out"`
+	Evidence           []string        `json:"evidence"`
+	AcceptanceCriteria decomposeACList `json:"acceptance_criteria"`
+	Verification       []string        `json:"verification"`
+	DependsOn          []string        `json:"depends_on"`
+	Risk               string          `json:"risk"`
+	Reason             string          `json:"reason"`
+}
+
+const dshDecomposeRules = `你正在执行只读需求拆解。工作区里是需求关联仓库的完整代码快照（每个仓库一个目录），你只能读取和搜索文件，不能修改文件、执行命令或询问用户。
+必须先阅读各仓库的 README、目录结构、入口/路由/模型、已有测试，再决定如何拆解；不要只看目录名猜测。
+拆解规则：
+- 一个任务 = 一个仓库 + 一个可独立评审合并的变更 + 一个可验证结果；跨仓库必须拆成多个任务。
+- 不按“改 model / 改接口 / 写测试”这种技术层拆，一个行为的实现和测试放在同一任务里。
+- 优先 3-8 个任务，最多 10 个；任务过大（预计超过 3 个核心文件或 300 行改动）应继续拆分，过小的机械步骤应合并。
+- 每个任务必须给出至少 1 条可验证的验收标准，以及至少 1 个真实存在的工作区相对路径作为 evidence。
+- 不要输出无法从代码中确认的结论；不确定的内容写入 risk。
+- 最终回复只输出一个 JSON 对象，不要输出 Markdown 代码围栏或解释文字。格式：
+{"tasks":[{"title":"任务标题","goal":"目标说明","summary":"一句话摘要","repo_id":"仓库 repo_id","scope_in":["范围内"],"scope_out":["不包含"],"evidence":["相对仓库根目录的真实路径"],"acceptance_criteria":[{"id":"AC1","text":"可观察行为","verify":"验证命令或人工检查步骤"}],"verification":["验证方式"],"depends_on":["依赖的任务标题"],"risk":"风险或待确认项","reason":"为什么这样拆分"}]}`
+
+func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, reqBody string, repos []model.Repository) ([]decomposeDraft, map[string]any, error) {
+	if len(repos) == 0 {
+		return nil, nil, fmt.Errorf("需求没有可用于拆解的仓库")
+	}
+	if len(repos) > dshMaxRepos {
+		return nil, nil, fmt.Errorf("关联仓库超过 %d 个，无法一次读取全部仓库上下文", dshMaxRepos)
+	}
+	llm, err := s.newLLMClient(asst)
+	if err != nil {
+		return nil, nil, err
+	}
+	root, err := os.MkdirTemp("", "mini-workflow-dsh-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("创建临时工作区失败: %w", err)
+	}
+	defer os.RemoveAll(root)
+	workspace := filepath.Join(root, "workspace")
+	dshHome := filepath.Join(root, "home")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		return nil, nil, err
+	}
+	if err := os.MkdirAll(dshHome, 0o700); err != nil {
+		return nil, nil, err
+	}
+
+	repoDirs, err := s.prepareDecomposeWorkspace(workspace, repos, run.Requester)
+	if err != nil {
+		return nil, nil, fmt.Errorf("准备只读仓库上下文失败: %w", err)
+	}
+	patchPath := filepath.Join(root, "dsh-patch.yml")
+	systemPrompt := buildDSHDecomposeSystemPrompt(s.assistantSystemPrompt(asst, "decompose"))
+	if err := os.WriteFile(patchPath, []byte(buildDSHPatch(llm.kind, llm.baseURL, llm.model, systemPrompt)), 0o600); err != nil {
+		return nil, nil, fmt.Errorf("写入 dsh 配置失败: %w", err)
+	}
+	prompt := buildDSHDecomposePrompt(reqTitle, reqBody, repos, repoDirs)
+
+	timeout := s.Config.DSHTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case <-ticker.C:
+				if s.isCancelRequested(run.ID) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	req := dshRunRequest{
+		Bin:            s.Config.DSHBin,
+		PatchPath:      patchPath,
+		Workspace:      workspace,
+		DSHHome:        dshHome,
+		Prompt:         prompt,
+		PermissionMode: "wb-readonly",
+		APIKeyEnv:      dshProviderKeyEnv,
+		APIKey:         llm.apiKey,
+		Timeout:        timeout,
+	}
+	res, err := runDSH(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	drafts, verr := parseDSHDecomposeResult(res.FinalText, repos, workspace, repoDirs)
+	repairAttempts := 0
+	if verr != nil {
+		repairAttempts = 1
+		req.SessionID = res.SessionID
+		req.Prompt = "上一次回复未通过任务契约校验：" + verr.Error() + "\n请基于同一工作区重新检查相关文件，只输出修正后的完整 JSON 对象（不要 Markdown 围栏）。"
+		res, err = runDSH(ctx, req)
+		if err != nil {
+			return nil, nil, fmt.Errorf("任务契约修复重试失败: %v", err)
+		}
+		drafts, verr = parseDSHDecomposeResult(res.FinalText, repos, workspace, repoDirs)
+		if verr != nil {
+			return nil, nil, fmt.Errorf("拆解结果未通过校验: %w", verr)
+		}
+	}
+
+	meta := map[string]any{
+		"engine":          "dsh",
+		"session_id":      res.SessionID,
+		"duration_ms":     res.Duration.Milliseconds(),
+		"tool_call_count": len(res.ToolCalls),
+		"tools":           uniqueToolNames(res.ToolCalls),
+		"repair_attempts": repairAttempts,
+		"task_count":      len(drafts),
+	}
+	return drafts, meta, nil
+}
+
+func uniqueToolNames(calls []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, c := range calls {
+		if c != "" && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+			if len(out) >= 12 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func buildDSHDecomposeSystemPrompt(base string) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return dshDecomposeRules
+	}
+	return base + "\n\n" + dshDecomposeRules
+}
+
+func buildDSHDecomposePrompt(reqTitle, reqBody string, repos []model.Repository, repoDirs map[string]string) string {
+	var b strings.Builder
+	b.WriteString("需求标题: " + strings.TrimSpace(reqTitle) + "\n\n")
+	b.WriteString("需求正文:\n" + truncateRunes(strings.TrimSpace(reqBody), 8000) + "\n\n")
+	b.WriteString("工作区仓库（已解压为只读快照，evidence 使用相对各仓库根目录的路径）:\n")
+	for _, r := range repos {
+		branch := r.DefaultBranch
+		if len(r.BoundBranches) > 0 && r.BoundBranches[0] != "" {
+			branch = r.BoundBranches[0]
+		}
+		fmt.Fprintf(&b, "- repo_id=%s name=%s full_name=%s branch=%s dir=%s\n", r.ID, r.Name, r.FullName, branch, repoDirs[r.ID])
+	}
+	b.WriteString("\n请先检查仓库结构、README、相关源码与测试，再输出符合契约的 JSON。")
+	return b.String()
+}
+
+func repoWorkspaceDir(repo model.Repository, used map[string]bool) string {
+	name := repo.Name
+	if strings.TrimSpace(name) == "" {
+		name = repo.FullName
+	}
+	name = strings.ToLower(strings.ReplaceAll(name, "/", "-"))
+	var b strings.Builder
+	for _, r := range name {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	dir := strings.Trim(b.String(), "-.")
+	if dir == "" {
+		dir = "repo"
+	}
+	if used[dir] {
+		for i := 2; ; i++ {
+			cand := fmt.Sprintf("%s-%d", dir, i)
+			if !used[cand] {
+				dir = cand
+				break
+			}
+		}
+	}
+	used[dir] = true
+	return dir
+}
+
+func (s *Service) prepareDecomposeWorkspace(workspace string, repos []model.Repository, requester string) (map[string]string, error) {
+	dirs := map[string]string{}
+	used := map[string]bool{}
+	for _, repo := range repos {
+		owner, name, err := splitRepoFullName(repo.FullName)
+		if err != nil {
+			return nil, err
+		}
+		branch := repo.DefaultBranch
+		if len(repo.BoundBranches) > 0 && repo.BoundBranches[0] != "" {
+			branch = repo.BoundBranches[0]
+		}
+		if strings.TrimSpace(branch) == "" {
+			branch = "main"
+		}
+		c, err := s.giteaForRepo(requester, repo)
+		if err != nil {
+			return nil, err
+		}
+		archive, err := c.downloadArchive(owner, name, branch, dshMaxArchiveBytes)
+		if err != nil {
+			return nil, fmt.Errorf("下载仓库 %s(%s)归档失败: %w", repo.FullName, branch, err)
+		}
+		dirName := repoWorkspaceDir(repo, used)
+		dest := filepath.Join(workspace, dirName)
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			return nil, err
+		}
+		if err := extractTarGz(archive, dest, dshMaxExtractBytes); err != nil {
+			return nil, fmt.Errorf("解压仓库 %s 失败: %w", repo.FullName, err)
+		}
+		dirs[repo.ID] = dirName
+	}
+	return dirs, nil
+}
+
+func extractTarGz(data []byte, dest string, maxTotal int64) error {
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("不是有效的 tar.gz 归档: %w", err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	var total int64
+	entries := 0
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("读取归档失败: %w", err)
+		}
+		entries++
+		if entries > dshMaxArchiveEntries {
+			return fmt.Errorf("归档文件数量超过上限")
+		}
+		raw := strings.ReplaceAll(hdr.Name, "\\", "/")
+		clean := path.Clean("/" + raw)
+		if clean == "/" || clean == "." {
+			continue
+		}
+		rel := strings.TrimPrefix(clean, "/")
+		target := filepath.Join(dest, filepath.FromSlash(rel))
+		if !pathInside(dest, target) {
+			return fmt.Errorf("归档包含非法路径: %s", hdr.Name)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+			if err != nil {
+				return err
+			}
+			remain := maxTotal - total
+			if remain < 0 {
+				remain = 0
+			}
+			n, copyErr := io.Copy(f, io.LimitReader(tr, remain+1))
+			closeErr := f.Close()
+			total += n
+			if total > maxTotal {
+				return fmt.Errorf("仓库解压后超过大小上限(%d MB)", maxTotal>>20)
+			}
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		default:
+			// Symlinks and special files are intentionally skipped: read-only
+			// analysis only needs regular files, and skipping avoids escapes.
+		}
+	}
+	return flattenSingleTopDir(dest)
+}
+
+func pathInside(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func flattenSingleTopDir(dest string) error {
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 1 || !entries[0].IsDir() {
+		return nil
+	}
+	top := filepath.Join(dest, entries[0].Name())
+	children, err := os.ReadDir(top)
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		if err := os.Rename(filepath.Join(top, child.Name()), filepath.Join(dest, child.Name())); err != nil {
+			return err
+		}
+	}
+	return os.Remove(top)
+}
+
+func buildDSHPatch(kind, baseURL, modelName, systemPrompt string) string {
+	api := "openai-completions"
+	if strings.EqualFold(strings.TrimSpace(kind), "anthropic") {
+		api = "anthropic-messages"
+	}
+	q := func(v string) string {
+		raw, _ := json.Marshal(v)
+		return string(raw)
+	}
+	var b strings.Builder
+	b.WriteString("- insert:\n")
+	b.WriteString("    - id: wb-llm\n")
+	b.WriteString("      name: '@deepseek-ai/dsh-llm-pi-ai/provider'\n")
+	b.WriteString("      config:\n")
+	b.WriteString("        provider: wb-gateway\n")
+	b.WriteString("        displayName: Mini Workflow\n")
+	fmt.Fprintf(&b, "        apiKeyEnv: %s\n", dshProviderKeyEnv)
+	fmt.Fprintf(&b, "        api: %s\n", api)
+	fmt.Fprintf(&b, "        baseURL: %s\n", q(baseURL))
+	b.WriteString("        models:\n")
+	fmt.Fprintf(&b, "          - id: %s\n", q(modelName))
+	b.WriteString("- id: agent-default-model\n")
+	b.WriteString("  config:\n")
+	b.WriteString("    provider: wb-gateway\n")
+	fmt.Fprintf(&b, "    model: %s\n", q(modelName))
+	b.WriteString("- id: permission\n")
+	b.WriteString("  config:\n")
+	b.WriteString("    presets:\n")
+	b.WriteString("      wb-readonly:\n")
+	b.WriteString("        sandbox: read-only\n")
+	b.WriteString("        approval: never\n")
+	b.WriteString("    defaultPreset: wb-readonly\n")
+	b.WriteString("- id: system-prompt\n")
+	b.WriteString("  config:\n")
+	fmt.Fprintf(&b, "    personaPrefix: %s\n", q(systemPrompt))
+	b.WriteString("- id: tool-registry-native\n")
+	b.WriteString("  disabled: false\n")
+	b.WriteString("- id: tool-registry-ptc\n")
+	b.WriteString("  disabled: true\n")
+	for _, id := range []string{"tool-bash", "tool-pwsh", "tool-web", "tool-jobs", "tool-subagent", "tool-subagent-fork", "tool-agent-team"} {
+		fmt.Fprintf(&b, "- id: %s\n  disabled: true\n", id)
+	}
+	return b.String()
+}
+
+func parseDSHDecomposeResult(text string, repos []model.Repository, workspace string, repoDirs map[string]string) ([]decomposeDraft, error) {
+	var parsed struct {
+		Tasks []dshDecomposeTask `json:"tasks"`
+	}
+	raw := extractJSON(text)
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, fmt.Errorf("模型返回的任务拆解不是合法 JSON: %w", err)
+	}
+	if len(parsed.Tasks) == 0 {
+		return nil, fmt.Errorf("没有返回任何任务")
+	}
+	if len(parsed.Tasks) > dshMaxTasks {
+		return nil, fmt.Errorf("任务数量超过上限 %d", dshMaxTasks)
+	}
+	aliases := map[string]model.Repository{}
+	for _, r := range repos {
+		aliases[strings.ToLower(r.ID)] = r
+		aliases[strings.ToLower(r.Name)] = r
+		aliases[strings.ToLower(r.FullName)] = r
+	}
+	out := make([]decomposeDraft, 0, len(parsed.Tasks))
+	for i, t := range parsed.Tasks {
+		title := strings.TrimSpace(t.Title)
+		if title == "" {
+			return nil, fmt.Errorf("第 %d 个任务缺少 title", i+1)
+		}
+		if len([]rune(title)) > 120 {
+			title = string([]rune(title)[:120])
+		}
+		goal := strings.TrimSpace(t.Goal)
+		summary := strings.TrimSpace(t.Summary)
+		if goal == "" {
+			goal = summary
+		}
+		if summary == "" {
+			summary = goal
+		}
+		if goal == "" {
+			return nil, fmt.Errorf("任务「%s」缺少目标说明", title)
+		}
+		repoID := strings.TrimSpace(t.RepoID)
+		repo, ok := aliases[strings.ToLower(repoID)]
+		if !ok {
+			return nil, fmt.Errorf("任务「%s」引用了不存在的仓库 repo_id=%q", title, repoID)
+		}
+		dir := repoDirs[repo.ID]
+		if dir == "" {
+			return nil, fmt.Errorf("仓库 %s 不在本次只读工作区中", repo.FullName)
+		}
+		evidence, err := normalizeEvidence(t.Evidence, workspace, dir)
+		if err != nil {
+			return nil, fmt.Errorf("任务「%s」%w", title, err)
+		}
+		if len(evidence) == 0 {
+			return nil, fmt.Errorf("任务「%s」缺少 evidence", title)
+		}
+		acs := make([]decomposeAC, 0, len(t.AcceptanceCriteria))
+		for j, ac := range t.AcceptanceCriteria {
+			textAC := strings.TrimSpace(ac.Text)
+			if textAC == "" {
+				continue
+			}
+			verify := strings.TrimSpace(ac.Verify)
+			if verify == "" {
+				verify = "人工验证"
+			}
+			id := strings.TrimSpace(ac.ID)
+			if id == "" {
+				id = fmt.Sprintf("AC%d", j+1)
+			}
+			acs = append(acs, decomposeAC{ID: id, Text: textAC, Verify: verify})
+			if len(acs) >= 8 {
+				break
+			}
+		}
+		if len(acs) == 0 {
+			return nil, fmt.Errorf("任务「%s」至少需要 1 条 acceptance_criteria", title)
+		}
+		verifyList := cleanList(t.Verification)
+		if len(verifyList) == 0 {
+			for _, ac := range acs {
+				verifyList = append(verifyList, ac.Verify)
+			}
+		}
+		scopeIn := cleanList(t.ScopeIn)
+		scopeOut := cleanList(t.ScopeOut)
+		dependsOn := cleanList(t.DependsOn)
+		risk := strings.TrimSpace(t.Risk)
+		reason := strings.TrimSpace(t.Reason)
+		if reason == "" {
+			reason = "基于仓库上下文分析"
+		}
+		bodyMD := buildDecomposeBodyMD(goal, scopeIn, scopeOut, evidence, acs, verifyList, dependsOn, risk)
+		if len([]rune(summary)) > 500 {
+			summary = string([]rune(summary)[:500])
+		}
+		out = append(out, decomposeDraft{
+			Title:              title,
+			Summary:            summary,
+			BodyMD:             bodyMD,
+			RepoID:             repo.ID,
+			Score:              0.85,
+			Reason:             reason,
+			ScopeIn:            scopeIn,
+			ScopeOut:           scopeOut,
+			Evidence:           evidence,
+			AcceptanceCriteria: acs,
+			Verification:       verifyList,
+			DependsOn:          dependsOn,
+			Risk:               risk,
+		})
+	}
+	return out, nil
+}
+
+func cleanList(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func normalizeEvidence(in []string, workspace, dir string) ([]string, error) {
+	root := filepath.Join(workspace, dir)
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, ev := range in {
+		ev = strings.TrimSpace(strings.ReplaceAll(ev, "\\", "/"))
+		ev = strings.TrimPrefix(ev, "./")
+		if ev == "" {
+			continue
+		}
+		if i := strings.LastIndex(ev, ":"); i > 0 && isDigits(ev[i+1:]) {
+			ev = ev[:i]
+		}
+		if strings.HasPrefix(ev, dir+"/") {
+			ev = strings.TrimPrefix(ev, dir+"/")
+		}
+		if strings.HasPrefix(ev, "/") {
+			return nil, fmt.Errorf("包含非法 evidence 路径: %s", ev)
+		}
+		for _, seg := range strings.Split(ev, "/") {
+			if seg == ".." {
+				return nil, fmt.Errorf("包含非法 evidence 路径: %s", ev)
+			}
+		}
+		target := filepath.Join(root, filepath.FromSlash(ev))
+		if !pathInside(root, target) {
+			return nil, fmt.Errorf("evidence 路径越界: %s", ev)
+		}
+		info, err := os.Stat(target)
+		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
+			return nil, fmt.Errorf("evidence 文件不存在: %s", ev)
+		}
+		if !seen[ev] {
+			seen[ev] = true
+			out = append(out, ev)
+		}
+	}
+	return out, nil
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func buildDecomposeBodyMD(goal string, scopeIn, scopeOut, evidence []string, acs []decomposeAC, verification, dependsOn []string, risk string) string {
+	var b strings.Builder
+	b.WriteString("## 目标\n" + goal + "\n")
+	if len(scopeIn) > 0 || len(scopeOut) > 0 {
+		b.WriteString("\n## 范围\n")
+		if len(scopeIn) > 0 {
+			b.WriteString("- 包含：\n")
+			for _, s := range scopeIn {
+				b.WriteString("  - " + s + "\n")
+			}
+		}
+		if len(scopeOut) > 0 {
+			b.WriteString("- 不包含：\n")
+			for _, s := range scopeOut {
+				b.WriteString("  - " + s + "\n")
+			}
+		}
+	}
+	if len(evidence) > 0 {
+		b.WriteString("\n## 证据\n")
+		for _, e := range evidence {
+			b.WriteString("- `" + e + "`\n")
+		}
+	}
+	b.WriteString("\n## 验收标准\n")
+	for _, ac := range acs {
+		fmt.Fprintf(&b, "- [ ] %s: %s（验证：%s）\n", ac.ID, ac.Text, ac.Verify)
+	}
+	if len(verification) > 0 {
+		b.WriteString("\n## 验证\n")
+		for _, v := range verification {
+			b.WriteString("- " + v + "\n")
+		}
+	}
+	if len(dependsOn) > 0 {
+		b.WriteString("\n## 依赖\n")
+		for _, d := range dependsOn {
+			b.WriteString("- " + d + "\n")
+		}
+	}
+	if risk != "" {
+		b.WriteString("\n## 风险\n" + risk + "\n")
+	}
+	return strings.TrimSpace(b.String())
+}

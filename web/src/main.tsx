@@ -42,12 +42,12 @@ function crumbFor(pathname: string): string {
   if (pathname === '/requirements') return '需求';
   if (pathname.startsWith('/requirements/')) return '需求 / 需求详情';
   if (pathname.startsWith('/tasks/')) return '任务';
-  if (pathname === '/pulls') return 'Pull Requests';
-  if (pathname.startsWith('/pulls/')) return 'Pull Requests / PR 详情';
+  if (pathname === '/pulls') return '代码评审';
+  if (pathname.startsWith('/pulls/')) return '代码评审 / PR 详情';
   if (pathname === '/runs') return '运行队列';
   if (pathname.startsWith('/runs/')) return '运行队列 / Run 详情';
-  if (pathname === '/repos') return '代码仓库';
-  if (pathname === '/assistants') return '助手与 Skill';
+  if (pathname === '/repos') return '仓库列表';
+  if (pathname === '/assistants') return '助手设置';
   if (pathname === '/notifications') return '通知';
   if (pathname.startsWith('/settings/ssh-keys') || pathname === '/ssh-keys') return 'SSH Key';
   return '工作台';
@@ -58,6 +58,17 @@ function AppShell() {
   const qc = useQueryClient();
   const [theme, setThemeState] = useState<Theme>(() => getTheme());
   const [ready, setReady] = useState(false);
+  const [repoMenuOpen, setRepoMenuOpen] = useState(true);
+  const inRepoGroup =
+    location.pathname === '/repos' ||
+    location.pathname.startsWith('/repos/') ||
+    location.pathname === '/pulls' ||
+    location.pathname.startsWith('/pulls/') ||
+    location.pathname.startsWith('/settings/ssh-keys') ||
+    location.pathname.startsWith('/ssh-keys');
+  useEffect(() => {
+    if (inRepoGroup) setRepoMenuOpen(true);
+  }, [location.pathname, inRepoGroup]);
   const summaryQuery = useQuery({
     queryKey: ['summary'],
     queryFn: () => api<Summary>('/api/summary'),
@@ -129,11 +140,8 @@ function AppShell() {
   const navItems = [
     { section: 'requirements', label: '需求', href: '/requirements', icon: 'req', badge: 0 },
     { section: 'runs', label: '运行队列', href: '/runs', icon: 'runs', badge: runCount },
-    { section: 'pulls', label: 'Pull Requests', href: '/pulls', icon: 'pr', badge: summary.open_pr_count },
-    { section: 'repos', label: '代码仓库', href: '/repos', icon: 'repo', badge: 0 },
-    { section: 'assistants', label: '助手与 Skill', href: '/assistants', icon: 'bot', badge: 0 },
+    { section: 'assistants', label: '助手设置', href: '/assistants', icon: 'bot', badge: 0 },
     { section: 'notifications', label: '通知', href: '/notifications', icon: 'bell', badge: summary.unread_notifications },
-    { section: 'ssh-keys', label: 'SSH Key', href: '/settings/ssh-keys', icon: 'key', badge: 0 },
   ];
   const activeSection = (section: string) => {
     if (section === 'ssh-keys') return location.pathname.startsWith('/settings/ssh-keys') || location.pathname.startsWith('/ssh-keys');
@@ -157,7 +165,44 @@ function AppShell() {
         </Link>
         <nav className="nav">
           <div className="nav-label">工作台</div>
-          {navItems.map((it) => (
+          {navItems.filter((it) => it.section === 'requirements').map((it) => (
+            <Link key={it.section} className={`nav-item ${activeSection(it.section) ? 'active' : ''}`} to={it.href}>
+              <span className="nav-ico"><Icon name={it.icon} /></span>
+              <span className="nav-label-text">{it.label}</span>
+              {it.badge ? <span className="nav-badge">{it.badge}</span> : null}
+            </Link>
+          ))}
+          <div className={`nav-group ${repoMenuOpen ? 'open' : ''} ${inRepoGroup ? 'has-active' : ''}`}>
+            <div className="nav-group-row">
+              <Link className={`nav-item nav-parent ${activeSection('repos') ? 'active' : ''}`} to="/repos">
+                <span className="nav-ico"><Icon name="code" /></span>
+                <span className="nav-label-text">仓库列表</span>
+              </Link>
+              <button
+                type="button"
+                className="nav-caret"
+                onClick={() => setRepoMenuOpen((v) => !v)}
+                aria-label={repoMenuOpen ? '收起仓库列表菜单' : '展开仓库列表菜单'}
+                aria-expanded={repoMenuOpen}
+              >
+                <Icon name="chevron" />
+              </button>
+            </div>
+            {repoMenuOpen ? (
+              <div className="nav-sub">
+                <Link className={`nav-item nav-sub-item ${activeSection('pulls') ? 'active' : ''}`} to="/pulls">
+                  <span className="nav-ico"><Icon name="pr" /></span>
+                  <span className="nav-label-text">代码评审</span>
+                  {summary.open_pr_count ? <span className="nav-badge">{summary.open_pr_count}</span> : null}
+                </Link>
+                <Link className={`nav-item nav-sub-item ${activeSection('ssh-keys') ? 'active' : ''}`} to="/settings/ssh-keys">
+                  <span className="nav-ico"><Icon name="key" /></span>
+                  <span className="nav-label-text">SSH Key</span>
+                </Link>
+              </div>
+            ) : null}
+          </div>
+          {navItems.filter((it) => it.section !== 'requirements').map((it) => (
             <Link key={it.section} className={`nav-item ${activeSection(it.section) ? 'active' : ''}`} to={it.href}>
               <span className="nav-ico"><Icon name={it.icon} /></span>
               <span className="nav-label-text">{it.label}</span>

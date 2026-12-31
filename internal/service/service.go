@@ -54,6 +54,8 @@ type Config struct {
 	SandboxDigest          string
 	WorkspaceDiskGB        float64
 	CSRFToken              string
+	DSHBin                 string
+	DSHTimeout             time.Duration
 }
 
 func DefaultConfig() Config {
@@ -77,6 +79,7 @@ func DefaultConfig() Config {
 		SandboxDigest:          "sha256:dev-1a2b3c4d",
 		WorkspaceDiskGB:        100,
 		CSRFToken:              "dev-csrf-token",
+		DSHTimeout:             5 * time.Minute,
 	}
 }
 
@@ -361,7 +364,7 @@ func scanRepo(sc interface{ Scan(...any) error }) (model.Repository, error) {
 	var r model.Repository
 	var checks, protected, branches, tags, topFiles string
 	var allow, created string
-	err := sc.Scan(&r.ID, &r.Name, &r.FullName, &r.Lang, &r.Description, &r.DefaultBranch, &checks, &protected, &allow, &r.ProtectedAckMinRole, &branches, &r.SSHURL, &created, &tags, &r.ReadmeSummary, &topFiles, &r.CloneURL, &r.GiteaURL, &r.UpdatedAt)
+	err := sc.Scan(&r.ID, &r.Name, &r.FullName, &r.Lang, &r.Description, &r.DefaultBranch, &checks, &protected, &allow, &r.ProtectedAckMinRole, &branches, &r.SSHURL, &created, &tags, &r.ReadmeSummary, &topFiles, &r.CloneURL, &r.GiteaURL, &r.IssueCount, &r.PRCount, &r.UpdatedAt)
 	if err != nil {
 		return r, err
 	}
@@ -390,7 +393,7 @@ func atoi(s string) int {
 	return n
 }
 
-const repoColumns = `id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at,tags,readme_summary,top_files,clone_url,gitea_url,updated_at`
+const repoColumns = `id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,created_at,tags,readme_summary,top_files,clone_url,gitea_url,issue_count,pr_count,updated_at`
 
 func (s *Service) getRepo(id string) (model.Repository, error) {
 	r, err := scanRepo(s.DB.QueryRow(`SELECT `+repoColumns+` FROM repositories WHERE id=?`, id))

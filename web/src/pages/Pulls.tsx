@@ -59,9 +59,9 @@ export function PullsPage() {
   const items = data?.items || [];
   return (
     <>
-      <PageHead title="Pull Requests" />
+      <PageHead title="代码评审" />
       {isLoading ? (
-        <div className="card empty">加载 Pull Requests 中...</div>
+        <div className="card empty">加载代码评审中...</div>
       ) : items.length === 0 ? (
         <div className="card"><Empty>还没有 PR。到需求页派发 @开发助手,或在仓库页从分支创建 PR。</Empty></div>
       ) : (
@@ -288,7 +288,7 @@ export function PullDetailPage() {
   if (error || !pr) {
     return (
       <div className="card empty">
-        未找到 PR。<Link to="/pulls">返回 Pull Requests</Link>
+        未找到 PR。<Link to="/pulls">返回代码评审</Link>
       </div>
     );
   }
@@ -323,7 +323,7 @@ export function PullDetailPage() {
 
   return (
     <>
-      <div className="back-row"><Link className="back-link" to="/pulls">&lt;- Pull Requests</Link></div>
+      <div className="back-row"><Link className="back-link" to="/pulls">&lt;- 代码评审</Link></div>
       <div className="card pr-head">
         <div className="pr-crumbs">
           <span>{pr.repository.full_name}</span><span>/</span><span className="mono">PR #{pr.number}</span>

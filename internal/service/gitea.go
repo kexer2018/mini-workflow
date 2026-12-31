@@ -197,6 +197,8 @@ type giteaRepo struct {
 	SSHURL        string `json:"ssh_url"`
 	CloneURL      string `json:"clone_url"`
 	HTMLURL       string `json:"html_url"`
+	OpenIssues    int    `json:"open_issues_count"`
+	OpenPRs       int    `json:"open_pr_counter"`
 	CreatedAt     string `json:"created_at"`
 	UpdatedAt     string `json:"updated_at"`
 }
@@ -300,6 +302,38 @@ func (c *giteaClient) getRawFile(owner, repo, ref, filePath string) ([]byte, err
 	}
 	data, _, err := c.do(http.MethodGet, "/repos/"+giteaPath(owner, repo)+"/raw/"+escapeRepoFilePath(filePath), q, nil)
 	return data, err
+}
+
+// downloadArchive fetches a tar.gz snapshot of one repository branch without
+// putting any credentials into a git remote or workspace.
+func (c *giteaClient) downloadArchive(owner, repo, ref string, maxBytes int64) ([]byte, error) {
+	u := c.baseURL + "/api/v1/repos/" + giteaPath(owner, repo) + "/archive/" + url.PathEscape(ref) + ".tar.gz"
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "token "+c.token)
+	} else if c.user != "" {
+		req.SetBasicAuth(c.user, c.password)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("gitea archive request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, &giteaError{Status: resp.StatusCode, Body: strings.TrimSpace(string(msg))}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("仓库归档超过大小上限(%d MB)", maxBytes>>20)
+	}
+	return data, nil
 }
 
 type giteaContent struct {
@@ -571,14 +605,14 @@ func (s *Service) SyncRepos() error {
 			}
 		}
 		id := fmt.Sprintf("gitea-%d", gr.ID)
-		if _, err := s.DB.Exec(`INSERT INTO repositories(id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,clone_url,gitea_url,created_at,tags,readme_summary,top_files,updated_at)
-			VALUES(?,?,?,?,?,?,?,'[]',0,'admin',?,?,?,?,?,'[]','','[]',?)
+		if _, err := s.DB.Exec(`INSERT INTO repositories(id,name,full_name,lang,description,default_branch,required_checks,protected_paths,allow_partial_review,protected_ack_min_role,branches,ssh_url,clone_url,gitea_url,created_at,tags,readme_summary,top_files,issue_count,pr_count,updated_at)
+			VALUES(?,?,?,?,?,?,?,'[]',0,'admin',?,?,?,?,?,'[]','','[]',?,?,?)
 			ON CONFLICT(id) DO UPDATE SET name=excluded.name, full_name=excluded.full_name, lang=excluded.lang,
 			  description=excluded.description, default_branch=excluded.default_branch, required_checks=excluded.required_checks,
 			  branches=excluded.branches, ssh_url=excluded.ssh_url, clone_url=excluded.clone_url, gitea_url=excluded.gitea_url,
-			  updated_at=excluded.updated_at`,
+			  issue_count=excluded.issue_count, pr_count=excluded.pr_count, updated_at=excluded.updated_at`,
 			id, gr.Name, gr.FullName, gr.Language, gr.Description, gr.DefaultBranch, jstr(checks), jstr(names),
-			gr.SSHURL, gr.CloneURL, strings.TrimRight(c.baseURL, "/"), gr.CreatedAt, giteaTime(gr.UpdatedAt)); err != nil {
+			gr.SSHURL, gr.CloneURL, strings.TrimRight(c.baseURL, "/"), gr.CreatedAt, gr.OpenIssues, gr.OpenPRs, giteaTime(gr.UpdatedAt)); err != nil {
 			return err
 		}
 	}

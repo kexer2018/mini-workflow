@@ -124,33 +124,64 @@ function RunningBox({ c }: { c: Comment }) {
 function DecompositionPayload({ p }: { p: CommentPayload }) {
   const tasks = (p.tasks || []) as Record<string, unknown>[];
   const suggestedName = (t: Record<string, unknown>) => String(t.suggested_repo_name || t.suggested_repo_id || '-');
+  const engine = typeof p.engine === 'string' ? p.engine : '';
+  const agent = p.agent && typeof p.agent === 'object' ? (p.agent as Record<string, unknown>) : null;
   return (
     <div className="payload-card decomposition">
       <div className="payload-head">
-        <Badge color="violet">拆解结果 · {tasks.length} 个草稿任务</Badge>
+        <Badge color="violet">
+          {engine === 'dsh' ? '只读 Agent 拆解' : '拆解结果'} · {tasks.length} 个草稿任务
+        </Badge>
+        {engine === 'dsh' && agent?.session_id ? (
+          <span className="payload-sub mono">session {String(agent.session_id).slice(0, 18)}</span>
+        ) : null}
       </div>
       <div className="payload-summary">{p.summary || '已完成需求拆解。'}</div>
+      {typeof p.fallback_reason === 'string' && p.fallback_reason ? (
+        <div className="warn-line">Agent 拆解失败，已降级：{p.fallback_reason}</div>
+      ) : null}
       {tasks.length > 0 ? (
         <div className="draft-list">
-          {tasks.map((t, idx) => (
-            <div className="draft-task" key={String(t.task_id || idx)}>
-              <div className="draft-main">
-                <span className="draft-index">{idx + 1}</span>
-                <div>
-                  <div className="draft-title">
-                    {String(t.title || '')}
-                    {t.human_edited ? <> <Badge color="slate">人工已修改</Badge></> : null}
+          {tasks.map((t, idx) => {
+            const acs = Array.isArray(t.acceptance_criteria)
+              ? (t.acceptance_criteria as Record<string, unknown>[])
+              : [];
+            const evidence = Array.isArray(t.evidence) ? (t.evidence as unknown[]).map(String) : [];
+            return (
+              <div className="draft-task" key={String(t.task_id || idx)}>
+                <div className="draft-main">
+                  <span className="draft-index">{idx + 1}</span>
+                  <div>
+                    <div className="draft-title">
+                      {String(t.title || '')}
+                      {t.human_edited ? <> <Badge color="slate">人工已修改</Badge></> : null}
+                    </div>
+                    <div className="draft-sub">{String(t.summary || '')}</div>
+                    {acs.length > 0 ? (
+                      <ul className="decomp-ac">
+                        {acs.map((ac, i) => (
+                          <li key={`${String(ac.id || i)}`}>
+                            <b>{String(ac.id || `AC${i + 1}`)}</b> {String(ac.text || '')}
+                            {ac.verify ? <span className="muted"> · {String(ac.verify)}</span> : null}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                    {evidence.length > 0 ? (
+                      <div className="draft-evidence">
+                        {evidence.map((e, i) => <code key={i}>{e}</code>)}
+                      </div>
+                    ) : null}
                   </div>
-                  <div className="draft-sub">{String(t.summary || '')}</div>
+                </div>
+                <div className="draft-side">
+                  <Badge color="blue">{suggestedName(t)}</Badge>
+                  <span className="score">置信度 {String(t.score ?? '-')}</span>
+                  <div className="draft-reason">{String(t.reason || '')}</div>
                 </div>
               </div>
-              <div className="draft-side">
-                <Badge color="blue">{suggestedName(t)}</Badge>
-                <span className="score">置信度 {String(t.score ?? '-')}</span>
-                <div className="draft-reason">{String(t.reason || '')}</div>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : (
         <div className="empty small">暂无草稿任务。</div>

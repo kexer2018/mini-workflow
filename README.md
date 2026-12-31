@@ -156,6 +156,8 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 | `WB_GITEA_ADMIN_TOKEN` | 空 | 可选。配置后 `/api/auth/register` 会调用 Gitea Admin API `POST /api/v1/admin/users` 同步创建 Gitea 用户并生成其访问令牌；不配置则仅创建工作台本地账号（无法调用 Gitea 仓库/Issue/PR 接口） |
 | `WB_LLM_API_KEY` | 空 | OpenAI-compatible / Anthropic LLM 凭据（或按 Provider 设置 `WB_DEEPSEEK_API_KEY` / `WB_OPENAI_API_KEY` / `WB_ANTHROPIC_API_KEY`）。未配置时 implement / review / fix_findings / CI 诊断 run 会失败 |
 | `WB_LLM_BASE_URL` | 按 Provider 默认 | 可选，覆盖 LLM API Base URL（用于私有网关 / 本地 compatible 服务） |
+| `WB_DSH_BIN` | 空 | 可选。设置后需求拆解改用 DeepSeek Harness 只读 Agent（需要 `dsh >= 0.4`，并先完成模型配置）；在只读临时工作区中读取关联仓库上下文，输出带证据/验收标准/依赖的任务契约。不设置则沿用原 LLM 拆解 |
+| `WB_DSH_TIMEOUT_SEC` | `300` | DeepSeek Harness 单次需求拆解超时（秒） |
 
 ### 3. 登录与注册
 

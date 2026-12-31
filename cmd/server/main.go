@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -21,6 +22,18 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func envDurationSeconds(key string, def time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return time.Duration(n) * time.Second
 }
 
 func main() {
@@ -41,7 +54,10 @@ func main() {
 	}
 	defer st.Close()
 
-	svc := service.New(st, service.DefaultConfig())
+	cfg := service.DefaultConfig()
+	cfg.DSHBin = os.Getenv("WB_DSH_BIN")
+	cfg.DSHTimeout = envDurationSeconds("WB_DSH_TIMEOUT_SEC", cfg.DSHTimeout)
+	svc := service.New(st, cfg)
 	svc.Start()
 	srv := httpapi.New(svc, distDir)
 	httpSrv := &http.Server{

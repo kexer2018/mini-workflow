@@ -390,6 +390,8 @@ type Repository struct {
 	GiteaURL            string      `json:"gitea_url,omitempty"`
 	CloneCommand        string      `json:"clone_command,omitempty"`
 	PRs                 []PRListRef `json:"prs,omitempty"`
+	IssueCount          int         `json:"issue_count"`
+	PRCount             int         `json:"pr_count"`
 	CreatedAt           string      `json:"created_at,omitempty"`
 	UpdatedAt           string      `json:"updated_at,omitempty"`
 }

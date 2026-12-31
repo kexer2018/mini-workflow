@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path"
 	"sort"
@@ -83,24 +84,41 @@ func (s *Service) completeDecompose(run model.Run) error {
 	_ = s.DB.QueryRow(`SELECT count(*) FROM tasks WHERE requirement_id=?`, run.RequirementID).Scan(&existing)
 	payloadTasks := []map[string]any{}
 	created := 0
+	engineName := "llm"
+	fallbackReason := ""
+	var agentMeta map[string]any
 	if existing == 0 {
 		asst, aerr := s.getAssistantForUser("req", run.Requester)
 		if aerr != nil {
 			return aerr
 		}
-		llm, lerr := s.newLLMClient(asst)
 		var drafts []decomposeDraft
-		if lerr == nil {
-			drafts, lerr = s.llmDecompose(llm, asst, reqTitle, reqBody, repos, filesByRepo)
-			if lerr != nil {
-				return lerr
-			}
-		} else {
-			var ae *APIError
-			if errorsAs(lerr, &ae) && ae.Code == "LLM_NOT_CONFIGURED" {
-				drafts = DecomposeDrafts(reqTitle, reqBody, repos, filesByRepo)
+		if strings.TrimSpace(s.Config.DSHBin) != "" {
+			agentDrafts, meta, derr := s.dshDecompose(run, asst, reqTitle, reqBody, repos)
+			if derr == nil {
+				drafts = agentDrafts
+				engineName = "dsh"
+				agentMeta = meta
 			} else {
-				return lerr
+				fallbackReason = truncateRunes(derr.Error(), 300)
+				slog.Warn("dsh decompose failed, falling back", "run_id", run.ID, "error", derr)
+			}
+		}
+		if engineName != "dsh" {
+			llm, lerr := s.newLLMClient(asst)
+			if lerr == nil {
+				drafts, lerr = s.llmDecompose(llm, asst, reqTitle, reqBody, repos, filesByRepo)
+				if lerr != nil {
+					return lerr
+				}
+			} else {
+				var ae *APIError
+				if errorsAs(lerr, &ae) && ae.Code == "LLM_NOT_CONFIGURED" {
+					drafts = DecomposeDrafts(reqTitle, reqBody, repos, filesByRepo)
+					engineName = "heuristic"
+				} else {
+					return lerr
+				}
 			}
 		}
 		repoNames := map[string]string{}
@@ -112,27 +130,64 @@ func (s *Service) completeDecompose(run model.Run) error {
 			id := s.nextID("t")
 			title := d.Title
 			summary := d.Summary
+			bodyMD := d.BodyMD
+			if strings.TrimSpace(bodyMD) == "" {
+				bodyMD = summary
+			}
 			_, err := s.DB.Exec(`INSERT INTO tasks(id,requirement_id,title,summary,body_md,status,source,human_edited,suggested_repo_id,suggested_score,suggested_reason,sort_order,source_run_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)`,
-				id, run.RequirementID, title, summary, summary, model.TaskDraft, "ai", d.RepoID, d.Score, d.Reason, i, run.ID, now, now)
+				id, run.RequirementID, title, summary, bodyMD, model.TaskDraft, "ai", d.RepoID, d.Score, d.Reason, i, run.ID, now, now)
 			if err != nil {
 				return err
 			}
 			created++
-			payloadTasks = append(payloadTasks, map[string]any{
+			tp := map[string]any{
 				"task_id": id, "id": id, "title": title, "summary": summary,
 				"suggested_repo_id": d.RepoID, "suggested_repo_name": repoNames[d.RepoID],
 				"score": d.Score, "reason": d.Reason, "human_edited": false, "source": "ai",
-			})
+			}
+			if len(d.ScopeIn) > 0 {
+				tp["scope_in"] = d.ScopeIn
+			}
+			if len(d.ScopeOut) > 0 {
+				tp["scope_out"] = d.ScopeOut
+			}
+			if len(d.Evidence) > 0 {
+				tp["evidence"] = d.Evidence
+			}
+			if len(d.AcceptanceCriteria) > 0 {
+				tp["acceptance_criteria"] = d.AcceptanceCriteria
+			}
+			if len(d.Verification) > 0 {
+				tp["verification"] = d.Verification
+			}
+			if len(d.DependsOn) > 0 {
+				tp["depends_on"] = d.DependsOn
+			}
+			if d.Risk != "" {
+				tp["risk"] = d.Risk
+			}
+			payloadTasks = append(payloadTasks, tp)
 			s.Hub.Publish("task.updated", map[string]any{"task_id": id, "requirement_id": run.RequirementID, "action": "created"})
 		}
 	}
+	summaryText := fmt.Sprintf("识别到 %d 个候选任务,已按仓库维度给出建议(草稿,尚未创建 Issue)。", created)
+	if fallbackReason != "" {
+		summaryText += " 只读 Agent 拆解失败，已降级到基础拆解。"
+	}
 	payload := map[string]any{
 		"version": 1, "type": "decomposition",
-		"summary": fmt.Sprintf("识别到 %d 个候选任务,已按仓库维度给出建议(草稿,尚未创建 Issue)。", created),
+		"summary": summaryText,
 		"tasks":   payloadTasks,
+		"engine":  engineName,
 		"repo_context": map[string]any{
 			"indexed": indexedRepos, "fallback": fallbackRepos,
 		},
+	}
+	if agentMeta != nil {
+		payload["agent"] = agentMeta
+	}
+	if fallbackReason != "" {
+		payload["fallback_reason"] = fallbackReason
 	}
 	if run.PlaceholderCommentID != "" {
 		s.finishComment(run.PlaceholderCommentID, payload)

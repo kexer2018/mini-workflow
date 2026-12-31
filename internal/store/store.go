@@ -106,7 +106,8 @@ func (s *Store) ensureSchema() error {
 			required_checks TEXT NOT NULL DEFAULT '[]', protected_paths TEXT NOT NULL DEFAULT '[]',
 			allow_partial_review INTEGER NOT NULL DEFAULT 0, protected_ack_min_role TEXT NOT NULL DEFAULT 'admin',
 			branches TEXT NOT NULL DEFAULT '[]', ssh_url TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-			tags TEXT NOT NULL DEFAULT '[]', readme_summary TEXT NOT NULL DEFAULT '', top_files TEXT NOT NULL DEFAULT '[]')`,
+			tags TEXT NOT NULL DEFAULT '[]', readme_summary TEXT NOT NULL DEFAULT '', top_files TEXT NOT NULL DEFAULT '[]',
+			issue_count INTEGER NOT NULL DEFAULT 0, pr_count INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS requirement_repos(
 			requirement_id TEXT NOT NULL, repository_id TEXT NOT NULL, branches TEXT NOT NULL DEFAULT '[]',
 			created_at TEXT NOT NULL, PRIMARY KEY(requirement_id, repository_id))`,
@@ -225,6 +226,12 @@ func (s *Store) ensureSchema() error {
 		return err
 	}
 	if err := s.ensureColumn("skills", "owner", "owner TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("repositories", "issue_count", "issue_count INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("repositories", "pr_count", "pr_count INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	return nil

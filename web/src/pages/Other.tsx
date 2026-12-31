@@ -10,11 +10,28 @@ type ReposResponse = { items: Repository[] };
 type BranchesResponse = { branches: string[] };
 type TasksResponse = { items: (Task & { requirement_title?: string })[] };
 
-function pullStateInfo(state: string): [string, string] {
-  if (state === 'merged') return ['已合并', 'green'];
-  if (state === 'closed') return ['已关闭', 'slate'];
-  return ['open', 'blue'];
-}
+const LANG_COLORS: Record<string, string> = {
+  go: '#00add8',
+  typescript: '#3178c6',
+  javascript: '#eab308',
+  groovy: '#4298b8',
+  python: '#3572a5',
+  java: '#b07219',
+  kotlin: '#a97bff',
+  rust: '#dea584',
+  ruby: '#701516',
+  php: '#4f5d95',
+  'c#': '#178600',
+  'c++': '#f34b7d',
+  swift: '#f05138',
+  shell: '#89e051',
+  vue: '#41b883',
+  css: '#563d7c',
+  html: '#e34c26',
+  markdown: '#083fa1',
+  sql: '#e38c00',
+  dockerfile: '#384d54',
+};
 
 export function ReposPage() {
   const [cloneRepo, setCloneRepo] = useState<Repository | null>(null);
@@ -23,7 +40,7 @@ export function ReposPage() {
   const [query, setQuery] = useState('');
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ['repos'],
-    queryFn: () => api<ReposResponse>('/api/repos?include=branches,prs'),
+    queryFn: () => api<ReposResponse>('/api/repos?include=branches'),
   });
   useEffect(() => {
     const t = window.setTimeout(() => setQuery(searchInput.trim().toLowerCase()), 200);
@@ -35,7 +52,7 @@ export function ReposPage() {
     : allRepos;
   return (
     <>
-      <PageHead title="代码仓库" />
+      <PageHead title="仓库列表" />
       <div className="req-toolbar">
         <div className="req-search">
           <Icon name="search" />
@@ -63,62 +80,28 @@ export function ReposPage() {
           {repos.map((r) => (
             <div className="card repo-row" key={r.id}>
               <div className="repo-row-main">
-                <div className="repo-row-head">
-                  <span className="repo-avatar" aria-hidden="true"><Icon name="repo" /></span>
-                  <div className="repo-row-titles">
-                    <div className="repo-row-title">
-                      <h3>{r.name}</h3>
-                      <span className="mono muted small">{r.full_name}</span>
-                      {r.lang ? <Badge color="blue">{r.lang}</Badge> : null}
-                    </div>
-                    <p className="repo-row-desc">{r.description || '暂无描述'}</p>
-                  </div>
+                <div className="repo-row-title">
+                  <span className="repo-row-icon" aria-hidden="true"><Icon name="repo" /></span>
+                  <h3>{r.name}</h3>
+                  <span className="mono repo-row-full">{r.full_name}</span>
                 </div>
-                <div className="repo-row-meta">
-                  <span className="repo-meta-item">
-                    <span className="lbl">默认分支</span>
-                    <span className="chip mono">{r.default_branch}</span>
+                <p className="repo-row-desc">{r.description || '暂无描述'}</p>
+                <div className="repo-metrics">
+                  <span className="repo-metric">
+                    <span className="repo-lang-dot" style={{ background: LANG_COLORS[(r.lang || '').toLowerCase()] || 'var(--muted-2)' }} />
+                    {r.lang || '未知语言'}
                   </span>
-                  <span className="repo-meta-item">
-                    <span className="lbl">必过检查</span>
-                    {r.required_checks.length ? (
-                      r.required_checks.map((c) => <span className="chip mono" key={c}>{c}</span>)
-                    ) : (
-                      <span className="muted small">未配置 required checks</span>
-                    )}
-                  </span>
-                  {(r.branches || []).length ? (
-                    <span className="repo-meta-item">
-                      <span className="lbl">分支</span>
-                      {(r.branches || []).map((b) => <span className="chip mono" key={b}>{b}</span>)}
-                    </span>
-                  ) : null}
-                  {r.protected_paths.length ? (
-                    <span className="repo-meta-item">
-                      <span className="lbl">受保护路径</span>
-                      {r.protected_paths.map((p) => <span className="chip mono" key={p}>{p}</span>)}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="repo-row-prs">
-                  <span className="lbl">PR</span>
-                  {r.prs && r.prs.length ? (
-                    r.prs.map((p) => (
-                      <Link className="repo-pr-link" to={`/pulls/${p.id}`} key={p.id}>
-                        <span className="mono">#{p.number}</span> {p.title} <Badge color={pullStateInfo(p.state)[1]}>{pullStateInfo(p.state)[0]}</Badge>
-                      </Link>
-                    ))
-                  ) : (
-                    <span className="muted small">暂无 PR</span>
-                  )}
+                  <span className="repo-metric-sep">·</span>
+                  <span className="repo-metric"><Icon name="issue" /><strong>{r.issue_count ?? 0}</strong> Issues</span>
+                  <span className="repo-metric-sep">·</span>
+                  <span className="repo-metric"><Icon name="pr" /><strong>{r.pr_count ?? 0}</strong> Pull requests</span>
+                  <span className="repo-metric-sep">·</span>
+                  <span className="repo-metric"><Icon name="branch" /><strong className="mono">{r.default_branch || 'main'}</strong></span>
                 </div>
               </div>
               <div className="repo-row-side">
-                <div className="repo-row-side-top">
-                  <span className="req-row-time">{r.updated_at || r.created_at ? `更新于 ${fmtDateTime(r.updated_at || r.created_at || '')}` : ''}</span>
-                  <span className="mono req-row-id">{r.ssh_url}</span>
-                </div>
-                <div className="req-row-actions">
+                <span className="repo-updated">{r.updated_at || r.created_at ? `更新于 ${fmtDateTime(r.updated_at || r.created_at || '')}` : ''}</span>
+                <div className="repo-row-actions">
                   <button type="button" className="btn small ghost" onClick={() => setCloneRepo(r)}>复制 / 查看</button>
                   <button type="button" className="btn small primary" onClick={() => setPrRepo(r)}>从分支创建 PR</button>
                 </div>
@@ -295,7 +278,7 @@ export function AssistantsPage() {
   const canEdit = data?.can_edit !== false;
   return (
     <>
-      <PageHead title="助手与 Skill" />
+      <PageHead title="助手设置" />
       {isLoading ? (
         <div className="card empty">加载助手中...</div>
       ) : (

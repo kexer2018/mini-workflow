@@ -977,6 +977,12 @@ export function RequirementDetailPage() {
                       ) : null}
                     </div>
                     <div className="task-sub">{t.summary}</div>
+                    {t.body_md && t.body_md !== t.summary ? (
+                      <details className="task-detail">
+                        <summary>验收标准、范围与证据</summary>
+                        <div className="task-detail-body"><Markdown text={t.body_md} /></div>
+                      </details>
+                    ) : null}
                     <TaskProgressSteps task={t} />
                     <div className="task-bind-row">
                       <span className="task-bind-label">绑定仓库</span>
