@@ -192,33 +192,37 @@ docker build -t wb-sandbox:v1.4.2 -f deploy/sandbox/Dockerfile deploy/sandbox
 - `dsh` 需求拆解仍是宿主只读临时工作区进程（P2 再容器化）；
 - Gitea commit status 仅投影读取，rerun/日志仍需在 Gitea 侧操作。
 
-## 本地 OrbStack Gitea（当前已启动）
+## 本地 OrbStack 一键部署（推荐）
 
-本机已通过 OrbStack 启动本地 Gitea 28.1.0，并完成管理员/示例仓库准备：
+`deploy/docker-compose.yml` 定义完整本地栈：工作台 `app` + 本地 Gitea + Gitea 初始化任务 + 沙箱镜像 `wb-sandbox:v1.4.2`。从仓库根目录执行（`${PWD}/data` 会以相同路径挂入 `app` 容器，沙箱才能直接 bind-mount 每次 run 的工作区）：
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+启动完成后：
 
 | 项目 | 值 |
 |---|---|
-| 容器 | `mini-workflow-gitea`（镜像 `gitea/gitea:28.1.0`，数据卷 `gitea-data`） |
-| Gitea Web / API | `http://localhost:3000` |
+| 工作台 | `http://localhost:8080` |
+| Gitea Web / API | `http://localhost:3000`（容器内地址 `http://gitea:3000`） |
 | SSH | `ssh://git@localhost:2222` |
-| 管理员账号 | `kexer` / `miniworkflow123`（`kexer@example.com`） |
-| 示例仓库 | 已清理演示仓库;刷新工作台「仓库列表」会同步你在 Gitea 中创建的真实仓库 |
+| 预置管理员 | `kexer` / `miniworkflow123`（`kexer@example.com`，可用 `GITEA_ADMIN_PASSWORD` 覆盖） |
+| 工作台数据 | 宿主机 `./data/mini-workflow.db` 与 `./data/workspaces/` |
+| Gitea 数据 | Docker 命名卷 `mini-workflow_gitea-data` / `mini-workflow_gitea-config` |
+| 沙箱 | Docker 模式（`WB_SANDBOX_MODE=auto` 探测到 `wb-sandbox:v1.4.2` 后启用） |
 
-工作台通过项目根目录 `.env` 自动读取（`cmd/server/main.go` 的 `loadDotEnv`，`.env` 已被 `.gitignore` 忽略）：
-
-```bash
-WB_GITEA_URL=http://localhost:3000
-WB_GITEA_ADMIN_TOKEN=<本地 Gitea admin token>
-```
-
-- 登录页会自动预填 `WB_GITEA_URL`；直接使用 Gitea 账号 `kexer / miniworkflow123` 登录，工作台会调用 Gitea API 生成个人访问令牌并同步仓库/Issue/PR。
-- `/api/auth/config` 公开返回默认 Gitea 地址，登录与注册页均会自动预填。
-- 容器管理命令：
+- `gitea-init` 首次启动时自动创建管理员 `kexer` 并生成 admin token 写入 `mini-workflow_gitea-config` 卷，工作台通过 `WB_GITEA_ADMIN_TOKEN_FILE` 读取，`/register` 可直接同步创建 Gitea 用户。
+- 浏览器/登录页使用 `WB_GITEA_URL=http://localhost:3000`；工作台容器通过 `WB_GITEA_INTERNAL_URL=http://gitea:3000` 访问 Gitea API，并把 Gitea 返回的 `clone_url` 重写到服务端可达地址后再执行宿主 `git clone`。
+- 根目录 `.env`（可选，`.gitignore` 已忽略）通过 `env_file` 注入 `app` 容器，主要用于放置 `WB_LLM_API_KEY` / `WB_DEEPSEEK_API_KEY` 等 LLM 凭据。
+- 存储使用 SQLite 即可满足本机单用户/单实例场景；Gitea 与工作台各自使用自己的 SQLite 文件，不需要额外部署 PostgreSQL。
+- 常用命令：
 
 ```bash
-docker start mini-workflow-gitea                 # 如容器已停止
-docker logs -f mini-workflow-gitea               # 查看 Gitea 日志
-docker exec -u git mini-workflow-gitea gitea admin user list
+docker compose -f deploy/docker-compose.yml ps           # 查看状态
+docker compose -f deploy/docker-compose.yml logs -f app  # 查看工作台日志
+docker compose -f deploy/docker-compose.yml down         # 停止（保留数据）
+docker compose -f deploy/docker-compose.yml down -v      # 停止并清空 Gitea 数据卷
 ```
 
 ## 快速开始
@@ -249,7 +253,9 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 | `WB_DB` | `data/mini-workflow.db` | SQLite 数据文件 |
 | `WB_DIST` | `web/dist` | 前端构建产物目录 |
 | `WB_GITEA_URL` | 空 | 默认代码托管平台地址（本地对接设置为 `http://localhost:3000`）；登录/注册页自动预填，留空时后端也使用该默认值 |
+| `WB_GITEA_INTERNAL_URL` | 空 | 可选。服务端访问 Gitea API / git clone 时使用的地址；配置后仅把等于 `WB_GITEA_URL` 的公开地址映射到该内部地址（Compose 中为 `http://gitea:3000`） |
 | `WB_GITEA_ADMIN_TOKEN` | 空 | 可选。配置后 `/api/auth/register` 会调用 Gitea Admin API `POST /api/v1/admin/users` 同步创建 Gitea 用户并生成其访问令牌；不配置则仅创建工作台本地账号（无法调用 Gitea 仓库/Issue/PR 接口） |
+| `WB_GITEA_ADMIN_TOKEN_FILE` | 空 | 可选。从文件读取 admin token（优先级低于 `WB_GITEA_ADMIN_TOKEN`）；Compose 由 `gitea-init` 自动生成 |
 | `WB_LLM_API_KEY` | 空 | OpenAI-compatible / Anthropic LLM 凭据（或按 Provider 设置 `WB_DEEPSEEK_API_KEY` / `WB_OPENAI_API_KEY` / `WB_ANTHROPIC_API_KEY`）。未配置时 implement / review / fix_findings / CI 诊断 run 会失败 |
 | `WB_LLM_BASE_URL` | 按 Provider 默认 | 可选，覆盖 LLM API Base URL（用于私有网关 / 本地 compatible 服务） |
 | `WB_DSH_BIN` | 空 | 可选。设置后需求拆解改用 DeepSeek Harness 只读 Agent（需要 `dsh >= 0.4`，并先完成模型配置）；在只读临时工作区中读取关联仓库上下文，输出带证据/验收标准/依赖的任务契约。不设置则沿用原 LLM 拆解 |
@@ -264,7 +270,7 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 
 打开 `http://localhost:8080`，未登录会跳转 `/login`（页面提供「立即注册」入口 -> `/register`）。
 
-**Gitea 网址说明**：登录页（选 Gitea 平台时）与注册页需要填写**服务端可访问的**自建 Gitea 地址，例如 `https://git.example.com`；本地 Docker Compose 可填 `http://localhost:3000`（见 `docker-compose.gitea.yml`）。浏览器不需要直接访问该地址，因为工作台后端会调用它校验/注册、同步仓库并创建 Issue/PR。必须含 `http://` 或 `https://`，不要带 `/api` 或仓库路径。
+**Gitea 网址说明**：登录页（选 Gitea 平台时）与注册页需要填写**服务端可访问的**自建 Gitea 地址，例如 `https://git.example.com`；本地 Docker Compose 直接使用 `http://localhost:3000`（见 `deploy/docker-compose.yml`，后端会通过 `WB_GITEA_INTERNAL_URL` 访问容器内 Gitea）。浏览器不需要直接访问该地址，因为工作台后端会调用它校验/注册、同步仓库并创建 Issue/PR。必须含 `http://` 或 `https://`，不要带 `/api` 或仓库路径。
 
 **登录 `/login`**：
 
@@ -318,6 +324,8 @@ internal/model/             API/领域类型与状态枚举
 internal/store/             SQLite schema 与种子数据
 internal/sandbox/           沙箱运行时：Runtime 接口、Docker Runtime（Engine API）、Process 开发兜底、宿主资源探测
 internal/service/           用例层：认证、需求/任务/评论、沙箱调度与执行、PR/评审/门禁/CI
+deploy/Dockerfile           工作台应用镜像（前端构建 + Go 静态二进制 + git）
+deploy/docker-compose.yml   本地 OrbStack 完整栈（app + Gitea + 初始化 + 沙箱镜像）
 deploy/sandbox/Dockerfile   通用沙箱镜像（Go + Node.js/npm;仓库 clone 由宿主完成）
 internal/httpapi/           HTTP 路由、鉴权/CSRF 中间件、SSE、静态文件
 web/                        React 19 + TS + Vite 前端

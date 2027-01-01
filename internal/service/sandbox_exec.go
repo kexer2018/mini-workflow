@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,27 +149,45 @@ func (s *Service) cloneAuthForRepo(requester string, repo model.Repository, c *g
 	if strings.TrimSpace(requester) == "" {
 		requester = s.actorUsername()
 	}
-	a := cloneAuth{username: requester, baseURL: strings.TrimRight(c.baseURL, "/"), token: c.token}
+	a := cloneAuth{username: requester, baseURL: s.giteaTransportURL(c.baseURL), token: c.token}
 	var dbBase, dbToken string
 	if err := s.DB.QueryRow(`SELECT gitea_url,gitea_token FROM users WHERE lower(username)=lower(?)`, requester).Scan(&dbBase, &dbToken); err == nil {
 		if strings.TrimSpace(dbBase) != "" {
-			a.baseURL = strings.TrimRight(dbBase, "/")
+			a.baseURL = s.giteaTransportURL(dbBase)
 		}
 		if strings.TrimSpace(dbToken) != "" {
 			a.token = dbToken
 		}
 	}
 	if strings.TrimSpace(a.baseURL) == "" {
-		a.baseURL = strings.TrimRight(repo.GiteaURL, "/")
+		a.baseURL = s.giteaTransportURL(repo.GiteaURL)
 	}
 	return a
 }
 
+// cleanCloneURL rebases Gitea's clone_url (generated from ROOT_URL, which may
+// be a browser-only address) onto the server-reachable Gitea base URL.
 func cleanCloneURL(a cloneAuth, repo model.Repository) string {
-	if u := strings.TrimSpace(repo.CloneURL); strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
-		return u
+	base := strings.TrimRight(strings.TrimSpace(a.baseURL), "/")
+	if raw := strings.TrimSpace(repo.CloneURL); strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		ru, rerr := url.Parse(raw)
+		bu, berr := url.Parse(base)
+		if berr != nil || bu.Host == "" || rerr != nil || ru.Host == "" {
+			return raw
+		}
+		if strings.EqualFold(ru.Scheme, bu.Scheme) && strings.EqualFold(ru.Host, bu.Host) {
+			return raw
+		}
+		clonePath := ru.EscapedPath()
+		if clonePath == "" || clonePath == "/" {
+			clonePath = "/" + repo.FullName + ".git"
+		}
+		return base + clonePath
 	}
-	return strings.TrimRight(a.baseURL, "/") + "/" + repo.FullName + ".git"
+	if base == "" {
+		return ""
+	}
+	return base + "/" + repo.FullName + ".git"
 }
 
 func runHostGit(ctx context.Context, dir string, extraEnv []string, args ...string) (string, error) {

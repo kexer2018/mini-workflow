@@ -1,0 +1,131 @@
+# Mini Workflow local stack for OrbStack / Docker Desktop.
+# Run from the repository root so ${PWD} is the host path shared with sandboxes:
+#   docker compose -f deploy/docker-compose.yml up -d --build
+name: mini-workflow
+
+x-gitea-env: &gitea-env
+  GITEA__server__ROOT_URL: http://localhost:3000
+  GITEA__server__DOMAIN: localhost
+  GITEA__server__SSH_DOMAIN: localhost
+  GITEA__server__SSH_PORT: "2222"
+  GITEA__server__SSH_LISTEN_PORT: "2222"
+  GITEA__server__OFFLINE_MODE: "true"
+  GITEA__database__DB_TYPE: sqlite3
+  GITEA__database__PATH: /var/lib/gitea/data/gitea.db
+  GITEA__security__INSTALL_LOCK: "true"
+  GITEA__service__DISABLE_REGISTRATION: "false"
+
+services:
+  gitea:
+    image: gitea/gitea:28.4-rootless
+    container_name: mini-workflow-gitea
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+      - "2222:2222"
+    volumes:
+      - gitea-data:/var/lib/gitea
+      - gitea-config:/etc/gitea
+    environment: *gitea-env
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  gitea-init:
+    image: gitea/gitea:28.4-rootless
+    container_name: mini-workflow-gitea-init
+    restart: "no"
+    depends_on:
+      gitea:
+        condition: service_healthy
+    volumes:
+      - gitea-data:/var/lib/gitea
+      - gitea-config:/etc/gitea
+    environment:
+      <<: *gitea-env
+      GITEA_ADMIN_PASSWORD: ${GITEA_ADMIN_PASSWORD:-miniworkflow123}
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        if ! gitea admin user list | grep -qw kexer; then
+          gitea admin user create \
+            --username kexer \
+            --password "$$GITEA_ADMIN_PASSWORD" \
+            --email kexer@example.com \
+            --fullname kexer \
+            --admin \
+            --must-change-password=false
+        fi
+        if [ ! -s /etc/gitea/mini-workflow-admin-token ]; then
+          gitea admin user generate-access-token \
+            --username kexer \
+            --token-name mini-workflow-admin \
+            --scopes all \
+            --raw > /etc/gitea/mini-workflow-admin-token
+        fi
+
+  sandbox-image:
+    image: wb-sandbox:v1.4.2
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    command: ["true"]
+    restart: "no"
+
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: mini-workflow:local
+    container_name: mini-workflow
+    restart: unless-stopped
+    depends_on:
+      gitea:
+        condition: service_healthy
+      gitea-init:
+        condition: service_completed_successfully
+      sandbox-image:
+        condition: service_completed_successfully
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      WB_ADDR: ":8080"
+      WB_DB: "${PWD}/data/mini-workflow.db"
+      WB_DIST: /app/web/dist
+      WB_GITEA_URL: http://localhost:3000
+      WB_GITEA_INTERNAL_URL: http://gitea:3000
+      WB_GITEA_ADMIN_TOKEN_FILE: /run/gitea-config/mini-workflow-admin-token
+      WB_SANDBOX_MODE: ${WB_SANDBOX_MODE:-auto}
+      WB_SANDBOX_IMAGE: wb-sandbox:v1.4.2
+      WB_SANDBOX_SOCKET: /var/run/docker.sock
+      WB_SANDBOX_WORKSPACE_ROOT: "${PWD}/data/workspaces"
+      WB_SANDBOX_NETWORK: ${WB_SANDBOX_NETWORK:-none}
+      WB_SANDBOX_UID: "1000"
+      WB_SANDBOX_GID: "1000"
+    volumes:
+      # Host and container paths must match: the Docker daemon bind-mounts the
+      # per-run workspace by its host path when it creates sandbox containers.
+      - ${PWD}/data:${PWD}/data
+      - /var/run/docker.sock:/var/run/docker.sock
+      - type: volume
+        source: gitea-config
+        target: /run/gitea-config
+        read_only: true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/api/auth/config"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  gitea-data:
+  gitea-config:

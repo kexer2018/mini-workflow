@@ -1,0 +1,16 @@
+.git
+.codegraph
+.idea
+.vscode
+data
+bin
+dist
+prototype
+docs
+web/node_modules
+web/dist
+web/.vite
+*.log
+.env
+.env.*
+!.env.example

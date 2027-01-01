@@ -218,6 +218,23 @@ func verifyGitea(giteaURL, username, password string) (giteaUser, bool, error) {
 	return u, true, nil
 }
 
+// giteaAdminToken resolves the optional Gitea admin token from the environment
+// or from a mounted secret file (used by the Compose deployment).
+func giteaAdminToken() string {
+	if tok := strings.TrimSpace(os.Getenv("WB_GITEA_ADMIN_TOKEN")); tok != "" {
+		return tok
+	}
+	path := strings.TrimSpace(os.Getenv("WB_GITEA_ADMIN_TOKEN_FILE"))
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
 // createGiteaUser registers a user in Gitea through the admin API. It requires
 // WB_GITEA_ADMIN_TOKEN. reachable=false means network/endpoint failure and the
 // caller may apply the dev fallback; reachable=true with err means Gitea
@@ -385,7 +402,7 @@ func (s *Service) Login(in LoginInput) (Session, bool, error) {
 		}
 		// 已同步到 Gitea 的本地账号：用相同凭据换取访问令牌，失败则保留旧令牌
 		if local.GiteaLinked && local.GiteaURL != "" && provider == "gitea" && giteaURL == local.GiteaURL {
-			if tok, terr := createGiteaToken(giteaURL, local.Username, in.Password); terr == nil {
+			if tok, terr := createGiteaToken(s.giteaTransportURL(giteaURL), local.Username, in.Password); terr == nil {
 				s.storeUserToken(local.Username, tok)
 			}
 		}
@@ -400,7 +417,7 @@ func (s *Service) Login(in LoginInput) (Session, bool, error) {
 	if provider == "github" {
 		gu, reachable, verifyErr = verifyGitHub(username, in.Password)
 	} else {
-		gu, reachable, verifyErr = verifyGitea(giteaURL, username, in.Password)
+		gu, reachable, verifyErr = verifyGitea(s.giteaTransportURL(giteaURL), username, in.Password)
 	}
 	if verifyErr != nil && reachable {
 		return Session{}, false, verifyErr
@@ -428,7 +445,7 @@ func (s *Service) Login(in LoginInput) (Session, bool, error) {
 	}
 	if provider == "gitea" {
 		// 换取个人访问令牌用于后续仓库 / Issue / PR 操作
-		tok, terr := createGiteaToken(giteaURL, username, in.Password)
+		tok, terr := createGiteaToken(s.giteaTransportURL(giteaURL), username, in.Password)
 		if terr != nil {
 			return Session{}, false, errf(http.StatusBadGateway, "GITEA_TOKEN_FAILED", "Gitea 登录成功但创建访问令牌失败: "+terr.Error())
 		}
@@ -491,16 +508,16 @@ func (s *Service) Register(in RegisterInput) (RegisterResult, error) {
 	}
 
 	result := RegisterResult{}
-	adminToken := strings.TrimSpace(os.Getenv("WB_GITEA_ADMIN_TOKEN"))
+	adminToken := giteaAdminToken()
 	giteaToken := ""
 	if adminToken != "" {
-		linked, _, cerr := createGiteaUser(giteaURL, adminToken, username, email, in.Password, displayName)
+		linked, _, cerr := createGiteaUser(s.giteaTransportURL(giteaURL), adminToken, username, email, in.Password, displayName)
 		if cerr != nil {
 			return RegisterResult{}, cerr
 		}
 		result.GiteaLinked = linked
 		if linked {
-			tok, terr := createGiteaToken(giteaURL, username, in.Password)
+			tok, terr := createGiteaToken(s.giteaTransportURL(giteaURL), username, in.Password)
 			if terr != nil {
 				return RegisterResult{}, errf(http.StatusBadGateway, "GITEA_TOKEN_FAILED", "Gitea 用户已创建但生成访问令牌失败: "+terr.Error())
 			}

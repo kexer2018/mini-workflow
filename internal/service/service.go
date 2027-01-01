@@ -71,6 +71,26 @@ type Config struct {
 	// GiteaURL is the pre-configured code hosting endpoint shown on the login
 	// page and used when the client leaves the Gitea URL blank.
 	GiteaURL string
+	// GiteaInternalURL is the optional server-side endpoint used for Gitea API
+	// and git operations when GiteaURL is only reachable from the browser
+	// (for example a container name on the Compose network).
+	GiteaInternalURL string
+}
+
+// giteaTransportURL maps the browser-facing Gitea address to the server-side
+// endpoint. Only the configured public URL is rewritten; other user-supplied
+// Gitea instances are used as-is.
+func (s *Service) giteaTransportURL(publicURL string) string {
+	internal := strings.TrimRight(strings.TrimSpace(s.Config.GiteaInternalURL), "/")
+	if internal == "" {
+		return publicURL
+	}
+	pub := strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	configured := strings.TrimRight(strings.TrimSpace(s.Config.GiteaURL), "/")
+	if pub == "" || (configured != "" && strings.EqualFold(pub, configured)) {
+		return internal
+	}
+	return publicURL
 }
 
 func DefaultConfig() Config {

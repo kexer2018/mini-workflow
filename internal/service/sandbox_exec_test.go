@@ -48,6 +48,20 @@ func initGitWorkspace(t *testing.T) string {
 	return dir
 }
 
+func TestCleanCloneURLRebasesToServerBase(t *testing.T) {
+	repo := model.Repository{FullName: "kexer/demo", CloneURL: "http://localhost:3000/kexer/demo.git"}
+	if got := cleanCloneURL(cloneAuth{baseURL: "http://gitea:3000"}, repo); got != "http://gitea:3000/kexer/demo.git" {
+		t.Fatalf("cross-host clone url = %q", got)
+	}
+	if got := cleanCloneURL(cloneAuth{baseURL: "http://localhost:3000"}, repo); got != repo.CloneURL {
+		t.Fatalf("same-host clone url = %q", got)
+	}
+	repo.CloneURL = ""
+	if got := cleanCloneURL(cloneAuth{baseURL: "http://gitea:3000"}, repo); got != "http://gitea:3000/kexer/demo.git" {
+		t.Fatalf("fallback clone url = %q", got)
+	}
+}
+
 func TestApplyWorkspaceChangesProtectsPaths(t *testing.T) {
 	ws := initGitWorkspace(t)
 	repo := model.Repository{ProtectedPaths: []string{".gitea/workflows/**"}}

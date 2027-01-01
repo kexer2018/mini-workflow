@@ -564,7 +564,7 @@ func (s *Service) giteaClientForUser(username, fallbackURL string) (*giteaClient
 	if baseURL == "" {
 		return nil, errf(http.StatusConflict, "GITEA_NOT_LINKED", "当前账号未记录 Gitea 地址，请重新登录")
 	}
-	return newGiteaClient(baseURL, token), nil
+	return newGiteaClient(s.giteaTransportURL(baseURL), token), nil
 }
 
 func (s *Service) giteaForRepo(username string, repo model.Repository) (*giteaClient, error) {

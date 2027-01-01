@@ -104,6 +104,7 @@ func main() {
 	}
 	cfg.SandboxGitInsecureTLS = strings.TrimSpace(os.Getenv("WB_SANDBOX_GIT_INSECURE_TLS")) == "1"
 	cfg.GiteaURL = strings.TrimRight(strings.TrimSpace(os.Getenv("WB_GITEA_URL")), "/")
+	cfg.GiteaInternalURL = strings.TrimRight(strings.TrimSpace(os.Getenv("WB_GITEA_INTERNAL_URL")), "/")
 	svc := service.New(st, cfg)
 	svc.Start()
 	srv := httpapi.New(svc, distDir)
