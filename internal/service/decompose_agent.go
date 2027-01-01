@@ -25,6 +25,9 @@ const (
 	dshMaxArchiveEntries = 10000
 	dshMaxRepos          = 8
 	dshMaxTasks          = 10
+	dshMaxTaskFiles      = 5
+	dshMaxTaskLines      = 400
+	dshEvidenceOverlap   = 0.6
 )
 
 type decomposeAC struct {
@@ -74,6 +77,9 @@ type dshDecomposeTask struct {
 	Summary            string          `json:"summary"`
 	Goal               string          `json:"goal"`
 	RepoID             string          `json:"repo_id"`
+	EstimatedFiles     int             `json:"estimated_files"`
+	EstimatedLines     int             `json:"estimated_lines"`
+	SplitReason        string          `json:"split_reason"`
 	ScopeIn            []string        `json:"scope_in"`
 	ScopeOut           []string        `json:"scope_out"`
 	Evidence           []string        `json:"evidence"`
@@ -84,50 +90,58 @@ type dshDecomposeTask struct {
 	Reason             string          `json:"reason"`
 }
 
+type decomposeOutcome struct {
+	Feasibility string
+	Summary     string
+	Questions   []string
+	Drafts      []decomposeDraft
+}
+
 const dshDecomposeRules = `你正在执行只读需求拆解。工作区里是需求关联仓库的完整代码快照（每个仓库一个目录），你只能读取和搜索文件，不能修改文件、执行命令或询问用户。
 必须先阅读各仓库的 README、目录结构、入口/路由/模型、已有测试，再决定如何拆解；不要只看目录名猜测。
-拆解规则：
-- 一个任务 = 一个仓库 + 一个可独立评审合并的变更 + 一个可验证结果；跨仓库必须拆成多个任务。
-- 不按“改 model / 改接口 / 写测试”这种技术层拆，一个行为的实现和测试放在同一任务里。
-- 优先 3-8 个任务，最多 10 个；任务过大（预计超过 3 个核心文件或 300 行改动）应继续拆分，过小的机械步骤应合并。
-- 每个任务必须给出至少 1 条可验证的验收标准，以及至少 1 个真实存在的工作区相对路径作为 evidence。
+必须遵循已注入的《需求拆解与粒度控制》Skill：先判断可行性；在保证任务可独立合并的前提下尽量少拆（默认 1-4 个任务）；禁止按技术层拆；合并/拆分规则与 evidence、规模估算要求以 Skill 为准。
+- feasibility=needs_clarification：只输出 1-3 个关键 questions，tasks 必须为空数组，不要硬凑任务。
+- feasibility=infeasible：tasks 必须为空数组，在 summary 说明与现状的冲突和可行替代方案。
+- feasibility=ready：每个任务必须对应一个仓库、一个可独立评审合并的 PR；每个任务必须给出至少 1 条可验证验收标准、至少 1 个真实存在的工作区相对路径作为 evidence，以及 estimated_files/estimated_lines 规模估算。
+- 任务预计超过 5 个核心文件或 400 行改动时必须继续拆分；输出多个任务时每个任务必须填写 split_reason，说明为什么值得独立成一个 PR；evidence 高度重叠的任务优先合并。
 - 不要输出无法从代码中确认的结论；不确定的内容写入 risk。
 - 最终回复只输出一个 JSON 对象，不要输出 Markdown 代码围栏或解释文字。格式：
-{"tasks":[{"title":"任务标题","goal":"目标说明","summary":"一句话摘要","repo_id":"仓库 repo_id","scope_in":["范围内"],"scope_out":["不包含"],"evidence":["相对仓库根目录的真实路径"],"acceptance_criteria":[{"id":"AC1","text":"可观察行为","verify":"验证命令或人工检查步骤"}],"verification":["验证方式"],"depends_on":["依赖的任务标题"],"risk":"风险或待确认项","reason":"为什么这样拆分"}]}`
+{"feasibility":"ready|needs_clarification|infeasible","summary":"可行性/拆解概述","questions":["待澄清问题"],"tasks":[{"title":"任务标题","goal":"目标说明","summary":"一句话摘要","repo_id":"仓库 repo_id","estimated_files":2,"estimated_lines":80,"split_reason":"仅多任务时必填","scope_in":["范围内"],"scope_out":["不包含"],"evidence":["相对仓库根目录的真实路径"],"acceptance_criteria":[{"id":"AC1","text":"可观察行为","verify":"验证命令或人工检查步骤"}],"verification":["验证方式"],"depends_on":["依赖的任务标题"],"risk":"风险或待确认项","reason":"为什么这样拆"}]}`
 
-func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, reqBody string, repos []model.Repository) ([]decomposeDraft, map[string]any, error) {
+func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, reqBody string, repos []model.Repository) (decomposeOutcome, map[string]any, error) {
+	var zero decomposeOutcome
 	if len(repos) == 0 {
-		return nil, nil, fmt.Errorf("需求没有可用于拆解的仓库")
+		return zero, nil, fmt.Errorf("需求没有可用于拆解的仓库")
 	}
 	if len(repos) > dshMaxRepos {
-		return nil, nil, fmt.Errorf("关联仓库超过 %d 个，无法一次读取全部仓库上下文", dshMaxRepos)
+		return zero, nil, fmt.Errorf("关联仓库超过 %d 个，无法一次读取全部仓库上下文", dshMaxRepos)
 	}
 	llm, err := s.newLLMClient(asst)
 	if err != nil {
-		return nil, nil, err
+		return zero, nil, err
 	}
 	root, err := os.MkdirTemp("", "mini-workflow-dsh-*")
 	if err != nil {
-		return nil, nil, fmt.Errorf("创建临时工作区失败: %w", err)
+		return zero, nil, fmt.Errorf("创建临时工作区失败: %w", err)
 	}
 	defer os.RemoveAll(root)
 	workspace := filepath.Join(root, "workspace")
 	dshHome := filepath.Join(root, "home")
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
-		return nil, nil, err
+		return zero, nil, err
 	}
 	if err := os.MkdirAll(dshHome, 0o700); err != nil {
-		return nil, nil, err
+		return zero, nil, err
 	}
 
 	repoDirs, err := s.prepareDecomposeWorkspace(workspace, repos, run.Requester)
 	if err != nil {
-		return nil, nil, fmt.Errorf("准备只读仓库上下文失败: %w", err)
+		return zero, nil, fmt.Errorf("准备只读仓库上下文失败: %w", err)
 	}
 	patchPath := filepath.Join(root, "dsh-patch.yml")
 	systemPrompt := buildDSHDecomposeSystemPrompt(s.assistantSystemPrompt(asst, "decompose"))
 	if err := os.WriteFile(patchPath, []byte(buildDSHPatch(llm.kind, llm.baseURL, llm.model, systemPrompt)), 0o600); err != nil {
-		return nil, nil, fmt.Errorf("写入 dsh 配置失败: %w", err)
+		return zero, nil, fmt.Errorf("写入 dsh 配置失败: %w", err)
 	}
 	prompt := buildDSHDecomposePrompt(reqTitle, reqBody, repos, repoDirs)
 
@@ -168,21 +182,21 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 	}
 	res, err := runDSH(ctx, req)
 	if err != nil {
-		return nil, nil, err
+		return zero, nil, err
 	}
-	drafts, verr := parseDSHDecomposeResult(res.FinalText, repos, workspace, repoDirs)
+	outcome, verr := parseDSHDecomposeResult(res.FinalText, repos, workspace, repoDirs)
 	repairAttempts := 0
 	if verr != nil {
 		repairAttempts = 1
 		req.SessionID = res.SessionID
-		req.Prompt = "上一次回复未通过任务契约校验：" + verr.Error() + "\n请基于同一工作区重新检查相关文件，只输出修正后的完整 JSON 对象（不要 Markdown 围栏）。"
+		req.Prompt = "上一次回复未通过需求拆解契约校验：" + verr.Error() + "\n请基于同一工作区重新检查相关文件，遵守《需求拆解与粒度控制》Skill，只输出修正后的完整 JSON 对象（不要 Markdown 围栏）。"
 		res, err = runDSH(ctx, req)
 		if err != nil {
-			return nil, nil, fmt.Errorf("任务契约修复重试失败: %v", err)
+			return zero, nil, fmt.Errorf("任务契约修复重试失败: %v", err)
 		}
-		drafts, verr = parseDSHDecomposeResult(res.FinalText, repos, workspace, repoDirs)
+		outcome, verr = parseDSHDecomposeResult(res.FinalText, repos, workspace, repoDirs)
 		if verr != nil {
-			return nil, nil, fmt.Errorf("拆解结果未通过校验: %w", verr)
+			return zero, nil, fmt.Errorf("拆解结果未通过校验: %w", verr)
 		}
 	}
 
@@ -193,9 +207,14 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 		"tool_call_count": len(res.ToolCalls),
 		"tools":           uniqueToolNames(res.ToolCalls),
 		"repair_attempts": repairAttempts,
-		"task_count":      len(drafts),
+		"task_count":      len(outcome.Drafts),
+		"feasibility":     outcome.Feasibility,
+		"skills":          assistantSkillRefs(asst, "decompose"),
 	}
-	return drafts, meta, nil
+	if len(outcome.Questions) > 0 {
+		meta["questions"] = outcome.Questions
+	}
+	return outcome, meta, nil
 }
 
 func uniqueToolNames(calls []string) []string {
@@ -446,19 +465,49 @@ func buildDSHPatch(kind, baseURL, modelName, systemPrompt string) string {
 	return b.String()
 }
 
-func parseDSHDecomposeResult(text string, repos []model.Repository, workspace string, repoDirs map[string]string) ([]decomposeDraft, error) {
+func parseDSHDecomposeResult(text string, repos []model.Repository, workspace string, repoDirs map[string]string) (decomposeOutcome, error) {
+	var out decomposeOutcome
 	var parsed struct {
-		Tasks []dshDecomposeTask `json:"tasks"`
+		Feasibility string             `json:"feasibility"`
+		Summary     string             `json:"summary"`
+		Questions   []string           `json:"questions"`
+		Tasks       []dshDecomposeTask `json:"tasks"`
 	}
 	raw := extractJSON(text)
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return nil, fmt.Errorf("模型返回的任务拆解不是合法 JSON: %w", err)
+		return out, fmt.Errorf("模型返回的任务拆解不是合法 JSON: %w", err)
+	}
+	out.Feasibility = strings.ToLower(strings.TrimSpace(parsed.Feasibility))
+	if out.Feasibility == "" {
+		out.Feasibility = "ready"
+	}
+	switch out.Feasibility {
+	case "ready", "needs_clarification", "infeasible":
+	default:
+		return out, fmt.Errorf("feasibility 非法: %q", parsed.Feasibility)
+	}
+	out.Summary = truncateRunes(strings.TrimSpace(parsed.Summary), 1000)
+	out.Questions = cleanList(parsed.Questions)
+	if len(out.Questions) > 5 {
+		out.Questions = out.Questions[:5]
+	}
+	for i := range out.Questions {
+		out.Questions[i] = truncateRunes(out.Questions[i], 300)
+	}
+	if out.Feasibility != "ready" {
+		if len(parsed.Tasks) > 0 {
+			return out, fmt.Errorf("feasibility=%s 时不应返回 tasks", out.Feasibility)
+		}
+		if out.Feasibility == "needs_clarification" && len(out.Questions) == 0 {
+			return out, fmt.Errorf("needs_clarification 至少需要 1 个 questions")
+		}
+		return out, nil
 	}
 	if len(parsed.Tasks) == 0 {
-		return nil, fmt.Errorf("没有返回任何任务")
+		return out, fmt.Errorf("没有返回任何任务")
 	}
 	if len(parsed.Tasks) > dshMaxTasks {
-		return nil, fmt.Errorf("任务数量超过上限 %d", dshMaxTasks)
+		return out, fmt.Errorf("任务数量超过上限 %d", dshMaxTasks)
 	}
 	aliases := map[string]model.Repository{}
 	for _, r := range repos {
@@ -466,11 +515,12 @@ func parseDSHDecomposeResult(text string, repos []model.Repository, workspace st
 		aliases[strings.ToLower(r.Name)] = r
 		aliases[strings.ToLower(r.FullName)] = r
 	}
-	out := make([]decomposeDraft, 0, len(parsed.Tasks))
+	multi := len(parsed.Tasks) > 1
+	out.Drafts = make([]decomposeDraft, 0, len(parsed.Tasks))
 	for i, t := range parsed.Tasks {
 		title := strings.TrimSpace(t.Title)
 		if title == "" {
-			return nil, fmt.Errorf("第 %d 个任务缺少 title", i+1)
+			return out, fmt.Errorf("第 %d 个任务缺少 title", i+1)
 		}
 		if len([]rune(title)) > 120 {
 			title = string([]rune(title)[:120])
@@ -484,23 +534,23 @@ func parseDSHDecomposeResult(text string, repos []model.Repository, workspace st
 			summary = goal
 		}
 		if goal == "" {
-			return nil, fmt.Errorf("任务「%s」缺少目标说明", title)
+			return out, fmt.Errorf("任务「%s」缺少目标说明", title)
 		}
 		repoID := strings.TrimSpace(t.RepoID)
 		repo, ok := aliases[strings.ToLower(repoID)]
 		if !ok {
-			return nil, fmt.Errorf("任务「%s」引用了不存在的仓库 repo_id=%q", title, repoID)
+			return out, fmt.Errorf("任务「%s」引用了不存在的仓库 repo_id=%q", title, repoID)
 		}
 		dir := repoDirs[repo.ID]
 		if dir == "" {
-			return nil, fmt.Errorf("仓库 %s 不在本次只读工作区中", repo.FullName)
+			return out, fmt.Errorf("仓库 %s 不在本次只读工作区中", repo.FullName)
 		}
 		evidence, err := normalizeEvidence(t.Evidence, workspace, dir)
 		if err != nil {
-			return nil, fmt.Errorf("任务「%s」%w", title, err)
+			return out, fmt.Errorf("任务「%s」%w", title, err)
 		}
 		if len(evidence) == 0 {
-			return nil, fmt.Errorf("任务「%s」缺少 evidence", title)
+			return out, fmt.Errorf("任务「%s」缺少 evidence", title)
 		}
 		acs := make([]decomposeAC, 0, len(t.AcceptanceCriteria))
 		for j, ac := range t.AcceptanceCriteria {
@@ -522,7 +572,17 @@ func parseDSHDecomposeResult(text string, repos []model.Repository, workspace st
 			}
 		}
 		if len(acs) == 0 {
-			return nil, fmt.Errorf("任务「%s」至少需要 1 条 acceptance_criteria", title)
+			return out, fmt.Errorf("任务「%s」至少需要 1 条 acceptance_criteria", title)
+		}
+		if t.EstimatedFiles <= 0 || t.EstimatedLines <= 0 {
+			return out, fmt.Errorf("任务「%s」缺少 estimated_files/estimated_lines 规模估算", title)
+		}
+		if t.EstimatedFiles > dshMaxTaskFiles || t.EstimatedLines > dshMaxTaskLines {
+			return out, fmt.Errorf("任务「%s」预计改动过大(约 %d 个核心文件/%d 行)，应拆分为可独立评审合并的任务", title, t.EstimatedFiles, t.EstimatedLines)
+		}
+		splitReason := strings.TrimSpace(t.SplitReason)
+		if multi && splitReason == "" {
+			return out, fmt.Errorf("任务「%s」缺少 split_reason(多个任务必须说明为什么值得独立成一个 PR，否则应合并)", title)
 		}
 		verifyList := cleanList(t.Verification)
 		if len(verifyList) == 0 {
@@ -538,11 +598,11 @@ func parseDSHDecomposeResult(text string, repos []model.Repository, workspace st
 		if reason == "" {
 			reason = "基于仓库上下文分析"
 		}
-		bodyMD := buildDecomposeBodyMD(goal, scopeIn, scopeOut, evidence, acs, verifyList, dependsOn, risk)
+		bodyMD := buildDecomposeBodyMD(goal, scopeIn, scopeOut, evidence, acs, verifyList, dependsOn, risk, t.EstimatedFiles, t.EstimatedLines, splitReason)
 		if len([]rune(summary)) > 500 {
 			summary = string([]rune(summary)[:500])
 		}
-		out = append(out, decomposeDraft{
+		out.Drafts = append(out.Drafts, decomposeDraft{
 			Title:              title,
 			Summary:            summary,
 			BodyMD:             bodyMD,
@@ -556,9 +616,49 @@ func parseDSHDecomposeResult(text string, repos []model.Repository, workspace st
 			Verification:       verifyList,
 			DependsOn:          dependsOn,
 			Risk:               risk,
+			EstimatedFiles:     t.EstimatedFiles,
+			EstimatedLines:     t.EstimatedLines,
+			SplitReason:        splitReason,
 		})
 	}
+	for i := range len(out.Drafts) {
+		for j := i + 1; j < len(out.Drafts); j++ {
+			a, b := out.Drafts[i], out.Drafts[j]
+			if a.RepoID != b.RepoID {
+				continue
+			}
+			if evidenceOverlap(a.Evidence, b.Evidence) >= dshEvidenceOverlap {
+				return out, fmt.Errorf("任务「%s」与「%s」的 evidence 高度重叠，应合并为同一任务或补充各自独立的改动面", a.Title, b.Title)
+			}
+		}
+	}
 	return out, nil
+}
+
+func evidenceOverlap(a, b []string) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	setA := make(map[string]struct{}, len(a))
+	for _, p := range a {
+		setA[p] = struct{}{}
+	}
+	setB := make(map[string]struct{}, len(b))
+	inter := 0
+	for _, p := range b {
+		if _, ok := setB[p]; ok {
+			continue
+		}
+		setB[p] = struct{}{}
+		if _, ok := setA[p]; ok {
+			inter++
+		}
+	}
+	union := len(setA) + len(setB) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
 }
 
 func cleanList(in []string) []string {
@@ -624,9 +724,15 @@ func isDigits(s string) bool {
 	return true
 }
 
-func buildDecomposeBodyMD(goal string, scopeIn, scopeOut, evidence []string, acs []decomposeAC, verification, dependsOn []string, risk string) string {
+func buildDecomposeBodyMD(goal string, scopeIn, scopeOut, evidence []string, acs []decomposeAC, verification, dependsOn []string, risk string, estimatedFiles, estimatedLines int, splitReason string) string {
 	var b strings.Builder
 	b.WriteString("## 目标\n" + goal + "\n")
+	if estimatedFiles > 0 || estimatedLines > 0 {
+		fmt.Fprintf(&b, "\n## 规模估算\n- 约 %d 个核心文件 / %d 行改动\n", estimatedFiles, estimatedLines)
+	}
+	if splitReason != "" {
+		b.WriteString("\n## 拆分理由\n" + splitReason + "\n")
+	}
 	if len(scopeIn) > 0 || len(scopeOut) > 0 {
 		b.WriteString("\n## 范围\n")
 		if len(scopeIn) > 0 {

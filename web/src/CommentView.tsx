@@ -126,17 +126,31 @@ function DecompositionPayload({ p }: { p: CommentPayload }) {
   const suggestedName = (t: Record<string, unknown>) => String(t.suggested_repo_name || t.suggested_repo_id || '-');
   const engine = typeof p.engine === 'string' ? p.engine : '';
   const agent = p.agent && typeof p.agent === 'object' ? (p.agent as Record<string, unknown>) : null;
+  const feasibility = typeof p.feasibility === 'string' ? p.feasibility : 'ready';
+  const feasibilityLabel = feasibility === 'needs_clarification' ? '待澄清' : feasibility === 'infeasible' ? '暂不可行' : '';
+  const analysis = typeof p.analysis === 'string' ? p.analysis : '';
+  const questions = Array.isArray(p.questions) ? p.questions.map(String) : [];
   return (
     <div className="payload-card decomposition">
       <div className="payload-head">
-        <Badge color="violet">
-          {engine === 'dsh' ? '只读 Agent 拆解' : '拆解结果'} · {tasks.length} 个草稿任务
+        <Badge color={feasibility === 'needs_clarification' ? 'amber' : feasibility === 'infeasible' ? 'red' : 'violet'}>
+          {engine === 'dsh' ? '只读 Agent 拆解' : '拆解结果'}
+          {feasibilityLabel ? ` · ${feasibilityLabel}` : ''} · {tasks.length} 个草稿任务
         </Badge>
         {engine === 'dsh' && agent?.session_id ? (
           <span className="payload-sub mono">session {String(agent.session_id).slice(0, 18)}</span>
         ) : null}
       </div>
       <div className="payload-summary">{p.summary || '已完成需求拆解。'}</div>
+      {analysis && analysis !== p.summary ? <div className="payload-summary">{analysis}</div> : null}
+      {questions.length > 0 ? (
+        <div className="warn-line">
+          <b>需要澄清：</b>
+          <ul className="decomp-ac">
+            {questions.map((q, i) => <li key={i}>{q}</li>)}
+          </ul>
+        </div>
+      ) : null}
       {typeof p.fallback_reason === 'string' && p.fallback_reason ? (
         <div className="warn-line">Agent 拆解失败，已降级：{p.fallback_reason}</div>
       ) : null}
@@ -157,6 +171,11 @@ function DecompositionPayload({ p }: { p: CommentPayload }) {
                       {t.human_edited ? <> <Badge color="slate">人工已修改</Badge></> : null}
                     </div>
                     <div className="draft-sub">{String(t.summary || '')}</div>
+                    {Number(t.estimated_files) > 0 || Number(t.estimated_lines) > 0 ? (
+                      <div className="draft-evidence">
+                        <span className="muted">规模估算：~{String(t.estimated_files ?? '?')} 个核心文件 / ~{String(t.estimated_lines ?? '?')} 行</span>
+                      </div>
+                    ) : null}
                     {acs.length > 0 ? (
                       <ul className="decomp-ac">
                         {acs.map((ac, i) => (
@@ -178,23 +197,32 @@ function DecompositionPayload({ p }: { p: CommentPayload }) {
                   <Badge color="blue">{suggestedName(t)}</Badge>
                   <span className="score">置信度 {String(t.score ?? '-')}</span>
                   <div className="draft-reason">{String(t.reason || '')}</div>
+                  {t.split_reason ? <div className="draft-reason">拆分理由：{String(t.split_reason)}</div> : null}
                 </div>
               </div>
             );
           })}
         </div>
       ) : (
-        <div className="empty small">暂无草稿任务。</div>
+        <div className="empty small">
+          {feasibility === 'needs_clarification'
+            ? '请先澄清上述问题，再重新拆解。'
+            : feasibility === 'infeasible'
+              ? '当前需求暂不可行，未生成草稿任务。'
+              : '暂无草稿任务。'}
+        </div>
       )}
-      <div className="payload-foot">
-        <button
-          type="button"
-          className="btn small"
-          onClick={() => document.getElementById('tasks-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
-        >
-          去任务卡片
-        </button>
-      </div>
+      {tasks.length > 0 ? (
+        <div className="payload-foot">
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => document.getElementById('tasks-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+          >
+            去任务卡片
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

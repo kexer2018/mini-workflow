@@ -705,20 +705,24 @@ export function RequirementDetailPage() {
   // 任务绑定仓库限定为需求创建时绑定的仓库;旧需求无绑定记录时回退为全部仓库。
   const taskRepoChoices = requirementRepos.length ? requirementRepos : repos;
   const comments = commentsData?.items || [];
+  const commentCount = comments.filter((c) => c.author.type !== 'system').length;
+  const activityCount = comments.length - commentCount;
   const activeRuns = [...(runsData?.running || []), ...(runsData?.queued || [])].filter((r) => r.requirement_id === id);
   const [statusLabel, statusColor] = REQ_STATUS_LABEL[requirement.display_status] || [requirement.display_status, 'slate'];
   const submitted = progress.submitted_pr;
 
-  // AI 建议仓库默认作为待确认草稿选中;用户显式改动后以 draftPicks 为准。
-  const pickedForTask = (task: Task): string[] =>
-    draftPicks[task.id] !== undefined ? draftPicks[task.id] : task.suggestion ? [task.suggestion.repo_id] : [];
+  // 绑定确认后仓库即锁定;仅未绑定的草稿任务可调整待确认仓库。
+  const pickedForTask = (task: Task): string[] => {
+    if (task.bindings.length > 0) return [];
+    return draftPicks[task.id] !== undefined ? draftPicks[task.id] : task.suggestion ? [task.suggestion.repo_id] : [];
+  };
   const draftUnboundIds = (taskId: string, task: Task) =>
     pickedForTask(task).filter((rid) => !task.bindings.some((b) => b.repository_id === rid));
   const pendingBindings = tasks.reduce((sum, t) => sum + draftUnboundIds(t.id, t).length, 0);
 
   const togglePick = (taskId: string, repoId: string) => {
     const task = tasks.find((t) => t.id === taskId);
-    if (!task || task.bindings.some((b) => b.repository_id === repoId)) return;
+    if (!task || task.bindings.length > 0 || task.bindings.some((b) => b.repository_id === repoId)) return;
     setDraftPicks((prev) => {
       const cur = prev[taskId] !== undefined ? prev[taskId] : task.suggestion ? [task.suggestion.repo_id] : [];
       return { ...prev, [taskId]: cur.includes(repoId) ? cur.filter((x) => x !== repoId) : [...cur, repoId] };
@@ -728,7 +732,7 @@ export function RequirementDetailPage() {
     let adopted = 0;
     const next = { ...draftPicks };
     tasks.forEach((t) => {
-      if (!t.suggestion) return;
+      if (!t.suggestion || t.bindings.length > 0) return;
       const repoId = t.suggestion.repo_id;
       if (t.bindings.some((b) => b.repository_id === repoId)) return;
       const cur = next[t.id] || [];
@@ -740,20 +744,37 @@ export function RequirementDetailPage() {
     setDraftPicks(next);
     toast(adopted ? `已采纳 ${adopted} 条 AI 建议,可继续手动调整` : '没有新的 AI 建议可采纳');
   };
-  const confirmBindings = () =>
-    run('bindings', async () => {
-      const items = tasks
-        .map((t) => ({ task_id: t.id, repository_ids: draftUnboundIds(t.id, t) }))
-        .filter((it) => it.repository_ids.length > 0);
+  const submitBindings = (
+    items: { task_id: string; repository_ids: string[] }[],
+    actionKey: string,
+    clearedTaskIds: string[],
+  ) =>
+    run(actionKey, async () => {
       if (!items.length) {
         toast.info('没有新的绑定需要创建');
         return;
       }
       await api(`/api/requirements/${id}/bindings`, { method: 'POST', body: { items }, idempotencyKey: uidempotencyKey() });
-      setDraftPicks({});
+      setDraftPicks((prev) => {
+        const next = { ...prev };
+        for (const taskId of clearedTaskIds) delete next[taskId];
+        return next;
+      });
       toast.info(`已提交 ${items.reduce((n, it) => n + it.repository_ids.length, 0)} 条绑定,正在创建 Issue...`);
       await refresh();
     });
+  const confirmBindings = () => {
+    const items = tasks
+      .map((t) => ({ task_id: t.id, repository_ids: draftUnboundIds(t.id, t) }))
+      .filter((it) => it.repository_ids.length > 0);
+    void submitBindings(items, 'bindings', items.map((it) => it.task_id));
+  };
+  const confirmTaskBinding = (task: Task) => {
+    const repositoryIds = draftUnboundIds(task.id, task);
+    if (!repositoryIds.length) return;
+    void submitBindings([{ task_id: task.id, repository_ids: repositoryIds }], `bind-${task.id}`, [task.id]);
+  };
+  const bindingsBusy = busyAction === 'bindings' || (typeof busyAction === 'string' && busyAction.startsWith('bind-'));
 
   const quickDecompose = () =>
     run('decompose', async () => {
@@ -951,37 +972,50 @@ export function RequirementDetailPage() {
             <div className="head-actions">
               <button type="button" className="btn small" onClick={() => setModal({ type: 'task-create' })}>+ 新增任务</button>
               <button type="button" className="btn small" onClick={adoptAllSuggestions}>采纳全部 AI 建议</button>
-              <button type="button" className="btn primary small" onClick={confirmBindings} disabled={pendingBindings === 0 || busyAction === 'bindings'}>
-                {busyAction === 'bindings' ? '提交中...' : `确认绑定并创建 Issue${pendingBindings ? ` (${pendingBindings})` : ''}`}
+              <button type="button" className="btn primary small" onClick={confirmBindings} disabled={pendingBindings === 0 || bindingsBusy}>
+                {busyAction === 'bindings' ? '提交中...' : `确认全部绑定并创建 Issue${pendingBindings ? ` (${pendingBindings})` : ''}`}
               </button>
             </div>
           </div>
           <div className="task-list">
-            {tasks.map((t) => {
+            {tasks.map((t, idx) => {
               const [stLabel, stColor] = TASK_STATUS_META[t.status] || [t.status, 'slate'];
               const draftUnbound = draftUnboundIds(t.id, t);
               const editable = t.status !== 'done' && t.status !== 'closed';
               const deletable = t.bindings.length === 0;
+              const locked = t.bindings.length > 0;
               return (
-                <div className="task-row" key={t.id}>
+                <div className={`task-row ${locked ? 'is-bound' : 'is-unbound'}`} key={t.id}>
                   <div className="task-main">
-                    <div className="task-title-row">
-                      <span className="task-title">{t.title}</span>
-                      <Badge color={stColor}>{stLabel}</Badge>
-                      {t.source === 'manual' ? <Badge color="blue">人工新增</Badge> : null}
-                      {t.human_edited ? <Badge color="slate">人工已修改</Badge> : null}
-                      {editable || deletable ? (
-                        <span className="task-row-actions">
-                          {editable ? (
-                            <button type="button" className="btn small ghost task-mini-btn" onClick={() => setModal({ type: 'task-edit', task: t })} title="编辑任务标题与说明">编辑</button>
+                    <div className="task-head">
+                      <div className="task-index">
+                        <span className="task-index-num">T{String(idx + 1).padStart(2, '0')}</span>
+                        <span className="task-index-line" />
+                      </div>
+                      <div className="task-head-body">
+                        <div className="task-title-row">
+                          <span className="task-title">{t.title}</span>
+                          <Badge color={stColor}>{stLabel}</Badge>
+                          {t.source === 'manual' ? <Badge color="blue">人工新增</Badge> : null}
+                          {t.human_edited ? <Badge color="slate">人工已修改</Badge> : null}
+                          {editable || deletable ? (
+                            <span className="task-row-actions">
+                              {editable ? (
+                                <button type="button" className="btn small ghost task-mini-btn" onClick={() => setModal({ type: 'task-edit', task: t })} title="编辑任务标题与说明">
+                                  <Icon name="task" />编辑
+                                </button>
+                              ) : null}
+                              {deletable ? (
+                                <button type="button" className="btn small ghost task-mini-btn" onClick={() => setModal({ type: 'task-delete', task: t })} title="删除未绑定仓库的草稿任务">
+                                  <Icon name="trash" />删除
+                                </button>
+                              ) : null}
+                            </span>
                           ) : null}
-                          {deletable ? (
-                            <button type="button" className="btn small ghost task-mini-btn" onClick={() => setModal({ type: 'task-delete', task: t })} title="删除未绑定仓库的草稿任务">删除</button>
-                          ) : null}
-                        </span>
-                      ) : null}
+                        </div>
+                        <div className="task-sub">{t.summary}</div>
+                      </div>
                     </div>
-                    <div className="task-sub">{t.summary}</div>
                     {t.body_md && t.body_md !== t.summary ? (
                       <details className="task-detail">
                         <summary>验收标准、范围与证据</summary>
@@ -989,30 +1023,82 @@ export function RequirementDetailPage() {
                       </details>
                     ) : null}
                     <TaskProgressSteps task={t} />
-                    <div className="task-bind-row">
-                      <span className="task-bind-label">绑定仓库</span>
-                      <div className="task-bind-chips">
-                        {draftUnbound.map((rid) => (
-                          <span className="repo-pick-chip" key={rid}>
-                            <span className="mono">{repoName(rid)}</span>
-                            {t.suggestion?.repo_id === rid ? <span className="suggest-mini">AI 建议</span> : null}
-                            <button type="button" className="chip-x" title="移除" onClick={() => togglePick(t.id, rid)}>×</button>
-                          </span>
-                        ))}
-                        <button type="button" className="btn small ghost" onClick={() => setModal({ type: 'repo-picker', taskId: t.id })}>
-                          {t.bindings.length ? '添加仓库' : draftUnbound.length ? '调整绑定' : '选择仓库'}
-                        </button>
+                    <div className={`task-bind-panel ${locked ? 'is-locked' : draftUnbound.length ? 'is-pending' : 'is-empty'}`}>
+                      <div className="task-bind-head">
+                        <span className="task-bind-label"><Icon name="repo" />仓库绑定</span>
+                        <span className={`task-bind-state ${locked ? 'is-locked' : draftUnbound.length ? 'is-pending' : ''}`}>
+                          {locked ? '已锁定' : draftUnbound.length ? `待确认 · ${draftUnbound.length}` : '未选择'}
+                        </span>
                       </div>
+                      {locked ? (
+                        <div className="task-bind-locked">
+                          {t.bindings.map((b) => (
+                            <span className="repo-lock-chip" key={b.id}>
+                              <Icon name="issue" />
+                              <span className="mono">{b.repository_name}</span>
+                              <span className="repo-lock-meta">#{b.issue_number || '…'}</span>
+                            </span>
+                          ))}
+                          <span className="task-bind-hint">Issue 创建后绑定锁定，不可更换仓库</span>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="task-bind-chips">
+                            {draftUnbound.map((rid) => (
+                              <span className="repo-pick-chip" key={rid}>
+                                <span className="mono">{repoName(rid)}</span>
+                                {t.suggestion?.repo_id === rid ? <span className="suggest-mini">AI 建议</span> : null}
+                                <button type="button" className="chip-x" title="移除" onClick={() => togglePick(t.id, rid)}>×</button>
+                              </span>
+                            ))}
+                            {draftUnbound.length === 0 ? <span className="task-bind-empty">还没有选择仓库</span> : null}
+                            <button type="button" className="repo-add-btn" onClick={() => setModal({ type: 'repo-picker', taskId: t.id })}>
+                              <Icon name="plus" />{draftUnbound.length ? '调整仓库' : '选择仓库'}
+                            </button>
+                          </div>
+                          <div className="task-bind-actions">
+                            <span className="task-bind-hint">确认后自动创建 Issue，绑定后不可更改</span>
+                            {draftUnbound.length > 0 ? (
+                              <button
+                                type="button"
+                                className="btn small primary task-bind-confirm"
+                                onClick={() => confirmTaskBinding(t)}
+                                disabled={bindingsBusy}
+                              >
+                                {busyAction === `bind-${t.id}` ? '提交中...' : `确认绑定 · 创建 Issue${draftUnbound.length > 1 ? ` (${draftUnbound.length})` : ''}`}
+                              </button>
+                            ) : null}
+                          </div>
+                        </>
+                      )}
                     </div>
                     {t.suggestion ? (
-                      <div className="suggest-line">AI 建议:{t.suggestion.repo_name} · 置信度 {t.suggestion.score.toFixed(2)} — {t.suggestion.reason}</div>
+                      <div className={`suggestion-card ${locked ? 'is-locked' : ''}`}>
+                        <div className="suggestion-rail"><Icon name="spark" /></div>
+                        <div className="suggestion-content">
+                          <div className="suggestion-head">
+                            <span className="suggestion-label">AI 拆解建议</span>
+                            <span className="suggestion-repo mono">{t.suggestion.repo_name}</span>
+                            <span className="suggestion-score">置信度 {t.suggestion.score.toFixed(2)}</span>
+                          </div>
+                          <div className="suggestion-reason">{t.suggestion.reason}</div>
+                        </div>
+                      </div>
                     ) : (
-                      <div className="suggest-line manual">人工新增任务 · 暂无仓库建议</div>
+                      <div className="suggestion-card is-manual">
+                        <div className="suggestion-rail"><Icon name="task" /></div>
+                        <div className="suggestion-content">
+                          <div className="suggestion-reason">人工新增任务 · 暂无仓库建议</div>
+                        </div>
+                      </div>
                     )}
                   </div>
                   <div className="task-side">
-                    <div className="task-side-label">Issue / 派发</div>
-                    {t.bindings.length ? (
+                    <div className="task-side-head">
+                      <span className="task-side-label">ISSUE / 派发</span>
+                      <span className={`task-side-state ${locked ? 'is-live' : ''}`}>{locked ? '已连接' : '待绑定'}</span>
+                    </div>
+                    {locked ? (
                       t.bindings.map((b) => {
                         const issueLabel = `${b.repository_name}#${b.issue_number || '…'}`;
                         let stBadge: [string, string];
@@ -1047,7 +1133,11 @@ export function RequirementDetailPage() {
                         );
                       })
                     ) : (
-                      <div className="bind-empty muted small">尚未绑定 Issue</div>
+                      <div className="bind-empty-state">
+                        <div className="bind-empty-orb"><Icon name="issue" /></div>
+                        <div>等待仓库绑定</div>
+                        <span>确认仓库后自动创建 Issue</span>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1063,7 +1153,7 @@ export function RequirementDetailPage() {
                 <h2>评论与活动</h2>
                 <p>人类与 AI 共用同一条时间线，输入 @ 调用助手</p>
               </div>
-              <Badge color="slate">{comments.length} 条</Badge>
+              <Badge color="slate">{commentCount} 条评论{activityCount > 0 ? ` · ${activityCount} 条活动` : ''}</Badge>
             </div>
             <div className="divider" />
             <div className="timeline comment-list">

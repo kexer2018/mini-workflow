@@ -85,6 +85,9 @@ func (s *Service) completeDecompose(run model.Run) error {
 	created := 0
 	engineName := "llm"
 	fallbackReason := ""
+	feasibility := "ready"
+	analysis := ""
+	questions := []string{}
 	var agentMeta map[string]any
 	if existing == 0 {
 		asst, aerr := s.getAssistantForUser("req", run.Requester)
@@ -93,9 +96,12 @@ func (s *Service) completeDecompose(run model.Run) error {
 		}
 		var drafts []decomposeDraft
 		if strings.TrimSpace(s.Config.DSHBin) != "" {
-			agentDrafts, meta, derr := s.dshDecompose(run, asst, reqTitle, reqBody, repos)
+			outcome, meta, derr := s.dshDecompose(run, asst, reqTitle, reqBody, repos)
 			if derr == nil {
-				drafts = agentDrafts
+				drafts = outcome.Drafts
+				feasibility = outcome.Feasibility
+				analysis = outcome.Summary
+				questions = outcome.Questions
 				engineName = "dsh"
 				agentMeta = meta
 			} else {
@@ -165,6 +171,15 @@ func (s *Service) completeDecompose(run model.Run) error {
 			if d.Risk != "" {
 				tp["risk"] = d.Risk
 			}
+			if d.EstimatedFiles > 0 {
+				tp["estimated_files"] = d.EstimatedFiles
+			}
+			if d.EstimatedLines > 0 {
+				tp["estimated_lines"] = d.EstimatedLines
+			}
+			if d.SplitReason != "" {
+				tp["split_reason"] = d.SplitReason
+			}
 			payloadTasks = append(payloadTasks, tp)
 			s.Hub.Publish("task.updated", map[string]any{"task_id": id, "requirement_id": run.RequirementID, "action": "created"})
 		}
@@ -173,14 +188,33 @@ func (s *Service) completeDecompose(run model.Run) error {
 	if fallbackReason != "" {
 		summaryText += " 只读 Agent 拆解失败，已降级到基础拆解。"
 	}
+	switch feasibility {
+	case "needs_clarification":
+		summaryText = "需求需要澄清，暂未生成任务草稿。"
+		if analysis != "" {
+			summaryText = analysis
+		}
+	case "infeasible":
+		summaryText = "需求当前不可行，未生成任务草稿。"
+		if analysis != "" {
+			summaryText = analysis
+		}
+	}
 	payload := map[string]any{
 		"version": 1, "type": "decomposition",
-		"summary": summaryText,
-		"tasks":   payloadTasks,
-		"engine":  engineName,
+		"summary":     summaryText,
+		"tasks":       payloadTasks,
+		"engine":      engineName,
+		"feasibility": feasibility,
 		"repo_context": map[string]any{
 			"indexed": indexedRepos, "fallback": fallbackRepos,
 		},
+	}
+	if analysis != "" {
+		payload["analysis"] = analysis
+	}
+	if len(questions) > 0 {
+		payload["questions"] = questions
 	}
 	if agentMeta != nil {
 		payload["agent"] = agentMeta
@@ -192,9 +226,16 @@ func (s *Service) completeDecompose(run model.Run) error {
 		s.finishComment(run.PlaceholderCommentID, payload)
 		s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "done", "requirement_id": run.RequirementID})
 	}
-	s.addNotification("run_finished", fmt.Sprintf("需求助手已完成拆解:%s(%d 个草稿任务)", reqTitle, created), "/requirements/"+run.RequirementID)
+	notifText := fmt.Sprintf("需求助手已完成拆解:%s(%d 个草稿任务)", reqTitle, created)
+	switch feasibility {
+	case "needs_clarification":
+		notifText = "需求助手需要澄清:" + reqTitle
+	case "infeasible":
+		notifText = "需求助手评估需求暂不可行:" + reqTitle
+	}
+	s.addNotification("run_finished", notifText, "/requirements/"+run.RequirementID)
 	s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": run.RequirementID})
-	s.audit("decompose.complete", "requirement", run.RequirementID, map[string]any{"tasks": created})
+	s.audit("decompose.complete", "requirement", run.RequirementID, map[string]any{"tasks": created, "feasibility": feasibility})
 	s.runEmitSucceeded(run, nil)
 	return nil
 }
@@ -227,7 +268,7 @@ func (s *Service) llmDecompose(llm *llmClient, asst model.Assistant, reqTitle, r
 	}
 	user := fmt.Sprintf("需求标题: %s\n\n需求正文:\n%s\n\n%s", reqTitle, reqBody, b.String())
 	system := s.assistantSystemPrompt(asst, "decompose")
-	system += "\n\n只输出 JSON 对象,不要输出多余文字。格式: {\"tasks\":[{\"title\":\"任务标题\",\"summary\":\"任务说明\",\"repo_id\":\"仓库 repo_id\",\"reason\":\"建议理由\"}]}。最多 8 个任务。"
+	system += "\n\n只输出 JSON 对象,不要输出多余文字。遵循注入的拆解 Skill 粒度原则：在保证任务可独立合并的前提下尽量少拆，禁止按技术层拆分。格式: {\"tasks\":[{\"title\":\"任务标题\",\"summary\":\"任务说明\",\"repo_id\":\"仓库 repo_id\",\"reason\":\"建议理由\"}]}。最多 8 个任务。"
 	reply, err := llm.complete(system, user)
 	if err != nil {
 		return nil, err

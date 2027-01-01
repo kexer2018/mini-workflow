@@ -27,9 +27,9 @@ Mini Workflow 是一个以 Gitea 为起点的 **AI 原生研发工作台**：把
 |---|---|
 | 登录与账号 | `/login` 先选代码托管平台（GitHub / Gitea）再填凭据；本地账号 PBKDF2 校验，GitHub 调 `/user` 校验 PAT，Gitea 调自建实例 `/api/v1/user` 校验账号密码；`/register` 创建本地账号并可选同步 Gitea Admin API；HttpOnly session Cookie + CSRF；退出登录 |
 | 需求与附件 | 需求列表/详情、Markdown 正文、创建需求时通过「添加关联项」弹窗关联一个或多个代码仓库及其具体分支（必须选择分支；AI 拆解仅在这些仓库内匹配）、附件上传、异步解析状态（`pending → parsing → ready/failed`，图片 `skipped`）、vision 能力提示 |
-| AI 拆解与人工定稿 | 拆解前由后台 `repo_index` 作业为绑定仓库构建并缓存代码快照索引（目录树 / README / 关键文件与符号；快照 10 分钟内复用，过期自动刷新），索引未就绪时拆解 run 保持排队并显示「等待仓库索引」，失败则回退元数据匹配；`@需求助手 拆解需求` 基于索引片段做关键词召回并生成结构化草稿任务与仓库建议；人类可编辑标题/说明、新增人工任务、删除未绑定草稿；编辑已绑定 Issue 的任务会模拟投递 Issue 同步 |
-| 仓库绑定与异步 Issue | 任务×仓库多选绑定；确认后异步创建 Issue（`creating → open` 回填 `repo#number`），失败可重试同步；未建 Issue 不能派发 |
-| AI 助手与 Skill | 需求/开发/评审/运维四个业务账号；Provider/Model/System Prompt/vision 配置；Skill 版本化；工具白名单服务端固定 |
+| AI 拆解与人工定稿 | 拆解前由后台 `repo_index` 作业为绑定仓库构建并缓存代码快照索引（目录树 / README / 关键文件与符号；快照 10 分钟内复用，过期自动刷新），索引未就绪时拆解 run 保持排队并显示「等待仓库索引」，失败则回退元数据匹配；未配置 DSH 时 `@需求助手 拆解需求` 基于索引摘要生成结构化草稿任务与仓库建议；配置 `WB_DSH_BIN` 后改用只读 Agent 读取关联仓库完整源码，按内置 Skill《需求拆解与粒度控制》输出可行性（ready/needs_clarification/infeasible）、真实 evidence、验收标准、规模估算与拆分理由；人类可编辑标题/说明、新增人工任务、删除未绑定草稿；编辑已绑定 Issue 的任务会模拟投递 Issue 同步 |
+| 仓库绑定与异步 Issue | 任务×仓库多选绑定（确认前可调整；确认后仓库绑定锁定不可追加/更换，需其他仓库请新建任务）；确认后异步创建 Issue（`creating → open` 回填 `repo#number`），失败可重试同步；未建 Issue 不能派发 |
+| AI 助手与 Skill | 需求/开发/评审/运维四个业务账号；Provider/Model/System Prompt/vision 配置；Skill 版本化（自定义可编辑，内置只读 Skill《需求拆解与粒度控制》注入需求助手）；工具白名单服务端固定 |
 | 资源感知运行队列 | 沙箱槽位（2）、per-user running 上限（3）、provider 并发、worker 容量；公平轮转排队；四类等待原因（槽位/配额/模型并发/worker）；排队位次实时计算；取消排队/运行 |
 | 运行可观测 | `/runs` 运行队列页：宿主槽位/CPU/内存/模型并发/工作区磁盘指标、排队中任务、运行中进度（phase/步进/最新步骤）、最近终态；Run 详情轨迹 |
 | 开发助手 | 沙箱内 mock 执行、CollectPatch、分支推送、自动创建 PR、双栏 Diff、CI Check 投影（`lint`/`unit-test`/`typecheck`） |
@@ -189,8 +189,17 @@ docker build -t wb-sandbox:v1.4.2 -f deploy/sandbox/Dockerfile deploy/sandbox
 - Docker Runtime 通过 Docker Engine API（unix socket）实现；本地开发机无 Docker daemon 时会显示降级提示，而不是假装容器运行；
 - Process 兜底仅隔离工作目录，不隔离文件系统/网络/进程权限，**不能作为生产隔离**；
 - 开发助手目前通过结构化 JSON 变更 + 沙箱测试/修复闭环执行，尚未接入通用多轮 tool-calling 循环（`sandbox_exec` 工具由宿主编排调用）；
-- `dsh` 需求拆解仍是宿主只读临时工作区进程（P2 再容器化）；
+- `dsh` 需求拆解仍是宿主只读临时工作区进程（P2 再容器化）；本机 `dsh` 版本需支持 headless JSON 协议（`>= 0.4`），不满足时会降级到基础拆解并在评论显示 `fallback_reason`；
+- 未设置 `WB_DSH_BIN` 时需求拆解只使用仓库索引摘要（路径/类型/摘要/符号 + README 摘要），不读取源码正文，也不会伪造 evidence；
 - Gitea commit status 仅投影读取，rerun/日志仍需在 Gitea 侧操作。
+
+## 需求拆解：源码上下文、可行性与粒度控制
+
+- **源码上下文**：需求拆解默认走 `llmDecompose`，只读取仓库快照索引（路径/类型/摘要/符号 + README 摘要），不读源码正文；配置 `WB_DSH_BIN` 后改用只读 Agent，把需求关联仓库绑定分支的完整快照解压到临时只读工作区，模型可读取/搜索源码，且 `evidence` 必须是工作区真实路径。
+- **内置只读 Skill**：需求助手内置《需求拆解与粒度控制》（代码内置，不写入数据库种子，所有用户可见但不可编辑），定义：先判断可行性再拆解；一个任务 = 一次可独立评审合并的 PR；默认 1-4 个任务，多任务必须填写 `split_reason`；禁止按技术层拆分；明确合并优先与拆分条件；任务必须带 evidence、验收标准、规模估算和风险。
+- **可行性出口**：只读 Agent 输出 `feasibility=ready|needs_clarification|infeasible`。需要澄清时只给 1-3 个关键问题且不生成任务；不可行时说明与现状冲突及替代方案且不生成任务；拆解评论卡片展示「待澄清/暂不可行」与问题列表。
+- **粒度硬校验**：DSH 解析器校验任务数（1..10）、规模估算（超过 5 个核心文件或 400 行拒绝并要求拆分）、多任务 `split_reason`、同仓库任务 evidence Jaccard ≥ 0.6 判为高度重叠并要求合并、evidence 路径真实存在且不越界、每任务至少 1 条验收标准；校验失败先自动做 1 次修复重试。
+- **降级规则**：DSH 失败降级到 `llmDecompose` 时评论 payload 记录 `fallback_reason`；无源码上下文的路径只产出粗粒度候选任务，不得声称已验证实现细节。
 
 ## 本地 OrbStack 一键部署（推荐）
 
@@ -258,7 +267,7 @@ go build -o bin/mini-workflow ./cmd/server && ./bin/mini-workflow
 | `WB_GITEA_ADMIN_TOKEN_FILE` | 空 | 可选。从文件读取 admin token（优先级低于 `WB_GITEA_ADMIN_TOKEN`）；Compose 由 `gitea-init` 自动生成 |
 | `WB_LLM_API_KEY` | 空 | OpenAI-compatible / Anthropic LLM 凭据（或按 Provider 设置 `WB_DEEPSEEK_API_KEY` / `WB_OPENAI_API_KEY` / `WB_ANTHROPIC_API_KEY`）。未配置时 implement / review / fix_findings / CI 诊断 run 会失败 |
 | `WB_LLM_BASE_URL` | 按 Provider 默认 | 可选，覆盖 LLM API Base URL（用于私有网关 / 本地 compatible 服务） |
-| `WB_DSH_BIN` | 空 | 可选。设置后需求拆解改用 DeepSeek Harness 只读 Agent（需要 `dsh >= 0.4`，并先完成模型配置）；在只读临时工作区中读取关联仓库上下文，输出带证据/验收标准/依赖的任务契约。不设置则沿用原 LLM 拆解 |
+| `WB_DSH_BIN` | 空 | 可选。设置后需求拆解改用 DeepSeek Harness 只读 Agent（需要 `dsh >= 0.4`，并先完成模型配置）；在只读临时工作区中读取关联仓库完整源码，按内置 Skill《需求拆解与粒度控制》输出可行性（ready/needs_clarification/infeasible）、带证据/验收标准/规模估算/拆分理由的任务契约。不设置则沿用只读索引摘要的 LLM 拆解，不读取源码正文 |
 | `WB_DSH_TIMEOUT_SEC` | `300` | DeepSeek Harness 单次需求拆解超时（秒） |
 | `WB_SANDBOX_MODE` | `auto` | 沙箱运行时：`auto` 探测 Docker，失败降级 `process`；或强制 `docker` / `process` |
 | `WB_SANDBOX_IMAGE` | `wb-sandbox:v1.4.2` | Docker 沙箱镜像（`deploy/sandbox/Dockerfile`） |

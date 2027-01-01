@@ -51,6 +51,9 @@ type decomposeDraft struct {
 	Verification       []string      `json:"verification,omitempty"`
 	DependsOn          []string      `json:"depends_on,omitempty"`
 	Risk               string        `json:"risk,omitempty"`
+	EstimatedFiles     int           `json:"estimated_files,omitempty"`
+	EstimatedLines     int           `json:"estimated_lines,omitempty"`
+	SplitReason        string        `json:"split_reason,omitempty"`
 }
 
 var requirementStopBigrams = map[string]bool{

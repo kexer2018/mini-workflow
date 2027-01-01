@@ -586,6 +586,7 @@ type Skill struct {
 	AppliesTo   string `json:"applies_to"`
 	ContentMD   string `json:"content_md"`
 	Version     int    `json:"version"`
+	Builtin     bool   `json:"builtin,omitempty"`
 	CreatedAt   string `json:"created_at,omitempty"`
 	UpdatedAt   string `json:"updated_at,omitempty"`
 }

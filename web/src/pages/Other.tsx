@@ -563,8 +563,16 @@ export function AssistantsPage() {
                         <div className="skill-name2">{s.name}</div>
                         <div className="skill-meta2">applies_to: {s.applies_to} · v{s.version}{s.updated_at ? ` · 更新于 ${fmtDateTime(s.updated_at).slice(5)}` : ''}</div>
                       </div>
-                      <Badge color="slate">已启用</Badge>
-                      <button type="button" className="btn small ghost" disabled={!canEdit} onClick={() => setSkillModal({ assistant: selected, skill: s })}>编辑</button>
+                      <Badge color={s.builtin ? 'violet' : 'slate'}>{s.builtin ? '内置' : '已启用'}</Badge>
+                      <button
+                        type="button"
+                        className="btn small ghost"
+                        disabled={!canEdit || !!s.builtin}
+                        title={s.builtin ? '内置 Skill 只读' : undefined}
+                        onClick={() => !s.builtin && setSkillModal({ assistant: selected, skill: s })}
+                      >
+                        编辑
+                      </button>
                     </div>
                   ))}
                   <div className="call-foot">
@@ -601,7 +609,7 @@ export function AssistantsPage() {
           <div className="panel-head">
             <div>
               <h2>Skill 库 <span className="badge slate" style={{ marginLeft: 4 }}>{allSkills.length}</span></h2>
-              <p>全部业务助手的版本化 .md Skill；仅 admin 可修改，版本条件防并发覆盖</p>
+              <p>全部业务助手的版本化 .md Skill；内置 Skill 只读，自定义 Skill 仅 admin 可修改，版本条件防并发覆盖</p>
             </div>
             <button type="button" className="btn small primary" disabled={!canEdit || !selected} onClick={() => selected && setSkillModal({ assistant: selected, skill: null })}>
               <Icon name="plus" />新建 Skill
@@ -618,8 +626,16 @@ export function AssistantsPage() {
                     <div className="skill-name2">{skill.name} <span className="mini-tag">{assistant.name}</span></div>
                     <div className="skill-meta2">applies_to: {skill.applies_to} · v{skill.version}{skill.description ? ` · ${skill.description}` : ''}{skill.updated_at ? ` · 更新于 ${fmtDateTime(skill.updated_at)}` : ''}</div>
                   </div>
-                  <Badge color="slate">已启用</Badge>
-                  <button type="button" className="btn small ghost" disabled={!canEdit} onClick={() => setSkillModal({ assistant, skill })}>编辑</button>
+                  <Badge color={skill.builtin ? 'violet' : 'slate'}>{skill.builtin ? '内置' : '已启用'}</Badge>
+                  <button
+                    type="button"
+                    className="btn small ghost"
+                    disabled={!canEdit || !!skill.builtin}
+                    title={skill.builtin ? '内置 Skill 只读' : undefined}
+                    onClick={() => !skill.builtin && setSkillModal({ assistant, skill })}
+                  >
+                    编辑
+                  </button>
                 </div>
               ))}
             </div>

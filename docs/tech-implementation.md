@@ -572,6 +572,13 @@ run(ctx, run):
 - 结果注入 prompt 的候选列表（`id, name, description, language, tags, readme 摘要, score, matched_keywords`），模型在 `propose_tasks` 输出 `suggested_repo_id/reason`；服务端校验 `suggested_repo_id ∈ 候选集`（否则保留文本理由并置空建议）。
 - 拆解 publish 同事务创建草稿任务（`status=draft`，`source_run_id + source_seq` 唯一防重放），持久化 `suggested_repo_id/suggested_score/suggested_reason/suggestion_meta`；评论 payload 中 tasks 引用真实 `task_id`；人采纳/拒绝建议记录到 `task_repo_binding.suggestion_score/reason` 与 `audit_log`（确认绑定时匹配建议仓库即视为采纳），作为检索/提示词的离线评测改进数据。v1 不引入向量库。
 
+**需求拆解质量契约（v1.6 补设计）**：
+- **源码上下文双路径**：配置 `WB_DSH_BIN` 时走只读 Agent（`dshDecompose`）：宿主按绑定仓库/分支下载 tar.gz 快照并解压到临时只读工作区（限制 ≤8 仓库、压缩 50MB、解压 100MB、10000 文件），模型只能读/搜索，`evidence` 必须是工作区真实路径；未配置 DSH 时的 `llmDecompose` 只拿仓库快照索引（`path/kind/summary/symbols` + README 摘要），不读源码正文，只用于粗粒度建议，不伪造 evidence。DSH 失败降级时评论 payload 记录 `fallback_reason` 与 `repo_context.indexed/fallback`。
+- **内置只读 Skill**：需求助手内置《需求拆解与粒度控制》（`builtinSkillDefs`，代码内置、不落 DB 种子；通过 `assistantSystemPrompt(..., "decompose")` 注入稳定前缀；所有用户在 Skill 库/助手配置中可见但不可编辑，`NewSkillVersion` 返回 403 `SKILL_BUILTIN_READONLY`）。内容：先可行性后拆解；一个任务 = 一个仓库 + 一个可独立评审合并的 PR；默认 1-4 个任务，多任务需 `split_reason`；合并优先与拆分条件；禁止按技术层拆；实现与测试同任务；evidence、验收标准、规模估算与风险显式。
+- **可行性出口**：DSH 顶层输出 `feasibility=ready|needs_clarification|infeasible`、`summary`、`questions[]`。`needs_clarification` 必须至少 1 个问题且 `tasks=[]`；`infeasible` 同样不建任务并在 `summary` 说明冲突/替代方案；评论 payload 保存 `feasibility/analysis/questions` 并渲染「待澄清/暂不可行」与问题列表，不创建草稿任务/绑定。
+- **粒度硬校验（`parseDSHDecomposeResult`，失败触发 1 次修复重试）**：任务数 1..10；每任务必须有 `estimated_files`/`estimated_lines`，预估超过 5 个核心文件或 400 行拒绝并提示拆分；多任务时每任务必须有 `split_reason`（否则提示合并）；同仓库任务 evidence 集合 Jaccard ≥ 0.6 判为高度重叠，拒绝并提示合并；evidence 必须真实存在且拒绝绝对路径/`..` 越界；每任务至少 1 条验收标准；仓库必须属于本次关联仓库。冲突/重叠校验失败由修复提示让模型基于同一工作区重写 JSON，不静默接受坏拆解。
+- **回归评测**：固定需求样例 + 期望 PR 边界，观察平均任务数、人工合并比例、evidence 合法率、任务返工/PR 拒绝率、仓库建议命中率；prompt/Skill 改动跑回归，目标是“最少 PR 数下成功交付率最高”。
+
 **结构化输出校验**：
 - 评审/拆解/诊断强制走 tool call（`write_findings` / `propose_tasks` / `write_diagnose`）而非自由 JSON；
 - 服务端 schema 校验 + 与输入 diff 交叉校验：`file_path` 必须 ∈ 本次改动文件，`line_start..line_end` 必须落在新文件行数内（删除文件按旧行号）；非法 finding 丢弃并记录，最多 1 次"修正重试"；
@@ -581,7 +588,7 @@ run(ctx, run):
 - diff token 估算 > `review_chunk_tokens`（默认 24k）→ 按文件分组切块（最多 4 块，单块同样预算），每块独立调用（共享同一 system/skill 前缀，走 prompt cache），最后聚合 summary + 合并 findings（按文件去重）；每块 findings 都归入同一 `review_result`（`chunked=true`）。
 - 超过 40 个文件或 4 块仍超 → `chunked=true, skipped_files=[...]`，门禁视同"评审未完全覆盖"（需要人类确认或阻断，配置 `allow_partial_review=false` 默认阻断）。
 
-**Skill**：`skill_version` 固定到 run；单文件 ≤32KB、仅 `.md`；上传/编辑仅 admin；内容 hash 版本化；注入按 token 预算截断；保存 assistant/skill 校验 `version/updated_at`（冲突 409），`allowed_tools` 服务端固定；provider 列表从 `GET /api/providers` 读取。
+**Skill**：`skill_version` 固定到 run；单文件 ≤32KB、仅 `.md`；上传/编辑仅 admin；内容 hash 版本化；注入按 token 预算截断；保存 assistant/skill 校验 `version/updated_at`（冲突 409），`allowed_tools` 服务端固定；provider 列表从 `GET /api/providers` 读取。需求助手的《需求拆解与粒度控制》是代码内置只读 Skill，与用户 Skill 按“内置在前、用户在后”稳定顺序拼入 system prefix；内置版本不可修改（403），拆解 meta 记录本次注入的 `skills[{id,name,version,builtin?}]`。
 
 **评测**：见 §7.3（golden schema + runner 规格），每次 prompt/skill 改动跑回归。
 
@@ -905,7 +912,7 @@ func CheckMergeGate(in MergeGateInput) MergeGateResult // {Allowed, Reasons, Nee
 - 槽位 SQL 并发（N goroutine 争抢不超过上限；lease 过期+grace；单用户 running 上限与 queued 不计入；host_id 维度）；资源感知调度（沙箱槽位满时 decompose/review/diagnose 仍可 claim；provider permit 满时保持 queued 且 wait_reason 正确；队列公平顺序与 `/api/runs` 位次一致）；
 - 沙箱真 Docker：创建/exec/CollectPatch/Release；容器与卷删除；workspace 大小检查；egress 不通公网仅通代理；`--network none` 解析容器执行抽取；worker 心跳/宿主快照写入与 `/api/host/status` 聚合一致（含 provider inflight、disk statfs、失联 worker 过滤）；
 - 工作流：MockProvider 全链；**单 worker 进程内 N=10 并发 run goroutine 真并行**（MockProvider 延迟 200ms 时总时长 ≈ N/并发上限 而非 N×）；活跃 run 唯一索引并发触发（N 个 goroutine 只成功 1 个 queued；同 PR fix 并发只成功 1 个）；发布失败 → `retryable` + `retry-publish` 后成功且 **Provider 调用次数不增加**；崩溃恢复（kill worker 后 requeue，PR/评论/投影不重复）；取消释放槽位；`fix_findings` 失败/取消回滚 findings 且保留系统评论；旧 review stale 后门禁关闭；
-- 绑定/Issue outbox：批量确认幂等（重复请求不重复 binding）、outbox 重试按 marker 不重复建 Issue、失败置 failed 可 sync-issues 重试；拆解 publish 重放不重复建草稿任务（`source_run_id/source_seq`）；
+- 绑定/Issue outbox：批量确认幂等（重复请求不重复 binding）、**任务一旦存在 binding，新增其他仓库返回 409 `TASK_BINDING_LOCKED`（确认后仓库集合锁定；同仓库重复提交幂等跳过）**、outbox 重试按 marker 不重复建 Issue、失败置 failed 可 sync-issues 重试；拆解 publish 重放不重复建草稿任务（`source_run_id/source_seq`）；
 - 任务人工管理：`POST /api/requirements/{id}/tasks`（manual/draft）、`PATCH /api/tasks/{id}`（保留 suggestion、置 edited_by/at、写评论/审计/SSE；绑定 open issue 时 outbox `issue.update_requested` 幂等调用 UpdateIssue；`done/closed` 409 `TASK_LOCKED`）、`DELETE /api/tasks/{id}`（无 binding/run/PR 才成功，否则 409；已绑定任务不可删）；拆解评论渲染按 live 任务字段并过滤已删除草稿；
 - webhook：带 marker/user 重复投递/bot 作者/外部无 marker 四类分支 + 重放 apply 幂等；外部评论按 external_comment_id 去重；issue closed 更新 binding/task；
 - 评论/附件：需求时间线聚合 requirement+task 评论与分页；占位评论 stream payload 阶段更新；附件大小/类型/页数/解压比边界；解析状态机 pending→parsing→ready/failed、解析超时失败不阻塞创建需求、SSE `attachment.updated`。

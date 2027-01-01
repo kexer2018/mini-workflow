@@ -262,7 +262,7 @@ func (s *Service) requirementProgress(tasks []model.Task) model.RequirementProgr
 func (s *Service) requirementCounts(reqID string, tasks []model.Task) model.RequirementCounts {
 	c := model.RequirementCounts{Tasks: len(tasks)}
 	_ = s.DB.QueryRow(`SELECT count(DISTINCT p.id) FROM pull_requests p JOIN tasks t ON t.id=p.task_id WHERE t.requirement_id=?`, reqID).Scan(&c.PRs)
-	_ = s.DB.QueryRow(`SELECT count(*) FROM comments c WHERE (c.scope_type='requirement' AND c.scope_id=?) OR (c.scope_type='task' AND c.scope_id IN (SELECT id FROM tasks WHERE requirement_id=?))`, reqID, reqID).Scan(&c.Comments)
+	_ = s.DB.QueryRow(`SELECT count(*) FROM comments c WHERE c.author_type <> 'system' AND ((c.scope_type='requirement' AND c.scope_id=?) OR (c.scope_type='task' AND c.scope_id IN (SELECT id FROM tasks WHERE requirement_id=?)))`, reqID, reqID).Scan(&c.Comments)
 	return c
 }
 
@@ -1078,7 +1078,8 @@ func (s *Service) ConfirmBindings(reqID string, items []BindingConfirmItem) (Bin
 	if _, err := s.GetRequirement(reqID); err != nil {
 		return BindingConfirmResult{}, err
 	}
-	var created []createdBinding
+	var planned []createdBinding
+	seen := map[string]bool{}
 	for _, it := range items {
 		if it.TaskID == "" {
 			continue
@@ -1088,6 +1089,8 @@ func (s *Service) ConfirmBindings(reqID string, items []BindingConfirmItem) (Bin
 		if err != nil || taskReq != reqID {
 			return BindingConfirmResult{}, errf(http.StatusBadRequest, "INVALID_TASK", "任务不存在或不属于该需求")
 		}
+		var boundCount int
+		_ = s.DB.QueryRow(`SELECT count(*) FROM task_bindings WHERE task_id=?`, it.TaskID).Scan(&boundCount)
 		for _, repoID := range it.RepositoryIDs {
 			if _, err := s.getRepo(repoID); err != nil {
 				return BindingConfirmResult{}, errf(http.StatusBadRequest, "INVALID_REPO", "仓库不存在")
@@ -1097,17 +1100,28 @@ func (s *Service) ConfirmBindings(reqID string, items []BindingConfirmItem) (Bin
 			if exists > 0 {
 				continue
 			}
-			id := s.nextID("b")
-			_, err := s.DB.Exec(`INSERT INTO task_bindings(id,task_id,repository_id,issue_state,created_at) VALUES(?,?,?,?,?)`,
-				id, it.TaskID, repoID, model.IssueCreating, nowRFC())
-			if err != nil {
-				return BindingConfirmResult{}, err
+			if boundCount > 0 {
+				return BindingConfirmResult{}, errf(http.StatusConflict, "TASK_BINDING_LOCKED", "任务已绑定仓库，绑定后不可更改；如需其他仓库请新建任务")
 			}
-			created = append(created, createdBinding{ID: id, TaskID: it.TaskID, RepoID: repoID})
+			key := it.TaskID + "|" + repoID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			planned = append(planned, createdBinding{ID: s.nextID("b"), TaskID: it.TaskID, RepoID: repoID})
 		}
 	}
-	if len(created) == 0 {
+	if len(planned) == 0 {
 		return BindingConfirmResult{}, errf(http.StatusBadRequest, "NO_NEW_BINDINGS", "没有新的绑定需要创建")
+	}
+	created := make([]createdBinding, 0, len(planned))
+	for _, pb := range planned {
+		_, err := s.DB.Exec(`INSERT INTO task_bindings(id,task_id,repository_id,issue_state,created_at) VALUES(?,?,?,?,?)`,
+			pb.ID, pb.TaskID, pb.RepoID, model.IssueCreating, nowRFC())
+		if err != nil {
+			return BindingConfirmResult{}, err
+		}
+		created = append(created, pb)
 	}
 	c := s.addSystemComment("requirement", reqID, fmt.Sprintf("已确认 %d 条任务×仓库绑定:正在 Gitea 中创建 Issue(issue_state=creating)...", len(created)))
 	for _, cb := range created {

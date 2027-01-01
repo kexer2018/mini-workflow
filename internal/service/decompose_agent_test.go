@@ -28,10 +28,12 @@ func makeTestRepo(t *testing.T) (string, []model.Repository, map[string]string) 
 
 func TestParseDSHDecomposeResultBuildsContract(t *testing.T) {
 	ws, repos, dirs := makeTestRepo(t)
-	text := `{"tasks":[{
+	text := `{"feasibility":"ready","summary":"接口可变更","tasks":[{
 		"title":"新增订单查询接口",
 		"goal":"提供按订单号查询接口并在无权限时返回 403",
 		"repo_id":"repo-api",
+		"estimated_files":2,
+		"estimated_lines":90,
 		"scope_in":["GET /orders/:id","权限校验"],
 		"scope_out":["订单创建"],
 		"evidence":["src/main.go:12"],
@@ -43,10 +45,14 @@ func TestParseDSHDecomposeResultBuildsContract(t *testing.T) {
 		"depends_on":["订单模型迁移"],
 		"risk":"现有鉴权中间件行为需确认"
 	}]}`
-	drafts, err := parseDSHDecomposeResult(text, repos, ws, dirs)
+	outcome, err := parseDSHDecomposeResult(text, repos, ws, dirs)
 	if err != nil {
 		t.Fatalf("parse failed: %v", err)
 	}
+	if outcome.Feasibility != "ready" || outcome.Summary != "接口可变更" {
+		t.Fatalf("unexpected outcome metadata: %+v", outcome)
+	}
+	drafts := outcome.Drafts
 	if len(drafts) != 1 {
 		t.Fatalf("want 1 draft, got %d", len(drafts))
 	}
@@ -60,7 +66,10 @@ func TestParseDSHDecomposeResultBuildsContract(t *testing.T) {
 	if len(d.AcceptanceCriteria) != 2 || d.AcceptanceCriteria[1].Verify != "人工验证" {
 		t.Fatalf("acceptance criteria not normalized: %#v", d.AcceptanceCriteria)
 	}
-	for _, want := range []string{"## 目标", "## 范围", "## 证据", "## 验收标准", "AC1", "src/main.go", "订单模型迁移", "现有鉴权中间件行为需确认"} {
+	if d.EstimatedFiles != 2 || d.EstimatedLines != 90 {
+		t.Fatalf("size estimate lost: %+v", d)
+	}
+	for _, want := range []string{"## 目标", "## 规模估算", "## 范围", "## 证据", "## 验收标准", "AC1", "src/main.go", "订单模型迁移", "现有鉴权中间件行为需确认"} {
 		if !strings.Contains(d.BodyMD, want) {
 			t.Fatalf("body_md missing %q:\n%s", want, d.BodyMD)
 		}
@@ -74,7 +83,7 @@ func TestParseDSHDecomposeResultRejectsInvalidContracts(t *testing.T) {
 	ws, repos, dirs := makeTestRepo(t)
 	many := make([]string, 0, dshMaxTasks+1)
 	for range dshMaxTasks + 1 {
-		many = append(many, `{"title":"t","goal":"g","repo_id":"repo-api","evidence":["src/main.go"],"acceptance_criteria":["ok"]}`)
+		many = append(many, `{"title":"t","goal":"g","repo_id":"repo-api","estimated_files":1,"estimated_lines":10,"evidence":["src/main.go"],"acceptance_criteria":["ok"]}`)
 	}
 	cases := []struct {
 		name string
@@ -88,6 +97,44 @@ func TestParseDSHDecomposeResultRejectsInvalidContracts(t *testing.T) {
 		{"traversal evidence", `{"tasks":[{"title":"t","goal":"g","repo_id":"repo-api","evidence":["../secret"],"acceptance_criteria":["ok"]}]}`, "非法"},
 		{"missing ac", `{"tasks":[{"title":"t","goal":"g","repo_id":"repo-api","evidence":["src/main.go"]}]}`, "至少需要 1 条"},
 		{"too many", `{"tasks":[` + strings.Join(many, ",") + `]}`, "超过上限"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseDSHDecomposeResult(tc.text, repos, ws, dirs)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestParseDSHDecomposeResultFeasibilityAndGranularity(t *testing.T) {
+	ws, repos, dirs := makeTestRepo(t)
+	out, err := parseDSHDecomposeResult(`{"feasibility":"needs_clarification","summary":"需要确认权限模型","questions":["是否允许修改表结构？"]}`, repos, ws, dirs)
+	if err != nil {
+		t.Fatalf("needs_clarification should parse: %v", err)
+	}
+	if out.Feasibility != "needs_clarification" || len(out.Questions) != 1 || len(out.Drafts) != 0 {
+		t.Fatalf("unexpected clarification outcome: %+v", out)
+	}
+	out, err = parseDSHDecomposeResult(`{"feasibility":"infeasible","summary":"与现有单租户约束冲突"}`, repos, ws, dirs)
+	if err != nil || out.Feasibility != "infeasible" || len(out.Drafts) != 0 {
+		t.Fatalf("infeasible should parse without tasks: %+v err=%v", out, err)
+	}
+	validTask := `"title":"t","goal":"g","repo_id":"repo-api","estimated_files":1,"estimated_lines":20,"evidence":["src/main.go"],"acceptance_criteria":["ok"]`
+	multi := `{"tasks":[{` + validTask + `,"split_reason":"独立接口"},{` + validTask + `,"split_reason":"独立接口"}]}`
+	cases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{"invalid feasibility", `{"feasibility":"maybe","tasks":[]}`, "feasibility 非法"},
+		{"clarify without questions", `{"feasibility":"needs_clarification","questions":[]}`, "至少需要 1 个 questions"},
+		{"clarify with tasks", `{"feasibility":"needs_clarification","questions":["q"],"tasks":[{` + validTask + `}]}`, "不应返回 tasks"},
+		{"missing size estimate", `{"tasks":[{"title":"t","goal":"g","repo_id":"repo-api","evidence":["src/main.go"],"acceptance_criteria":["ok"]}]}`, "规模估算"},
+		{"too large", `{"tasks":[{"title":"t","goal":"g","repo_id":"repo-api","estimated_files":6,"estimated_lines":50,"evidence":["src/main.go"],"acceptance_criteria":["ok"]}]}`, "预计改动过大"},
+		{"multi without split reason", `{"tasks":[{` + validTask + `},{` + validTask + `}]}`, "缺少 split_reason"},
+		{"overlapping evidence", multi, "evidence 高度重叠"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -649,6 +649,7 @@ func (s *Service) AssistantStats(providerCount int) model.AssistantStats {
 	st := model.AssistantStats{Providers: providerCount}
 	_ = s.DB.QueryRow(`SELECT count(*) FROM assistants`).Scan(&st.Assistants)
 	_ = s.DB.QueryRow(`SELECT count(*) FROM skills`).Scan(&st.Skills)
+	st.Skills += len(builtinSkillDefs)
 	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE created_at >= ?`, cutoff24).Scan(&st.Calls24h)
 	var terminal, success int
 	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE created_at >= ? AND status IN ('succeeded','failed','cancelled')`, cutoff24).Scan(&terminal)
@@ -700,7 +701,7 @@ func (s *Service) effectiveAssistant(base model.Assistant, username string) mode
 		a.SupportsVision = i2b(vision)
 	}
 	a.HasAPIKey = strings.TrimSpace(a.APIKey) != ""
-	a.Skills = s.skillsForAssistant(a.ID, username)
+	a.Skills = append(builtinSkillsForAssistant(a.ID), s.skillsForAssistant(a.ID, username)...)
 	return a
 }
 
@@ -860,12 +861,12 @@ func (s *Service) PatchAssistant(id string, p AssistantPatch) (model.Assistant, 
 }
 
 func (s *Service) ListSkills() ([]model.Skill, error) {
+	out := append([]model.Skill{}, builtinSkillDefs...)
 	rows, err := s.DB.Query(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills WHERE owner=? ORDER BY rowid`, s.actorUsername())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []model.Skill
 	for rows.Next() {
 		var k model.Skill
 		if err := rows.Scan(&k.ID, &k.AssistantID, &k.Name, &k.Description, &k.AppliesTo, &k.ContentMD, &k.Version, &k.CreatedAt, &k.UpdatedAt); err == nil {
@@ -927,6 +928,9 @@ func (s *Service) CreateSkill(in SkillInput) (model.Skill, error) {
 }
 
 func (s *Service) NewSkillVersion(id string, in SkillInput) (model.Skill, error) {
+	if isBuiltinSkillID(id) {
+		return model.Skill{}, errf(http.StatusForbidden, "SKILL_BUILTIN_READONLY", "内置 Skill 只读，无法修改；可复制内容后新建自定义 Skill")
+	}
 	var k model.Skill
 	owner := s.actorUsername()
 	err := s.DB.QueryRow(`SELECT id,assistant_id,name,description,applies_to,content_md,version,created_at,updated_at FROM skills WHERE id=? AND owner=?`, id, owner).

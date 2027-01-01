@@ -63,7 +63,7 @@
 |---|---|---|
 | 状态（待拆解/进行中/已完成） | 派生 | `domain.DeriveRequirementStatus`（无任务→待拆解；全部任务 done→已完成；否则进行中）；服务端返回 `status` + `progress` 计数 |
 | 标题/摘要 | `requirement.title/body_md` | 列表查询；摘录截断在前端或 SQL `left(body_md, 160)` |
-| 任务数 / PR 数 / 评论数 | `task`、`pull_request`、`comment` | 列表 SQL 聚合（相关子查询/LATERAL），避免 N+1；评论数含需求 scope 与所属任务 scope（见 §6.3） |
+| 任务数 / PR 数 / 评论数 | `task`、`pull_request`、`comment` | 列表 SQL 聚合（相关子查询/LATERAL），避免 N+1；评论数含需求 scope 与所属任务 scope，**排除 `author_type=system` 的自动活动记录**（系统活动在时间线单独计数展示，不计入评论数，见 §6.3） |
 | 作者/创建时间 | `requirement.author_id -> user` | JOIN；返回 ISO8601，前端本地化 |
 
 接口：`GET /api/requirements?cursor=&limit=&q=`；分页 cursor 用 `(created_at, id)`。

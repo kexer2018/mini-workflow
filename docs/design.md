@@ -209,10 +209,12 @@ type AgentRuntime interface {
 ### 5.1 需求 → 拆解 → 绑定 → issue
 1. 创建需求（标题、正文、图片/文档附件；图片直接 `parse_status=skipped`，文档入 outbox `attachment.parse_requested` 由隔离解析容器异步解析 `pending→parsing→ready/failed`，不阻塞需求创建；解析结果经 SSE `attachment.updated` 回显）。
 2. 评论区 @需求助手 或 `/decompose`：解析器生成 `run(kind=decompose)` 插入占位评论（同事务）；占位评论 `payload={version,type:"stream",state,phase,step_index,step_total,latest_step,queue}`，阶段/步骤边界更新，最终替换为结构化 payload。
-3. 需求助手通过 BM25 检索候选仓库（top-K，元数据快照）+ 附需求与附件文本/图片，输出结构化草稿任务 + `suggested_repo + score + reason`。
+3. 需求助手通过 BM25 检索候选仓库（top-K，元数据快照）+ 附需求与附件文本/图片，输出结构化草稿任务 + `suggested_repo + score + reason`；配置 `WB_DSH_BIN` 时改用只读 Agent 在临时只读工作区读取关联仓库完整源码，必须遵守内置只读 Skill《需求拆解与粒度控制》（先可行性后拆解；一个任务 = 一次可独立评审合并的 PR；默认 1-4 个任务，多任务需 `split_reason`；禁止按技术层拆；evidence/验收标准/规模估算/风险），并输出 `feasibility=ready|needs_clarification|infeasible` 与 `questions[]`。
 4. 拆解结果写为结构化评论 `payload={type:"decomposition", tasks:[{task_id,...}]}` **同事务创建草稿任务**（`status=draft, source=ai`，持久化 `summary` 与 `suggested_repo_id/score/reason`，`source_run_id + source_seq` 唯一防重放重复建任务），渲染为可编辑任务卡片 + 仓库建议下拉；采纳/拒绝反馈用于离线评测。**人类可人工编辑任务标题/说明、手动新增任务（`source=manual`）、删除未绑定仓库的草稿任务**（`DELETE /api/tasks/{id}`）；已完成/已关闭任务不可编辑；编辑已绑定 open Issue 的任务投递 outbox `issue.update_requested` 同步 Gitea Issue 标题/描述；新增/编辑/删除写系统评论与审计，`task.updated` SSE 驱动刷新；拆解评论渲染以 task 表 live 字段为准并显示「人工已修改」标记；AI 原始建议字段保留不被人工编辑覆盖。
 5. 人确认/修改绑定（单任务可绑多个仓库 → 多条 `task_repo_binding`），走批量确认接口 `POST /api/requirements/{id}/bindings`（按 task+repo 幂等），本地事务写 `task_repo_binding(issue_state=creating)` + outbox `issue.create_requested` + 系统评论，异步由 outbox dispatcher 调 `CreateIssue`（带 marker，重试前按 marker 找回防重复），成功后回填 `issue_state=open, issue_number, issue_external_id`，失败 `issue_state=failed + issue_sync_error` 可 `POST /api/tasks/{id}/sync-issues` 重试；SSE `binding.updated/task.updated` 驱动界面从"创建中"变为 `repo#number`。
 6. 未绑定任务阻塞派发但不阻塞拆解；派发要求目标 binding `issue_state=open`；存在 open PR 时普通派发返回 409，引导到 PR 页接受建议修复或显式 `continue_pr`。
+
+> 拆解质量补充（v1.6）：`ready` 时为每个任务校验 `estimated_files/estimated_lines`（预估超过 5 个核心文件或 400 行拒绝并要求拆分）、多任务 `split_reason`、同仓库任务 evidence 重叠度（Jaccard ≥ 0.6 要求合并）、evidence 真实路径与至少 1 条验收标准，校验失败自动修复重试 1 次；`needs_clarification` 只输出 1-3 个关键问题且不创建任务，`infeasible` 说明冲突与替代方案且不创建任务；评论 payload 保存 `feasibility/analysis/questions` 并渲染「待澄清/暂不可行」。未配置 DSH 的 `llmDecompose` 仅基于索引摘要，不读源码正文、不伪造 evidence；降级时记录 `fallback_reason`。
 
 ### 5.2 issue → 开发 → PR
 1. 任务评论 `@开发助手` 实现 `[repo=id] [continue_pr]`（或快捷派发端点 `POST /api/tasks/{id}/runs`）→ `run(kind=implement, mode[normal|continue_pr], repository_id, task_id, requirement_id)`，触发评论落 task scope，占位评论 `reply_to_id=触发评论`；同 task+仓库或同 PR 已有活跃 implement run 时拒绝新建并回复系统评论；多 binding 任务必须指定仓库（单 binding 默认）；需求页时间线聚合 requirement + 子 task 评论。
@@ -267,7 +269,7 @@ type AgentRuntime interface {
 
 权限：`user.role=admin` 才能修改助手配置/skill/仓库设置（sandbox_image、required_checks、protected_paths、allow_partial_review）、同步仓库、override review、触发 GC；工具白名单、受保护路径守卫、门禁均在服务端强制执行；所有管理类/门禁类动作写 `audit_log`。
 
-Skill：`.md` 文件 + frontmatter（name/description/applies_to），版本化；仅 admin 可上传/编辑；仅接受 `.md`、不执行；注入时按 token 预算截断，多 skill 合成稳定前缀（利于 prompt cache）。保存 assistant/skill 时校验版本/`updated_at` 防并发覆盖（冲突 409）；`allowed_tools` 由服务端按助手类型固定，不接受前端修改；provider 下拉来自 `GET /api/providers`（不返回 API key）。
+Skill：`.md` 文件 + frontmatter（name/description/applies_to），版本化；仅 admin 可上传/编辑；仅接受 `.md`、不执行；注入时按 token 预算截断，多 skill 合成稳定前缀（利于 prompt cache）。保存 assistant/skill 时校验版本/`updated_at` 防并发覆盖（冲突 409）；`allowed_tools` 由服务端按助手类型固定，不接受前端修改；provider 下拉来自 `GET /api/providers`（不返回 API key）。需求助手包含代码内置只读 Skill《需求拆解与粒度控制》（所有用户可见、不可编辑，403 `SKILL_BUILTIN_READONLY`；拆解 meta 记录注入版本）。
 
 ## 9. SSH 与登录
 
@@ -307,7 +309,7 @@ Skill：`.md` 文件 + frontmatter（name/description/applies_to），版本化�
 ## 12. 仓库绑定交互
 
 - 拆解结果 = 未绑定草稿任务 + 持久化的 AI 建议仓库（`suggested_repo_id/score/reason/suggestion_meta`）；服务端校验建议仓库必须在候选集内；任务以 `source_run_id + source_seq` 幂等写入。
-- UI：需求详情页"任务 × 仓库"绑定列表/选择器（搜索式，不做宽矩阵）；AI 建议高亮可一键采纳/拒绝（确认绑定时匹配建议仓库写审计，反馈留痕）；单任务可勾选多个仓库。
+- UI：需求详情页"任务 × 仓库"绑定列表/选择器（搜索式，不做宽矩阵）；AI 建议高亮可一键采纳/拒绝（确认绑定时匹配建议仓库写审计，反馈留痕）；单任务确认前可勾选多个仓库，**确认后该任务仓库绑定锁定，不可追加/更换**（后端 `ConfirmBindings` 返回 409 `TASK_BINDING_LOCKED`，需其他仓库请新建任务）。
 - 未绑定或 Issue 未创建（`issue_state=creating/failed`）阻塞派发，不阻塞拆解；需求级可设默认仓库集。
 - 多 binding：派发时必须选仓库（或 `repo=` 参数），每 binding 独立 run/PR；task 状态聚合派生；需求页进度另用 `requirement_stage` 展示「提交 PR」阶段。
 

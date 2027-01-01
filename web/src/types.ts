@@ -91,6 +91,9 @@ export type CommentPayload = {
   root_cause?: string;
   evidence?: string[];
   suggestions?: string[];
+  feasibility?: string;
+  analysis?: string;
+  questions?: string[];
   [key: string]: unknown;
 };
 export type Comment = {
@@ -182,7 +185,7 @@ export type PullRequest = {
 };
 export type Skill = {
   id: string; assistant_id: string; name: string; description: string; applies_to: string;
-  content_md: string; version: number; created_at?: string; updated_at?: string;
+  content_md: string; version: number; builtin?: boolean; created_at?: string; updated_at?: string;
 };
 export type AssistantRecentRun = {
   id: string; kind: string; mode: string; status: string; subject_title?: string;

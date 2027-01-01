@@ -360,7 +360,7 @@ const qk = {
   - + 新增任务：按钮打开 `TaskCreateModal`，`POST /api/requirements/{id}/tasks`（`source=manual,status=draft`）；成功后失效 requirement + timeline（系统评论），新任务无 suggestion 显示占位提示，需手动选仓库绑定；
   - 编辑：仅在 `status` 非 `done|closed` 且（需求作者/admin）显示可用；弹窗改 `title/summary/body_md`（≤120/500/20000），`PATCH /api/tasks/{id}`；409 `TASK_LOCKED` 提示并失效；绑定 open Issue 时后端会 outbox `issue.update_requested`，前端 Toast 说明；成功后失效 requirement/timeline；
   - 删除：仅无 binding/run/PR 的草稿显示入口；`ConfirmDialog` → `DELETE /api/tasks/{id}`；409 `TASK_NOT_DELETABLE` 提示；已绑定任务隐藏删除并 hint 使用关闭任务；
-  - 拆解评论草稿区：`decomposition` payload 由服务端按 live task 字段回填并过滤已删除草稿；前端渲染「人工修改/人工新增」标记与空态引导；不缓存旧快照。
+  - 拆解评论草稿区：`decomposition` payload 由服务端按 live task 字段回填并过滤已删除草稿；前端渲染「人工修改/人工新增」标记与空态引导；同时渲染 `feasibility`（ready/needs_clarification/infeasible → 待澄清/暂不可行徽标）、`analysis`、`questions` 列表、任务 `estimated_files/estimated_lines` 规模估算与 `split_reason`；非 ready 时不显示「去任务卡片」入口；不缓存旧快照。
 - 任务详情页 `/tasks/:id`：绑定卡片（状态机 + 同步重试）+ 从分支创建 PR 按钮 + 评论/派发（多 binding 需选择仓库，支持 `continue_pr` 显式选项）；复用 `TaskCard`/`BindingCard`/`CommentTimeline` 组件。
 
 **评论区与指令**
@@ -441,7 +441,7 @@ const qk = {
 | 新建需求 | 标题必填≤120；描述可空；附件白名单/大小/数量；上传中禁用提交；粘贴图片同名去重 | 413/415/422：字段/文件错误条；`IDEMPOTENCY` 重放返回已有需求则跳转 |
 | 新增/编辑任务 | title 必填≤120；summary≤500；body_md≤20000；编辑时加载当前值 | `TASK_LOCKED`：提示状态不允许编辑并刷新；`404`：关闭弹窗刷新需求 |
 | 删除草稿任务 | 二次确认；仅草稿无绑定展示按钮 | `TASK_NOT_DELETABLE`：弹窗内说明原因并刷新 |
-| 确认绑定/同步 Issue | 选择非空；提交中锁定；已创建 bindings 幂等禁用重复项 | 202 后仅展示 creating/failed 状态，不本地生成 issue 号；失败显示 `issue_sync_error` + 重试 |
+| 确认绑定/同步 Issue | 选择非空；提交中锁定；已创建 bindings 幂等禁用重复项；任务已绑定后仓库选择器/确认按钮隐藏，显示「已锁定」与绑定仓库/Issue 号 | 409 `TASK_BINDING_LOCKED`：绑定已锁定提示并刷新；202 后仅展示 creating/failed 状态，不本地生成 issue 号；失败显示 `issue_sync_error` + 重试 |
 | 派发开发 | 选择 task+binding；issue_state=open 且无活跃 run/PR；提交中禁用 | `ACTIVE_RUN_EXISTS`/`OPEN_PR_EXISTS`/`ISSUE_CLOSED`：行内/Toast + 跳转/刷新 |
 | 评论/派发指令 | 非空；@ 插入；`Cmd/Ctrl+Enter`；发送中禁用 | 422 错 scope 显示服务端引导回复；429 限流 Toast；幂等复用 key |
 | 接受建议修复 | 至少选 1 个 open + 有 suggestion + fresh 的 finding；确认弹窗 | `409 ACTIVE_RUN_EXISTS`/评审已过期/PR 非 open 按 `code` 提示并刷新；成功后不伪造 review |
