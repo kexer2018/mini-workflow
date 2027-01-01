@@ -216,6 +216,8 @@ type AgentRuntime interface {
 
 > 拆解质量补充（v1.6）：`ready` 时为每个任务校验 `estimated_files/estimated_lines`（预估超过 5 个核心文件或 400 行拒绝并要求拆分）、多任务 `split_reason`、同仓库任务 evidence 重叠度（Jaccard ≥ 0.6 要求合并）、evidence 真实路径与至少 1 条验收标准，校验失败自动修复重试 1 次；`needs_clarification` 只输出 1-3 个关键问题且不创建任务，`infeasible` 说明冲突与替代方案且不创建任务；评论 payload 保存 `feasibility/analysis/questions` 并渲染「待澄清/暂不可行」。未配置 DSH 的 `llmDecompose` 仅基于索引摘要，不读源码正文、不伪造 evidence；降级时记录 `fallback_reason`。
 
+> **工程边界补充（v1.7）**：`repo_snapshots` 以 `(repo_id, branch)` 为键，repo_index 与 DSH 拆解共享按提交缓存的源码树（下载/解压流式落盘，工作区硬链接物化，TTL/容量清理）；DSH 跳过了无意义的 repo_index 等待；拆解任务与评论在单事务发布并通过 `(source_run_id, source_seq)` 幂等，活跃 run 由数据库部分唯一索引保护；DSH/LLM/heuristic 共用可行性、evidence、规模与粒度校验；请求身份使用 per-request `Service` 视图，后台 run 仅使用 `run.Requester`；附件解析文本/图片进入需求助手上下文（按 token 与图片数量限制）；需求列表与评论时间线批量回填数据，评论支持 `before` 游标分页；运行 `GET /api/metrics` 可观测引擎、索引、缓存与队列指标。
+
 ### 5.2 issue → 开发 → PR
 1. 任务评论 `@开发助手` 实现 `[repo=id] [continue_pr]`（或快捷派发端点 `POST /api/tasks/{id}/runs`）→ `run(kind=implement, mode[normal|continue_pr], repository_id, task_id, requirement_id)`，触发评论落 task scope，占位评论 `reply_to_id=触发评论`；同 task+仓库或同 PR 已有活跃 implement run 时拒绝新建并回复系统评论；多 binding 任务必须指定仓库（单 binding 默认）；需求页时间线聚合 requirement + 子 task 评论。
 2. AgentRuntime 由宿主注入 `base_sha` 仓库快照到沙箱；默认新分支 `req-{rid}/task-{tid}-r{run8}`；`continue_pr` 模式在 open PR 分支 head 上追加 commit（fast-forward）。

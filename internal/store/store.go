@@ -73,7 +73,7 @@ func (s *Store) ensureSchema() error {
 			status TEXT NOT NULL DEFAULT 'draft', source TEXT NOT NULL DEFAULT 'ai',
 			human_edited INTEGER NOT NULL DEFAULT 0, edited_by TEXT NOT NULL DEFAULT '', edited_at TEXT NOT NULL DEFAULT '',
 			suggested_repo_id TEXT NOT NULL DEFAULT '', suggested_score REAL NOT NULL DEFAULT 0, suggested_reason TEXT NOT NULL DEFAULT '',
-			sort_order INTEGER NOT NULL DEFAULT 0, source_run_id TEXT NOT NULL DEFAULT '',
+			sort_order INTEGER NOT NULL DEFAULT 0, source_run_id TEXT NOT NULL DEFAULT '', source_seq INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS task_bindings(
 			id TEXT PRIMARY KEY, task_id TEXT NOT NULL, repository_id TEXT NOT NULL,
@@ -112,9 +112,10 @@ func (s *Store) ensureSchema() error {
 			requirement_id TEXT NOT NULL, repository_id TEXT NOT NULL, branches TEXT NOT NULL DEFAULT '[]',
 			created_at TEXT NOT NULL, PRIMARY KEY(requirement_id, repository_id))`,
 		`CREATE TABLE IF NOT EXISTS repo_snapshots(
-			repo_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'missing', branch TEXT NOT NULL DEFAULT '',
+			repo_id TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'missing',
 			commit_sha TEXT NOT NULL DEFAULT '', files_json TEXT NOT NULL DEFAULT '[]',
-			error TEXT NOT NULL DEFAULT '', indexed_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')`,
+			error TEXT NOT NULL DEFAULT '', indexed_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY(repo_id, branch))`,
 		`CREATE TABLE IF NOT EXISTS pull_requests(
 			id TEXT PRIMARY KEY, number INTEGER NOT NULL, repository_id TEXT NOT NULL,
 			task_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, body_md TEXT NOT NULL DEFAULT '',
@@ -243,6 +244,155 @@ func (s *Store) ensureSchema() error {
 	}
 	if err := s.ensureColumn("repositories", "pr_count", "pr_count INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
+	}
+	if err := s.ensureColumn("tasks", "source_seq", "source_seq INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	for _, c := range []struct{ col, ddl string }{
+		{"branch", "branch TEXT NOT NULL DEFAULT ''"},
+		{"commit_sha", "commit_sha TEXT NOT NULL DEFAULT ''"},
+		{"files_json", "files_json TEXT NOT NULL DEFAULT '[]'"},
+		{"error", "error TEXT NOT NULL DEFAULT ''"},
+		{"indexed_at", "indexed_at TEXT NOT NULL DEFAULT ''"},
+		{"updated_at", "updated_at TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := s.ensureColumn("repo_snapshots", c.col, c.ddl); err != nil {
+			return err
+		}
+	}
+	if err := s.migrateRepoSnapshotsKey(); err != nil {
+		return err
+	}
+	if err := s.migrateActiveRunIndexes(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrateRepoSnapshotsKey upgrades the legacy repo_id-only snapshot table to
+// (repo_id, branch) so requirements bound to different branches never
+// overwrite each other's index.
+func (s *Store) migrateRepoSnapshotsKey() error {
+	rows, err := s.DB.Query(`PRAGMA table_info(repo_snapshots)`)
+	if err != nil {
+		return fmt.Errorf("schema: %w", err)
+	}
+	type col struct {
+		name string
+		pk   int
+	}
+	var cols []col
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt any
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+			cols = append(cols, col{name: name, pk: pk})
+		}
+	}
+	rows.Close()
+	if len(cols) == 0 {
+		return nil
+	}
+	pkCols := map[string]int{}
+	for _, c := range cols {
+		if c.pk > 0 {
+			pkCols[c.name] = c.pk
+		}
+	}
+	if len(pkCols) == 2 {
+		if _, ok := pkCols["repo_id"]; ok {
+			if _, ok := pkCols["branch"]; ok {
+				return nil
+			}
+		}
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return fmt.Errorf("schema migrate repo_snapshots: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`ALTER TABLE repo_snapshots RENAME TO repo_snapshots_legacy`); err != nil {
+		return fmt.Errorf("schema migrate repo_snapshots: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE repo_snapshots(
+		repo_id TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'missing',
+		commit_sha TEXT NOT NULL DEFAULT '', files_json TEXT NOT NULL DEFAULT '[]',
+		error TEXT NOT NULL DEFAULT '', indexed_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY(repo_id, branch))`); err != nil {
+		return fmt.Errorf("schema migrate repo_snapshots: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO repo_snapshots(repo_id,branch,status,commit_sha,files_json,error,indexed_at,updated_at)
+		SELECT repo_id, CASE WHEN branch<>'' THEN branch ELSE '' END, status, commit_sha, files_json, error, indexed_at, updated_at FROM repo_snapshots_legacy`); err != nil {
+		return fmt.Errorf("schema migrate repo_snapshots: %w", err)
+	}
+	if _, err := tx.Exec(`DROP TABLE repo_snapshots_legacy`); err != nil {
+		return fmt.Errorf("schema migrate repo_snapshots: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("schema migrate repo_snapshots: %w", err)
+	}
+	return nil
+}
+
+// migrateActiveRunIndexes makes the active-run uniqueness constraints real DB
+// guarantees. Legacy dev databases may contain duplicate active rows; only the
+// oldest active row per key is kept and later duplicates are marked failed so
+// index creation never bricks startup.
+func (s *Store) migrateActiveRunIndexes() error {
+	cleanup := []string{
+		`UPDATE agent_runs SET status='failed', error='legacy duplicate active decompose run', ended_at=created_at
+		 WHERE status IN ('queued','running') AND kind='decompose' AND requirement_id<>''
+		 AND rowid NOT IN (SELECT MIN(rowid) FROM agent_runs WHERE status IN ('queued','running') AND kind='decompose' GROUP BY requirement_id)`,
+		`UPDATE agent_runs SET status='failed', error='legacy duplicate active repo_index run', ended_at=created_at
+		 WHERE status IN ('queued','running') AND kind='repo_index' AND repository_id<>''
+		 AND rowid NOT IN (SELECT MIN(rowid) FROM agent_runs WHERE status IN ('queued','running') AND kind='repo_index' GROUP BY repository_id)`,
+		`UPDATE agent_runs SET status='failed', error='legacy duplicate active implement run', ended_at=created_at
+		 WHERE status IN ('queued','running') AND kind='implement' AND mode='normal' AND task_id<>''
+		 AND rowid NOT IN (SELECT MIN(rowid) FROM agent_runs WHERE status IN ('queued','running') AND kind='implement' AND mode='normal' GROUP BY task_id, repository_id)`,
+		`UPDATE agent_runs SET status='failed', error='legacy duplicate active pr run', ended_at=created_at
+		 WHERE status IN ('queued','running') AND kind IN ('review','diagnose') AND pull_request_id<>''
+		 AND rowid NOT IN (SELECT MIN(rowid) FROM agent_runs WHERE status IN ('queued','running') AND kind IN ('review','diagnose') GROUP BY pull_request_id)`,
+	}
+	for _, q := range cleanup {
+		if _, err := s.DB.Exec(q); err != nil {
+			return fmt.Errorf("schema cleanup active runs: %w", err)
+		}
+	}
+	// Backfill source_seq for legacy tasks created by one decompose run so the
+	// (source_run_id, source_seq) unique invariant holds before index creation.
+	rows, err := s.DB.Query(`SELECT id, source_run_id FROM tasks WHERE source_run_id<>'' ORDER BY rowid`)
+	if err != nil {
+		return fmt.Errorf("schema backfill source_seq: %w", err)
+	}
+	type taskSeq struct{ id, runID string }
+	var pending []taskSeq
+	for rows.Next() {
+		var x taskSeq
+		if rows.Scan(&x.id, &x.runID) == nil {
+			pending = append(pending, x)
+		}
+	}
+	rows.Close()
+	next := map[string]int{}
+	for _, x := range pending {
+		seq := next[x.runID]
+		next[x.runID] = seq + 1
+		if _, err := s.DB.Exec(`UPDATE tasks SET source_seq=? WHERE id=?`, seq, x.id); err != nil {
+			return fmt.Errorf("schema backfill source_seq: %w", err)
+		}
+	}
+	indexes := []string{
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_active_decompose ON agent_runs(requirement_id) WHERE kind='decompose' AND status IN ('queued','running')`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_active_repo_index ON agent_runs(repository_id) WHERE kind='repo_index' AND status IN ('queued','running') AND repository_id<>''`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_active_implement ON agent_runs(task_id, repository_id) WHERE kind='implement' AND mode='normal' AND status IN ('queued','running') AND task_id<>''`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_active_pr ON agent_runs(pull_request_id) WHERE kind IN ('review','diagnose') AND status IN ('queued','running') AND pull_request_id<>''`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_source_run_seq ON tasks(source_run_id, source_seq) WHERE source_run_id<>''`,
+	}
+	for _, q := range indexes {
+		if _, err := s.DB.Exec(q); err != nil {
+			return fmt.Errorf("schema active indexes: %w", err)
+		}
 	}
 	return nil
 }

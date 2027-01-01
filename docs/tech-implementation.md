@@ -579,6 +579,18 @@ run(ctx, run):
 - **粒度硬校验（`parseDSHDecomposeResult`，失败触发 1 次修复重试）**：任务数 1..10；每任务必须有 `estimated_files`/`estimated_lines`，预估超过 5 个核心文件或 400 行拒绝并提示拆分；多任务时每任务必须有 `split_reason`（否则提示合并）；同仓库任务 evidence 集合 Jaccard ≥ 0.6 判为高度重叠，拒绝并提示合并；evidence 必须真实存在且拒绝绝对路径/`..` 越界；每任务至少 1 条验收标准；仓库必须属于本次关联仓库。冲突/重叠校验失败由修复提示让模型基于同一工作区重写 JSON，不静默接受坏拆解。
 - **回归评测**：固定需求样例 + 期望 PR 边界，观察平均任务数、人工合并比例、evidence 合法率、任务返工/PR 拒绝率、仓库建议命中率；prompt/Skill 改动跑回归，目标是“最少 PR 数下成功交付率最高”。
 
+**需求助手工程优化（v1.7 实现）**：
+
+- **分支/提交级快照与共享缓存**：`repo_snapshots` 主键升级为 `(repo_id, branch)`（旧库启动自动迁移）；`repo_index` 与 DSH 拆解共用 `data/workspaces/_repo_cache/<repo-hash>/<commit>/`，按绑定分支解析 `getBranch` → 流式下载 tar.gz（≤50MB）→ 流式解压（≤100MB/10000 文件）→ 原子 rename 发布；DSH 工作区使用硬链接物化，不重复下载/解压；缓存按 24h TTL 与 2GiB 上限清理，临时拆解目录 1h 清理；
+- **索引与调度**：`repo_index` 不再逐文件调用 Gitea API，而是从共享树用 top-K 堆选候选文件并读本地文件；整体 2 分钟超时并响应取消；DSH 模式跳过 `repo_index` 排队等待和索引入队；队列调度每次 tick 只读一次 snapshot，并为同一需求的仓库等待检查做本地缓存；
+- **拆解原子性与幂等**：`tasks` 增 `source_seq`，唯一索引 `(source_run_id, source_seq) WHERE source_run_id<>''`；拆解任务插入与占位评论完成在同一事务；`agent_runs` 增加 decompose / repo_index / implement / PR 活跃 run 部分唯一索引，`enqueueRun` 冲突映射为 409；
+- **统一输出契约**：`parseDecomposeContract` 统一 DSH / LLM 输出校验（可行性、任务数 1..10、规模估算、多任务 `split_reason`、evidence 重叠、验收标准）；LLM 路径 evidence 只允许命中已索引快照路径，无快照时禁止伪造 evidence；LLM 失败做 1 次修复重试；heuristic 兜底也补齐规模/验收/拆分理由字段；
+- **Prompt 与附件边界**：`assistantSystemPrompt` 与 `llmDecompose` 按 token 预算裁剪（system 8k / user 9k 估算）；附件解析文本（md/txt/docx）注入 prompt（约 3k token 预算），助手 `supports_vision` 时图片以 OpenAI/Anthropic 多模态消息附带（最多 4 张、单张 ≤5MB）；DSH 仅注入文本并在有图片时提示无法读取图片；
+- **DSH 进程边界**：环境变量改为白名单（PATH/TMPDIR/LANG/证书等，不透传 TOKEN/SECRET/KEY）；事件流单行上限 2MB，工具调用只保留计数 + 最近 64 个；`runContext` 统一覆盖归档下载、解压、工作区物化、DSH 调用与取消；
+- **请求身份隔离**：`Service` 拆为共享 `serviceCore` + per-request 视图（`ForRequest(user, csrf)`），HTTP 中间件把 scoped 视图注入 context；后台 run 的 Gitea/审计/派发使用显式 `run.Requester`，避免并发请求串用户或凭据；
+- **读路径与分页**：需求列表/任务列表批量加载任务、binding、活跃 run、PR 与计数（固定查询数）；评论时间线支持 `limit`/`before` 游标（默认最近 200 条，返回 `next_cursor`/`has_more`），批量回填任务基线与 run 摘要；
+- **可观测**：`completeDecompose` / `completeRepoIndex` 将引擎、可行性、任务数、附件/vision、仓库索引耗时/文件数/树大小写入 `agent_runs.meta`；新增 `GET /api/metrics` 汇总引擎分布、平均耗时/任务数、fallback、索引指标、缓存条目/字节和队列状态。
+
 **结构化输出校验**：
 - 评审/拆解/诊断强制走 tool call（`write_findings` / `propose_tasks` / `write_diagnose`）而非自由 JSON；
 - 服务端 schema 校验 + 与输入 diff 交叉校验：`file_path` 必须 ∈ 本次改动文件，`line_start..line_end` 必须落在新文件行数内（删除文件按旧行号）；非法 finding 丢弃并记录，最多 1 次"修正重试"；

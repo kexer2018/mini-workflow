@@ -523,8 +523,10 @@ func buildResultFromWorkspace(workspace string, base llmCodeResult, files []stri
 }
 
 func (s *Service) detectWorkspaceTest(workspace string) (command, skipped string) {
-	if c := strings.TrimSpace(s.Config.SandboxTestCmd); c != "" {
-		return c, ""
+	if s != nil && s.serviceCore != nil {
+		if c := strings.TrimSpace(s.Config.SandboxTestCmd); c != "" {
+			return c, ""
+		}
 	}
 	if _, err := os.Stat(filepath.Join(workspace, "go.mod")); err == nil {
 		return "go test ./...", ""
@@ -622,7 +624,7 @@ func (s *Service) acquireSandboxLease(ctx context.Context, run model.Run, repo m
 		}
 		return nil, errf(http.StatusBadGateway, "SANDBOX_ACQUIRE_FAILED", "创建沙箱失败("+s.Sandbox.Mode()+"): "+err.Error())
 	}
-	s.audit("sandbox.acquire", "run", run.ID, map[string]any{"mode": lease.Mode, "container": lease.ContainerName, "image": lease.Image, "workspace": filepath.Base(lease.Workspace)})
+	s.auditAs(run.Requester, "sandbox.acquire", "run", run.ID, map[string]any{"mode": lease.Mode, "container": lease.ContainerName, "image": lease.Image, "workspace": filepath.Base(lease.Workspace)})
 	return lease, nil
 }
 
@@ -924,7 +926,7 @@ func (s *Service) completeImplementSandboxed(run model.Run) error {
 	s.Hub.Publish("pull.updated", map[string]any{"pull_request_id": prID, "repository_id": repo.ID, "task_id": task.ID, "state": model.PRStateOpen, "head_sha": gp.Head.SHA})
 	s.Hub.Publish("task.updated", map[string]any{"task_id": task.ID, "requirement_id": task.RequirementID, "action": "pr_created"})
 	s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": task.RequirementID})
-	s.audit("pull_request.create", "pull_request", prID, map[string]any{
+	s.auditAs(run.Requester, "pull_request.create", "pull_request", prID, map[string]any{
 		"source": "agent", "run_id": run.ID, "gitea_pr": gp.Number, "sandbox_mode": lease.Mode,
 		"tests": testSummary, "patch_sha256": shortSHA(fmt.Sprintf("%x", sha256.Sum256([]byte(patch)))),
 	})
@@ -1043,7 +1045,7 @@ func (s *Service) completeFixFindingsSandboxed(run model.Run) error {
 	now := nowRFC()
 	for _, f := range selected {
 		_, _ = s.DB.Exec(`UPDATE findings SET status=?, fixed_commit_sha=?, accepted_by=?, accepted_at=?, resolved_by=?, resolved_at=?, updated_at=? WHERE id=?`,
-			model.FindingAccepted, newHead, s.actorUsername(), now, s.actorUsername(), now, now, f.id)
+			model.FindingAccepted, newHead, run.Requester, now, run.Requester, now, now, f.id)
 		s.Hub.Publish("finding.updated", map[string]any{"finding_id": f.id, "pr_id": run.PullRequestID, "status": model.FindingAccepted})
 	}
 	_, gp, filesAfter, serr := s.syncPullFull(c, repo, base.Number)
@@ -1067,7 +1069,7 @@ func (s *Service) completeFixFindingsSandboxed(run model.Run) error {
 	s.addNotification("run_finished", fmt.Sprintf("开发助手已修复 %d 项审查建议:%s #%d", len(selected), repo.Name, base.Number), "/pulls/"+run.PullRequestID)
 	s.Hub.Publish("pull.updated", map[string]any{"pull_request_id": run.PullRequestID, "head_sha": newHead})
 	s.Hub.Publish("finding.updated", map[string]any{"pr_id": run.PullRequestID})
-	s.audit("fix_findings.complete", "pull_request", run.PullRequestID, map[string]any{
+	s.auditAs(run.Requester, "fix_findings.complete", "pull_request", run.PullRequestID, map[string]any{
 		"run_id": run.ID, "head_sha": newHead, "findings": len(selected), "sandbox_mode": lease.Mode, "tests": testSummary,
 	})
 	s.runEmitSucceeded(run, nil)

@@ -1,15 +1,11 @@
 package service
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -108,7 +104,7 @@ const dshDecomposeRules = `你正在执行只读需求拆解。工作区里是�
 - 最终回复只输出一个 JSON 对象，不要输出 Markdown 代码围栏或解释文字。格式：
 {"feasibility":"ready|needs_clarification|infeasible","summary":"可行性/拆解概述","questions":["待澄清问题"],"tasks":[{"title":"任务标题","goal":"目标说明","summary":"一句话摘要","repo_id":"仓库 repo_id","estimated_files":2,"estimated_lines":80,"split_reason":"仅多任务时必填","scope_in":["范围内"],"scope_out":["不包含"],"evidence":["相对仓库根目录的真实路径"],"acceptance_criteria":[{"id":"AC1","text":"可观察行为","verify":"验证命令或人工检查步骤"}],"verification":["验证方式"],"depends_on":["依赖的任务标题"],"risk":"风险或待确认项","reason":"为什么这样拆"}]}`
 
-func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, reqBody string, repos []model.Repository) (decomposeOutcome, map[string]any, error) {
+func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, reqBody string, repos []model.Repository, attachments decomposeAttachmentContext) (decomposeOutcome, map[string]any, error) {
 	var zero decomposeOutcome
 	if len(repos) == 0 {
 		return zero, nil, fmt.Errorf("需求没有可用于拆解的仓库")
@@ -120,7 +116,17 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 	if err != nil {
 		return zero, nil, err
 	}
-	root, err := os.MkdirTemp("", "mini-workflow-dsh-*")
+	timeout := s.Config.DSHTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := s.runContext(run.ID, timeout)
+	defer cancel()
+	tmpRoot := s.decomposeTmpRoot()
+	if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
+		return zero, nil, fmt.Errorf("创建拆解临时目录失败: %w", err)
+	}
+	root, err := os.MkdirTemp(tmpRoot, "run-*")
 	if err != nil {
 		return zero, nil, fmt.Errorf("创建临时工作区失败: %w", err)
 	}
@@ -134,7 +140,7 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 		return zero, nil, err
 	}
 
-	repoDirs, err := s.prepareDecomposeWorkspace(workspace, repos, run.Requester)
+	repoDirs, err := s.prepareDecomposeWorkspace(ctx, workspace, repos, run.Requester)
 	if err != nil {
 		return zero, nil, fmt.Errorf("准备只读仓库上下文失败: %w", err)
 	}
@@ -143,31 +149,10 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 	if err := os.WriteFile(patchPath, []byte(buildDSHPatch(llm.kind, llm.baseURL, llm.model, systemPrompt)), 0o600); err != nil {
 		return zero, nil, fmt.Errorf("写入 dsh 配置失败: %w", err)
 	}
-	prompt := buildDSHDecomposePrompt(reqTitle, reqBody, repos, repoDirs)
-
-	timeout := s.Config.DSHTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
+	prompt := buildDSHDecomposePrompt(reqTitle, reqBody, repos, repoDirs, attachments.Text)
+	if attachments.VisionCount > 0 {
+		prompt += fmt.Sprintf("\n附件中有 %d 张图片，只读 Agent 当前无法读取图片内容；请在需要图片信息时写入 risk/questions，不要猜测。\n", attachments.VisionCount)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	stopWatch := make(chan struct{})
-	defer close(stopWatch)
-	go func() {
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopWatch:
-				return
-			case <-ticker.C:
-				if s.isCancelRequested(run.ID) {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
 
 	req := dshRunRequest{
 		Bin:            s.Config.DSHBin,
@@ -201,15 +186,17 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 	}
 
 	meta := map[string]any{
-		"engine":          "dsh",
-		"session_id":      res.SessionID,
-		"duration_ms":     res.Duration.Milliseconds(),
-		"tool_call_count": len(res.ToolCalls),
-		"tools":           uniqueToolNames(res.ToolCalls),
-		"repair_attempts": repairAttempts,
-		"task_count":      len(outcome.Drafts),
-		"feasibility":     outcome.Feasibility,
-		"skills":          assistantSkillRefs(asst, "decompose"),
+		"engine":                "dsh",
+		"session_id":            res.SessionID,
+		"duration_ms":           res.Duration.Milliseconds(),
+		"tool_call_count":       res.ToolCallCount,
+		"tools":                 uniqueToolNames(res.ToolCalls),
+		"repair_attempts":       repairAttempts,
+		"task_count":            len(outcome.Drafts),
+		"feasibility":           outcome.Feasibility,
+		"skills":                assistantSkillRefs(asst, "decompose"),
+		"attachment_count":      attachments.Count,
+		"attachment_text_chars": len([]rune(attachments.Text)),
 	}
 	if len(outcome.Questions) > 0 {
 		meta["questions"] = outcome.Questions
@@ -240,10 +227,13 @@ func buildDSHDecomposeSystemPrompt(base string) string {
 	return base + "\n\n" + dshDecomposeRules
 }
 
-func buildDSHDecomposePrompt(reqTitle, reqBody string, repos []model.Repository, repoDirs map[string]string) string {
+func buildDSHDecomposePrompt(reqTitle, reqBody string, repos []model.Repository, repoDirs map[string]string, attachmentText string) string {
 	var b strings.Builder
 	b.WriteString("需求标题: " + strings.TrimSpace(reqTitle) + "\n\n")
 	b.WriteString("需求正文:\n" + truncateRunes(strings.TrimSpace(reqBody), 8000) + "\n\n")
+	if strings.TrimSpace(attachmentText) != "" {
+		b.WriteString("需求附件（已解析文本）:\n" + attachmentText + "\n\n")
+	}
 	b.WriteString("工作区仓库（已解压为只读快照，evidence 使用相对各仓库根目录的路径）:\n")
 	for _, r := range repos {
 		branch := r.DefaultBranch
@@ -287,12 +277,11 @@ func repoWorkspaceDir(repo model.Repository, used map[string]bool) string {
 	return dir
 }
 
-func (s *Service) prepareDecomposeWorkspace(workspace string, repos []model.Repository, requester string) (map[string]string, error) {
+func (s *Service) prepareDecomposeWorkspace(ctx context.Context, workspace string, repos []model.Repository, requester string) (map[string]string, error) {
 	dirs := map[string]string{}
 	used := map[string]bool{}
 	for _, repo := range repos {
-		owner, name, err := splitRepoFullName(repo.FullName)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		branch := repo.DefaultBranch
@@ -306,89 +295,18 @@ func (s *Service) prepareDecomposeWorkspace(workspace string, repos []model.Repo
 		if err != nil {
 			return nil, err
 		}
-		archive, err := c.downloadArchive(owner, name, branch, dshMaxArchiveBytes)
+		_, treeDir, err := s.ensureRepoTree(ctx, c, repo, branch)
 		if err != nil {
-			return nil, fmt.Errorf("下载仓库 %s(%s)归档失败: %w", repo.FullName, branch, err)
+			return nil, err
 		}
 		dirName := repoWorkspaceDir(repo, used)
 		dest := filepath.Join(workspace, dirName)
-		if err := os.MkdirAll(dest, 0o755); err != nil {
-			return nil, err
-		}
-		if err := extractTarGz(archive, dest, dshMaxExtractBytes); err != nil {
-			return nil, fmt.Errorf("解压仓库 %s 失败: %w", repo.FullName, err)
+		if err := materializeRepoTree(treeDir, dest); err != nil {
+			return nil, fmt.Errorf("准备仓库 %s 只读工作区失败: %w", repo.FullName, err)
 		}
 		dirs[repo.ID] = dirName
 	}
 	return dirs, nil
-}
-
-func extractTarGz(data []byte, dest string, maxTotal int64) error {
-	gz, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return fmt.Errorf("不是有效的 tar.gz 归档: %w", err)
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	var total int64
-	entries := 0
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("读取归档失败: %w", err)
-		}
-		entries++
-		if entries > dshMaxArchiveEntries {
-			return fmt.Errorf("归档文件数量超过上限")
-		}
-		raw := strings.ReplaceAll(hdr.Name, "\\", "/")
-		clean := path.Clean("/" + raw)
-		if clean == "/" || clean == "." {
-			continue
-		}
-		rel := strings.TrimPrefix(clean, "/")
-		target := filepath.Join(dest, filepath.FromSlash(rel))
-		if !pathInside(dest, target) {
-			return fmt.Errorf("归档包含非法路径: %s", hdr.Name)
-		}
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-			if err != nil {
-				return err
-			}
-			remain := maxTotal - total
-			if remain < 0 {
-				remain = 0
-			}
-			n, copyErr := io.Copy(f, io.LimitReader(tr, remain+1))
-			closeErr := f.Close()
-			total += n
-			if total > maxTotal {
-				return fmt.Errorf("仓库解压后超过大小上限(%d MB)", maxTotal>>20)
-			}
-			if copyErr != nil {
-				return copyErr
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-		default:
-			// Symlinks and special files are intentionally skipped: read-only
-			// analysis only needs regular files, and skipping avoids escapes.
-		}
-	}
-	return flattenSingleTopDir(dest)
 }
 
 func pathInside(root, target string) bool {
@@ -465,7 +383,92 @@ func buildDSHPatch(kind, baseURL, modelName, systemPrompt string) string {
 	return b.String()
 }
 
+type decomposeContractMode struct {
+	maxTasks        int
+	evidence        func(repoID string, raw []string) ([]string, error)
+	requireEvidence func(repoID string) bool
+}
+
 func parseDSHDecomposeResult(text string, repos []model.Repository, workspace string, repoDirs map[string]string) (decomposeOutcome, error) {
+	return parseDecomposeContract(text, repos, decomposeContractMode{
+		maxTasks:        dshMaxTasks,
+		requireEvidence: func(string) bool { return true },
+		evidence: func(repoID string, raw []string) ([]string, error) {
+			dir := repoDirs[repoID]
+			if dir == "" {
+				return nil, fmt.Errorf("仓库不在本次只读工作区中")
+			}
+			out, err := normalizeEvidence(raw, workspace, dir)
+			if err != nil {
+				return nil, err
+			}
+			if len(out) == 0 {
+				return nil, fmt.Errorf("缺少 evidence")
+			}
+			return out, nil
+		},
+	})
+}
+
+// parseLLMDecomposeResult validates the fallback LLM path with the same
+// feasibility/granularity/acceptance schema as DSH. Evidence can only point at
+// files present in the indexed snapshot; when no snapshot exists the model is
+// required to leave evidence empty rather than fabricate paths.
+func parseLLMDecomposeResult(text string, repos []model.Repository, filesByRepo map[string][]RepoSnapshotFile) (decomposeOutcome, error) {
+	allowed := map[string]map[string]bool{}
+	for repoID, files := range filesByRepo {
+		set := map[string]bool{}
+		for _, f := range files {
+			set[f.Path] = true
+		}
+		allowed[repoID] = set
+	}
+	return parseDecomposeContract(text, repos, decomposeContractMode{
+		maxTasks: dshMaxTasks,
+		requireEvidence: func(repoID string) bool {
+			return len(allowed[repoID]) > 0
+		},
+		evidence: func(repoID string, raw []string) ([]string, error) {
+			set := allowed[repoID]
+			out := make([]string, 0, len(raw))
+			seen := map[string]bool{}
+			for _, ev := range raw {
+				ev = strings.TrimSpace(strings.ReplaceAll(ev, "\\", "/"))
+				ev = strings.TrimPrefix(ev, "./")
+				if i := strings.LastIndex(ev, ":"); i > 0 && isDigits(ev[i+1:]) {
+					ev = ev[:i]
+				}
+				if ev == "" {
+					continue
+				}
+				if strings.HasPrefix(ev, "/") {
+					return nil, fmt.Errorf("包含非法 evidence 路径: %s", ev)
+				}
+				for _, seg := range strings.Split(ev, "/") {
+					if seg == ".." {
+						return nil, fmt.Errorf("包含非法 evidence 路径: %s", ev)
+					}
+				}
+				if len(set) == 0 {
+					return nil, fmt.Errorf("当前没有索引快照，不应声称 evidence=%s", ev)
+				}
+				if !set[ev] {
+					return nil, fmt.Errorf("evidence 不在已索引快照中: %s", ev)
+				}
+				if !seen[ev] {
+					seen[ev] = true
+					out = append(out, ev)
+				}
+			}
+			if len(set) > 0 && len(out) == 0 {
+				return nil, fmt.Errorf("缺少 evidence(可引用已索引文件路径)")
+			}
+			return out, nil
+		},
+	})
+}
+
+func parseDecomposeContract(text string, repos []model.Repository, mode decomposeContractMode) (decomposeOutcome, error) {
 	var out decomposeOutcome
 	var parsed struct {
 		Feasibility string             `json:"feasibility"`
@@ -506,8 +509,12 @@ func parseDSHDecomposeResult(text string, repos []model.Repository, workspace st
 	if len(parsed.Tasks) == 0 {
 		return out, fmt.Errorf("没有返回任何任务")
 	}
-	if len(parsed.Tasks) > dshMaxTasks {
-		return out, fmt.Errorf("任务数量超过上限 %d", dshMaxTasks)
+	maxTasks := mode.maxTasks
+	if maxTasks <= 0 {
+		maxTasks = dshMaxTasks
+	}
+	if len(parsed.Tasks) > maxTasks {
+		return out, fmt.Errorf("任务数量超过上限 %d", maxTasks)
 	}
 	aliases := map[string]model.Repository{}
 	for _, r := range repos {
@@ -541,15 +548,11 @@ func parseDSHDecomposeResult(text string, repos []model.Repository, workspace st
 		if !ok {
 			return out, fmt.Errorf("任务「%s」引用了不存在的仓库 repo_id=%q", title, repoID)
 		}
-		dir := repoDirs[repo.ID]
-		if dir == "" {
-			return out, fmt.Errorf("仓库 %s 不在本次只读工作区中", repo.FullName)
-		}
-		evidence, err := normalizeEvidence(t.Evidence, workspace, dir)
+		evidence, err := mode.evidence(repo.ID, t.Evidence)
 		if err != nil {
 			return out, fmt.Errorf("任务「%s」%w", title, err)
 		}
-		if len(evidence) == 0 {
+		if len(evidence) == 0 && mode.requireEvidence != nil && mode.requireEvidence(repo.ID) {
 			return out, fmt.Errorf("任务「%s」缺少 evidence", title)
 		}
 		acs := make([]decomposeAC, 0, len(t.AcceptanceCriteria))

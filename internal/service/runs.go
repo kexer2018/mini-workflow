@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -20,7 +21,9 @@ type enqueueOpts struct {
 	RequirementID    string
 	TaskID           string
 	RepositoryID     string
+	Branch           string
 	PullRequestID    string
+	Requester        string
 	TriggerCommentID string
 	Summary          string
 	ScopeType        string
@@ -69,6 +72,9 @@ func (s *Service) enqueueRun(opts enqueueOpts) (model.Run, *model.Comment, error
 	if opts.RequirementID == "" && opts.TaskID != "" {
 		_ = s.DB.QueryRow(`SELECT requirement_id FROM tasks WHERE id=?`, opts.TaskID).Scan(&opts.RequirementID)
 	}
+	if strings.TrimSpace(opts.Requester) == "" {
+		opts.Requester = s.actorUsername()
+	}
 	if s.activeRunExists(opts.Kind, opts.Mode, opts.RequirementID, opts.TaskID, opts.RepositoryID, opts.PullRequestID) {
 		msg := "同一目标同时只允许一个活跃 run,请等待当前 run 完成"
 		code := "ACTIVE_RUN_EXISTS"
@@ -84,7 +90,7 @@ func (s *Service) enqueueRun(opts enqueueOpts) (model.Run, *model.Comment, error
 	}
 	isIndex := opts.Kind == model.RunKindRepoIndex
 	if opts.Kind == model.RunKindDecompose {
-		s.ensureRequirementRepoIndex(opts.RequirementID)
+		s.ensureRequirementRepoIndex(opts.RequirementID, opts.Requester)
 	}
 	key := assistantKeyForKind(opts.Kind)
 	ms := milestones(opts.Kind, opts.Mode)
@@ -95,14 +101,20 @@ func (s *Service) enqueueRun(opts enqueueOpts) (model.Run, *model.Comment, error
 	if opts.Summary != "" {
 		meta["summary"] = opts.Summary
 	}
+	if opts.Branch != "" {
+		meta["branch"] = opts.Branch
+	}
 	if len(opts.FindingIDs) > 0 {
 		meta["finding_ids"] = opts.FindingIDs
 	}
 	_, err := s.DB.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,phase,needs_sandbox,worker_id,trigger_comment_id,requirement_id,task_id,repository_id,pull_request_id,step_count,max_steps_snapshot,latest_step,created_at,queued_at,meta)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)`,
-		runID, opts.Kind, opts.Mode, key, s.currentUser().Username, model.RunQueued, "prepare", b2i(needsSandboxForKind(opts.Kind)),
+		runID, opts.Kind, opts.Mode, key, opts.Requester, model.RunQueued, "prepare", b2i(needsSandboxForKind(opts.Kind)),
 		"", opts.TriggerCommentID, opts.RequirementID, opts.TaskID, opts.RepositoryID, opts.PullRequestID, total, "", now, now, jstr(meta))
 	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return model.Run{}, nil, errf(http.StatusConflict, "ACTIVE_RUN_EXISTS", "同一目标同时只允许一个活跃 run,请等待当前 run 完成")
+		}
 		return model.Run{}, nil, err
 	}
 	if isIndex {
@@ -355,16 +367,28 @@ func (s *Service) snapshot() runSnapshot {
 	ordered := fairQueueOrder(raw)
 	snap.queued = ordered
 	cap := s.hostCapacity()
+	waitingIdx := map[string]bool{}
 	for i, q := range ordered {
-		reason := s.waitReasonFor(q, snap, cap)
+		reason := s.waitReasonForCached(q, snap, cap, waitingIdx)
 		snap.positions[q.ID] = queueInfo{Position: i + 1, WaitReason: reason}
 	}
 	return snap
 }
 
 func (s *Service) waitReasonFor(q queueRow, snap runSnapshot, cap model.HostCapacity) string {
-	if q.Kind == model.RunKindDecompose && s.decomposeWaitingForIndex(q.RequirementID) {
-		return "repo_index"
+	return s.waitReasonForCached(q, snap, cap, map[string]bool{})
+}
+
+func (s *Service) waitReasonForCached(q queueRow, snap runSnapshot, cap model.HostCapacity, waitingIdx map[string]bool) string {
+	if q.Kind == model.RunKindDecompose {
+		waiting, ok := waitingIdx[q.RequirementID]
+		if !ok {
+			waiting = s.decomposeWaitingForIndex(q.RequirementID)
+			waitingIdx[q.RequirementID] = waiting
+		}
+		if waiting {
+			return "repo_index"
+		}
 	}
 	if snap.requesterRun[q.Requester] >= s.Config.PerUserLimit {
 		return "user_quota"
@@ -405,6 +429,7 @@ func (s *Service) schedulerLoop() {
 		select {
 		case <-ticker.C:
 			s.heartbeat()
+			s.maybeCleanupRepoCache()
 			s.dispatchQueued()
 		case <-s.wakeCh:
 			s.dispatchQueued()
@@ -416,15 +441,19 @@ func (s *Service) dispatchQueued() {
 	s.schedMu.Lock()
 	defer s.schedMu.Unlock()
 	cap := s.hostCapacity()
+	snap := s.snapshot()
+	if len(snap.queued) == 0 {
+		return
+	}
+	claimedIDs := map[string]bool{}
 	for {
-		snap := s.snapshot()
-		if len(snap.queued) == 0 {
-			return
-		}
 		claimed := false
 		for _, q := range snap.queued {
+			if claimedIDs[q.ID] {
+				continue
+			}
 			if q.Kind == model.RunKindDecompose && s.decomposeWaitingForIndex(q.RequirementID) {
-				s.ensureRequirementRepoIndex(q.RequirementID)
+				s.ensureRequirementRepoIndex(q.RequirementID, q.Requester)
 				continue
 			}
 			if snap.requesterRun[q.Requester] >= s.Config.PerUserLimit {
@@ -445,12 +474,14 @@ func (s *Service) dispatchQueued() {
 			}
 			n, _ := res.RowsAffected()
 			if n == 0 {
+				claimedIDs[q.ID] = true
 				continue
 			}
-			// update placeholder stream
+			claimedIDs[q.ID] = true
 			run, _ := s.loadRun(q.ID, nil, 0)
 			if run.Kind == model.RunKindRepoIndex {
-				s.setRepoSnapshotStatus(run.RepositoryID, "indexing", "")
+				branch := s.indexBranchForRun(run)
+				s.setRepoSnapshotStatus(run.RepositoryID, branch, "indexing", "")
 			}
 			if run.PlaceholderCommentID != "" {
 				ms := milestones(run.Kind, run.Mode)
@@ -507,60 +538,80 @@ func (s *Service) isCancelRequested(runID string) bool {
 	return flag != 0
 }
 
+func (s *Service) emitRunProgress(run model.Run, step int, latest string) {
+	ms := milestones(run.Kind, run.Mode)
+	if len(ms) == 0 {
+		return
+	}
+	if step < 1 {
+		step = 1
+	}
+	if step > len(ms) {
+		step = len(ms)
+	}
+	phase := "execute"
+	if step >= len(ms) {
+		phase = "publish"
+	}
+	s.updateRunProgress(run.ID, phase, step, latest)
+	if run.PlaceholderCommentID != "" {
+		p := s.streamPayload(run.Kind, run.Mode, ms, "running", phase, step, latest)
+		s.updateCommentStream(run.PlaceholderCommentID, "running", p)
+		s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "running"})
+	}
+	s.Hub.Publish("run.updated", map[string]any{
+		"run_id": run.ID, "status": model.RunRunning, "phase": phase, "step_index": step, "step_total": len(ms),
+		"latest_step": latest, "kind": run.Kind, "mode": run.Mode, "task_id": run.TaskID,
+		"requirement_id": run.RequirementID, "pull_request_id": run.PullRequestID, "comment_id": run.PlaceholderCommentID,
+	})
+}
+
+func (s *Service) runContext(runID string, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if runID == "" {
+		return ctx, cancel
+	}
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if s.isCancelRequested(runID) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, cancel
+}
+
 func (s *Service) executeRun(runID string) {
 	run, err := s.loadRun(runID, nil, 0)
 	if err != nil {
 		return
 	}
-	if run.Kind == model.RunKindImplement {
-		// Implement/fix runs execute inside a real sandbox and report their own
-		// per-step progress; no artificial sleep timeline is used.
-		if err := s.completeRun(run); err != nil {
-			if errors.Is(err, errRunCancelled) || s.isCancelRequested(runID) {
-				s.finalizeCancelledRun(runID)
-				return
-			}
-			s.failRun(run, err)
-		}
-		return
-	}
-	ms := milestones(run.Kind, run.Mode)
-	total := len(ms)
-	// small delay before first step so UI can render queued->running
-	for i := 0; i < total; i++ {
-		select {
-		case <-time.After(300 * time.Millisecond):
-		}
-		if s.isCancelRequested(runID) {
-			s.finalizeCancelledRun(runID)
-			return
-		}
-		next := i + 1
-		phase := "execute"
-		if next >= total-1 {
-			phase = "publish"
-		}
-		if i == 0 && next < total-1 {
-			phase = "execute"
-		}
-		s.updateRunProgress(runID, phase, next, ms[i])
-		if run.PlaceholderCommentID != "" {
-			p := s.streamPayload(run.Kind, run.Mode, ms, "running", phase, next, ms[i])
-			s.updateCommentStream(run.PlaceholderCommentID, "running", p)
-			s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "running"})
-		}
-		s.Hub.Publish("run.updated", map[string]any{
-			"run_id": run.ID, "status": model.RunRunning, "phase": phase, "step_index": next, "step_total": total,
-			"latest_step": ms[i], "kind": run.Kind, "mode": run.Mode, "task_id": run.TaskID,
-			"requirement_id": run.RequirementID, "pull_request_id": run.PullRequestID, "comment_id": run.PlaceholderCommentID,
-		})
-	}
-	time.Sleep(120 * time.Millisecond)
 	if s.isCancelRequested(runID) {
 		s.finalizeCancelledRun(runID)
 		return
 	}
+	if run.Kind != model.RunKindImplement {
+		ms := milestones(run.Kind, run.Mode)
+		if len(ms) > 0 {
+			s.emitRunProgress(run, 1, ms[0])
+		}
+	}
 	if err := s.completeRun(run); err != nil {
+		if errors.Is(err, errRunCancelled) || s.isCancelRequested(runID) {
+			s.finalizeCancelledRun(runID)
+			return
+		}
 		s.failRun(run, err)
 	}
 }
@@ -715,6 +766,7 @@ func scanRunFields(sc interface{ Scan(...any) error }) (model.Run, string, error
 	if meta != "" {
 		var mm map[string]any
 		if json.Unmarshal([]byte(meta), &mm) == nil {
+			r.Meta = mm
 			if raw, ok := mm["finding_ids"].([]any); ok {
 				for _, x := range raw {
 					if s, ok := x.(string); ok {
@@ -958,20 +1010,43 @@ func (s *Service) RunDetail(id string) (model.Run, error) {
 }
 
 func (s *Service) runSummaryForComment(runID string, qinfo map[string]queueInfo) *model.RunSummaryLite {
-	var r model.Run
-	var ns, retry, stepCount, stepTotal int
-	var latest, errMsg, meta string
-	err := s.DB.QueryRow(`SELECT id,kind,mode,assistant_key,requester,status,phase,needs_sandbox,worker_id,trigger_comment_id,placeholder_comment_id,requirement_id,task_id,repository_id,pull_request_id,step_count,max_steps_snapshot,latest_step,created_at,queued_at,started_at,ended_at,heartbeat_at,error,retryable,failed_phase,meta FROM agent_runs WHERE id=?`, runID).
-		Scan(&r.ID, &r.Kind, &r.Mode, &r.Assistant.Key, &r.Requester, &r.Status, &r.Phase, &ns, &r.WorkerID,
-			&r.TriggerCommentID, &r.PlaceholderCommentID, &r.RequirementID, &r.TaskID, &r.RepositoryID, &r.PullRequestID,
-			&stepCount, &stepTotal, &latest, &r.CreatedAt, &r.QueuedAt, &r.StartedAt, &r.EndedAt, &r.HeartbeatAt, &errMsg, &retry, &r.FailedPhase, &meta)
+	return s.runSummariesBatch([]string{runID}, qinfo)[runID]
+}
+
+func (s *Service) runSummariesBatch(runIDs []string, qinfo map[string]queueInfo) map[string]*model.RunSummaryLite {
+	out := map[string]*model.RunSummaryLite{}
+	if len(runIDs) == 0 {
+		return out
+	}
+	args := make([]any, len(runIDs))
+	for i, id := range runIDs {
+		args[i] = id
+	}
+	rows, err := s.DB.Query(`SELECT id,kind,status,phase,step_count,max_steps_snapshot,latest_step,error FROM agent_runs WHERE id IN (`+sqlPlaceholders(len(runIDs))+`)`, args...)
 	if err != nil {
-		return nil
+		return out
 	}
-	s.enrichRun(&r, qinfo)
-	return &model.RunSummaryLite{
-		ID: r.ID, Kind: r.Kind, Status: r.Status, Phase: r.Phase,
-		StepIndex: stepCount, StepTotal: stepTotal, LatestStep: latest,
-		WaitReason: r.WaitReason, QueuePosition: r.QueuePosition, Error: r.Error,
+	defer rows.Close()
+	for rows.Next() {
+		var id, kind, status, phase, latest, errMsg string
+		var stepCount, stepTotal int
+		if rows.Scan(&id, &kind, &status, &phase, &stepCount, &stepTotal, &latest, &errMsg) != nil {
+			continue
+		}
+		lite := &model.RunSummaryLite{
+			ID: id, Kind: kind, Status: status, Phase: phase,
+			StepIndex: stepCount, StepTotal: stepTotal, LatestStep: latest, Error: errMsg,
+		}
+		if status == model.RunQueued {
+			if qinfo == nil {
+				qinfo = s.queueSnapshot()
+			}
+			if qi, ok := qinfo[id]; ok {
+				lite.WaitReason = qi.WaitReason
+				lite.QueuePosition = qi.Position
+			}
+		}
+		out[id] = lite
 	}
+	return out
 }

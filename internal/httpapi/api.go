@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,6 +21,17 @@ type Server struct {
 	svc     *service.Service
 	mux     *http.ServeMux
 	distDir string
+}
+
+type svcContextKey struct{}
+
+func (s *Server) svcFor(r *http.Request) *service.Service {
+	if r != nil {
+		if scoped, ok := r.Context().Value(svcContextKey{}).(*service.Service); ok && scoped != nil {
+			return scoped
+		}
+	}
+	return s.svc
 }
 
 func New(svc *service.Service, distDir string) *Server {
@@ -45,17 +57,17 @@ func (s *Server) Handler() http.Handler {
 				writeError(w, &service.APIError{Status: http.StatusUnauthorized, Code: "UNAUTHENTICATED", Message: "请先登录"})
 				return
 			}
-			sess, err := s.svc.GetSession(cookie.Value)
+			sess, err := s.svcFor(r).GetSession(cookie.Value)
 			if err != nil || sess == nil {
 				writeError(w, &service.APIError{Status: http.StatusUnauthorized, Code: "UNAUTHENTICATED", Message: "登录已失效,请重新登录"})
 				return
 			}
-			s.svc.SetRequestAuth(sess.User, sess.CSRFToken)
 			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && r.Header.Get("X-CSRF-Token") != sess.CSRFToken {
 				writeError(w, &service.APIError{Status: http.StatusForbidden, Code: "CSRF_INVALID", Message: "CSRF token 缺失或无效,请刷新页面后重试"})
 				return
 			}
-			s.mux.ServeHTTP(w, r)
+			scoped := s.svc.ForRequest(sess.User, sess.CSRFToken)
+			s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), svcContextKey{}, scoped)))
 			return
 		}
 		s.mux.ServeHTTP(w, r)
@@ -67,20 +79,20 @@ func (s *Server) isPublicAPI(r *http.Request) bool {
 }
 
 func (s *Server) routes() {
-	s.mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svc.Me()) })
-	s.mux.HandleFunc("GET /api/summary", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svc.Summary()) })
+	s.mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svcFor(r).Me()) })
+	s.mux.HandleFunc("GET /api/summary", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svcFor(r).Summary()) })
 	s.mux.HandleFunc("GET /api/auth/login", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/login", http.StatusFound) })
 	s.mux.HandleFunc("GET /api/auth/config", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{
 			"provider":  "gitea",
-			"gitea_url": s.svc.Config.GiteaURL,
+			"gitea_url": s.svcFor(r).Config.GiteaURL,
 		})
 	})
 	s.mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/providers", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"items": s.svc.Providers()})
+		writeJSON(w, 200, map[string]any{"items": s.svcFor(r).Providers()})
 	})
 
 	// requirements
@@ -122,7 +134,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/runs", s.handleRuns)
 	s.mux.HandleFunc("GET /api/runs/{id}", s.handleRunDetail)
 	s.mux.HandleFunc("POST /api/runs/{id}/cancel", s.handleCancelRun)
-	s.mux.HandleFunc("GET /api/host/status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svc.HostStatus()) })
+	s.mux.HandleFunc("GET /api/host/status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svcFor(r).HostStatus()) })
+	s.mux.HandleFunc("GET /api/metrics", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svcFor(r).Metrics()) })
 
 	// repos
 	s.mux.HandleFunc("GET /api/repos", s.handleListRepos)
@@ -172,7 +185,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	sess, demoFallback, err := s.svc.Login(in)
+	sess, demoFallback, err := s.svcFor(r).Login(in)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -193,7 +206,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	res, err := s.svc.Register(in)
+	res, err := s.svcFor(r).Register(in)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -212,7 +225,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("wb_session"); err == nil && cookie.Value != "" {
-		_ = s.svc.DeleteSession(cookie.Value)
+		_ = s.svcFor(r).DeleteSession(cookie.Value)
 	}
 	setSessionCookie(w, r, "", -1)
 	w.WriteHeader(http.StatusNoContent)
@@ -251,7 +264,7 @@ func decodeJSON(r *http.Request, v any) error {
 func (s *Server) handleListRequirements(w http.ResponseWriter, r *http.Request) {
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	pageSize, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
-	res, err := s.svc.ListRequirements(r.URL.Query().Get("q"), page, pageSize)
+	res, err := s.svcFor(r).ListRequirements(r.URL.Query().Get("q"), page, pageSize)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -260,7 +273,7 @@ func (s *Server) handleListRequirements(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleGetRequirement(w http.ResponseWriter, r *http.Request) {
-	d, err := s.svc.GetRequirement(r.PathValue("id"))
+	d, err := s.svcFor(r).GetRequirement(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -339,7 +352,7 @@ func (s *Server) handleUpdateRequirement(w http.ResponseWriter, r *http.Request)
 		writeError(w, err)
 		return
 	}
-	d, err := s.svc.UpdateRequirement(r.PathValue("id"), p)
+	d, err := s.svcFor(r).UpdateRequirement(r.PathValue("id"), p)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -348,7 +361,7 @@ func (s *Server) handleUpdateRequirement(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleDeleteRequirement(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.DeleteRequirement(r.PathValue("id")); err != nil {
+	if err := s.svcFor(r).DeleteRequirement(r.PathValue("id")); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -373,7 +386,7 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		files := parseMultipartFiles(r)
-		d, err := s.svc.CreateRequirement(title, body, repoBindings, files)
+		d, err := s.svcFor(r).CreateRequirement(title, body, repoBindings, files)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -396,7 +409,7 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 	if body == "" {
 		body = in.Body
 	}
-	d, err := s.svc.CreateRequirement(in.Title, body, in.RepoBindings, in.Files)
+	d, err := s.svcFor(r).CreateRequirement(in.Title, body, in.RepoBindings, in.Files)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -405,7 +418,7 @@ func (s *Server) handleCreateRequirement(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleGetAttachmentContent(w http.ResponseWriter, r *http.Request) {
-	a, data, err := s.svc.GetAttachmentContent(r.PathValue("id"))
+	a, data, err := s.svcFor(r).GetAttachmentContent(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -435,7 +448,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	res, err := s.svc.CreateTask(r.PathValue("id"), in)
+	res, err := s.svcFor(r).CreateTask(r.PathValue("id"), in)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -451,7 +464,7 @@ func (s *Server) handleConfirmBindings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	res, err := s.svc.ConfirmBindings(r.PathValue("id"), in.Items)
+	res, err := s.svcFor(r).ConfirmBindings(r.PathValue("id"), in.Items)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -461,7 +474,7 @@ func (s *Server) handleConfirmBindings(w http.ResponseWriter, r *http.Request) {
 
 // ---------- tasks ----------
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
-	items, err := s.svc.ListTasksCompact()
+	items, err := s.svcFor(r).ListTasksCompact()
 	if err != nil {
 		writeError(w, err)
 		return
@@ -470,7 +483,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
-	t, err := s.svc.GetTask(r.PathValue("id"))
+	t, err := s.svcFor(r).GetTask(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -484,7 +497,7 @@ func (s *Server) handlePatchTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	res, err := s.svc.UpdateTask(r.PathValue("id"), p)
+	res, err := s.svcFor(r).UpdateTask(r.PathValue("id"), p)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -493,7 +506,7 @@ func (s *Server) handlePatchTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.DeleteTask(r.PathValue("id")); err != nil {
+	if err := s.svcFor(r).DeleteTask(r.PathValue("id")); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -501,7 +514,7 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncIssues(w http.ResponseWriter, r *http.Request) {
-	res, err := s.svc.SyncTaskIssues(r.PathValue("id"))
+	res, err := s.svcFor(r).SyncTaskIssues(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -523,7 +536,7 @@ func (s *Server) handleQuickDispatch(w http.ResponseWriter, r *http.Request) {
 	if repoID == "" {
 		repoID = in.RepoID
 	}
-	res, err := s.svc.QuickDispatch(r.PathValue("id"), repoID, in.Comment)
+	res, err := s.svcFor(r).QuickDispatch(r.PathValue("id"), repoID, in.Comment)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -539,12 +552,12 @@ func (s *Server) handleTaskCreatePR(w http.ResponseWriter, r *http.Request) {
 	}
 	taskID := r.PathValue("id")
 	var repoID string
-	if err := s.svc.DB.QueryRow(`SELECT repository_id FROM task_bindings WHERE task_id=? ORDER BY rowid DESC LIMIT 1`, taskID).Scan(&repoID); err != nil {
+	if err := s.svcFor(r).DB.QueryRow(`SELECT repository_id FROM task_bindings WHERE task_id=? ORDER BY rowid DESC LIMIT 1`, taskID).Scan(&repoID); err != nil {
 		writeError(w, &service.APIError{Status: 409, Code: "ISSUE_REQUIRED", Message: "请先为任务确认仓库绑定"})
 		return
 	}
 	in.TaskID = taskID
-	pr, err := s.svc.CreateManualPR(repoID, in)
+	pr, err := s.svcFor(r).CreateManualPR(repoID, in)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -554,21 +567,24 @@ func (s *Server) handleTaskCreatePR(w http.ResponseWriter, r *http.Request) {
 
 // ---------- comments ----------
 func (s *Server) handleListComments(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	q := service.CommentQuery{
 		RequirementID: r.URL.Query().Get("requirement_id"),
 		ScopeType:     r.URL.Query().Get("scope_type"),
 		ScopeID:       r.URL.Query().Get("scope_id"),
+		Limit:         limit,
+		BeforeID:      r.URL.Query().Get("before"),
 	}
 	if q.RequirementID == "" && q.ScopeType == "" {
 		writeError(w, &service.APIError{Status: 400, Code: "MISSING_SCOPE", Message: "需要 requirement_id 或 scope_type/scope_id"})
 		return
 	}
-	items, err := s.svc.ListComments(q)
+	page, err := s.svcFor(r).ListCommentsPage(q)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items})
+	writeJSON(w, 200, page)
 }
 
 func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
@@ -583,7 +599,7 @@ func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	res, err := s.svc.CreateComment(in.ScopeType, in.ScopeID, in.BodyMD, in.ReplyToID)
+	res, err := s.svcFor(r).CreateComment(in.ScopeType, in.ScopeID, in.BodyMD, in.ReplyToID)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -593,12 +609,12 @@ func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
 
 // ---------- pulls / findings / checks ----------
 func (s *Server) handleListPulls(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.SyncAllPulls(); err != nil {
+	if err := s.svcFor(r).SyncAllPulls(); err != nil {
 		writeError(w, err)
 		return
 	}
 	q := r.URL.Query()
-	items, err := s.svc.ListPullRequests(q.Get("state"), q.Get("repo_id"), q.Get("task_id"))
+	items, err := s.svcFor(r).ListPullRequests(q.Get("state"), q.Get("repo_id"), q.Get("task_id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -607,7 +623,7 @@ func (s *Server) handleListPulls(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPull(w http.ResponseWriter, r *http.Request) {
-	pr, err := s.svc.GetPullRequest(r.PathValue("id"))
+	pr, err := s.svcFor(r).GetPullRequest(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -616,7 +632,7 @@ func (s *Server) handleGetPull(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPullDiff(w http.ResponseWriter, r *http.Request) {
-	d, err := s.svc.GetPullDiff(r.PathValue("id"))
+	d, err := s.svcFor(r).GetPullDiff(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -625,7 +641,7 @@ func (s *Server) handleGetPullDiff(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRefreshPull(w http.ResponseWriter, r *http.Request) {
-	pr, err := s.svc.RefreshPull(r.PathValue("id"))
+	pr, err := s.svcFor(r).RefreshPull(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -641,7 +657,7 @@ func (s *Server) handleFixFindings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	res, err := s.svc.FixFindings(r.PathValue("id"), in.FindingIDs)
+	res, err := s.svcFor(r).FixFindings(r.PathValue("id"), in.FindingIDs)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -657,7 +673,7 @@ func (s *Server) handleFindingStatus(status string) http.HandlerFunc {
 		if r.Body != nil {
 			_ = decodeJSON(r, &in)
 		}
-		f, c, err := s.svc.SetFindingStatus(r.PathValue("id"), status, in.Reason)
+		f, c, err := s.svcFor(r).SetFindingStatus(r.PathValue("id"), status, in.Reason)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -673,7 +689,7 @@ func (s *Server) handleRerunChecks(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		_ = decodeJSON(r, &in)
 	}
-	res, err := s.svc.RerunChecks(r.PathValue("id"), in.CheckIDs)
+	res, err := s.svcFor(r).RerunChecks(r.PathValue("id"), in.CheckIDs)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -691,7 +707,7 @@ func (s *Server) handleMergePull(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	pr, err := s.svc.MergePR(r.PathValue("id"), in.ProtectedAck, in.OverrideReview, in.OverrideReason)
+	pr, err := s.svcFor(r).MergePR(r.PathValue("id"), in.ProtectedAck, in.OverrideReview, in.OverrideReason)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -705,11 +721,11 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = 8
 	}
-	writeJSON(w, 200, s.svc.RunsBoard(limit))
+	writeJSON(w, 200, s.svcFor(r).RunsBoard(limit))
 }
 
 func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
-	run, err := s.svc.RunDetail(r.PathValue("id"))
+	run, err := s.svcFor(r).RunDetail(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -718,7 +734,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
-	run, err := s.svc.CancelRun(r.PathValue("id"))
+	run, err := s.svcFor(r).CancelRun(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -732,11 +748,11 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 	inc := q.Get("include")
 	includeBranches := strings.Contains(inc, "branches") || inc == ""
 	includePRs := strings.Contains(inc, "prs") || inc == ""
-	if err := s.svc.SyncRepos(); err != nil {
+	if err := s.svcFor(r).SyncRepos(); err != nil {
 		writeError(w, err)
 		return
 	}
-	items, err := s.svc.ListRepos(q.Get("q"), includeBranches, includePRs)
+	items, err := s.svcFor(r).ListRepos(q.Get("q"), includeBranches, includePRs)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -745,7 +761,7 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRepoBranches(w http.ResponseWriter, r *http.Request) {
-	items, err := s.svc.GetRepoBranches(r.PathValue("id"))
+	items, err := s.svcFor(r).GetRepoBranches(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -754,7 +770,7 @@ func (s *Server) handleRepoBranches(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCloneURL(w http.ResponseWriter, r *http.Request) {
-	m, err := s.svc.CloneURL(r.PathValue("id"))
+	m, err := s.svcFor(r).CloneURL(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -768,7 +784,7 @@ func (s *Server) handleRepoCreatePR(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	pr, err := s.svc.CreateManualPR(r.PathValue("id"), in)
+	pr, err := s.svcFor(r).CreateManualPR(r.PathValue("id"), in)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -778,13 +794,13 @@ func (s *Server) handleRepoCreatePR(w http.ResponseWriter, r *http.Request) {
 
 // ---------- assistants / skills ----------
 func (s *Server) handleListAssistants(w http.ResponseWriter, r *http.Request) {
-	items, err := s.svc.ListAssistants()
+	items, err := s.svcFor(r).ListAssistants()
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	providers := s.svc.Providers()
-	writeJSON(w, 200, map[string]any{"items": items, "providers": providers, "can_edit": true, "stats": s.svc.AssistantStats(len(providers))})
+	providers := s.svcFor(r).Providers()
+	writeJSON(w, 200, map[string]any{"items": items, "providers": providers, "can_edit": true, "stats": s.svcFor(r).AssistantStats(len(providers))})
 }
 
 func (s *Server) handlePatchAssistant(w http.ResponseWriter, r *http.Request) {
@@ -793,7 +809,7 @@ func (s *Server) handlePatchAssistant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	a, err := s.svc.PatchAssistant(r.PathValue("id"), p)
+	a, err := s.svcFor(r).PatchAssistant(r.PathValue("id"), p)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -807,7 +823,7 @@ func (s *Server) handleAssistantModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	models, err := s.svc.AssistantModels(r.PathValue("id"), in)
+	models, err := s.svcFor(r).AssistantModels(r.PathValue("id"), in)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -816,7 +832,7 @@ func (s *Server) handleAssistantModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
-	items, err := s.svc.ListSkills()
+	items, err := s.svcFor(r).ListSkills()
 	if err != nil {
 		writeError(w, err)
 		return
@@ -830,7 +846,7 @@ func (s *Server) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	k, err := s.svc.CreateSkill(in)
+	k, err := s.svcFor(r).CreateSkill(in)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -844,7 +860,7 @@ func (s *Server) handleSkillVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	k, err := s.svc.NewSkillVersion(r.PathValue("id"), in)
+	k, err := s.svcFor(r).NewSkillVersion(r.PathValue("id"), in)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -856,7 +872,7 @@ func (s *Server) handleSkillVersion(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request) {
 	unread := r.URL.Query().Get("unread_only") == "1" || r.URL.Query().Get("unread_only") == "true"
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	items, unreadCount, err := s.svc.ListNotifications(unread, limit)
+	items, unreadCount, err := s.svcFor(r).ListNotifications(unread, limit)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -865,7 +881,7 @@ func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleReadNotification(w http.ResponseWriter, r *http.Request) {
-	n, err := s.svc.MarkNotificationRead(r.PathValue("id"))
+	n, err := s.svcFor(r).MarkNotificationRead(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -874,13 +890,13 @@ func (s *Server) handleReadNotification(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleReadAllNotifications(w http.ResponseWriter, r *http.Request) {
-	n := s.svc.MarkAllNotificationsRead()
+	n := s.svcFor(r).MarkAllNotificationsRead()
 	writeJSON(w, 200, map[string]any{"updated": n})
 }
 
 // ---------- ssh ----------
 func (s *Server) handleListSSHKeys(w http.ResponseWriter, r *http.Request) {
-	items, clone, err := s.svc.ListSSHKeys()
+	items, clone, err := s.svcFor(r).ListSSHKeys()
 	if err != nil {
 		writeError(w, err)
 		return
@@ -897,7 +913,7 @@ func (s *Server) handleAddSSHKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	k, err := s.svc.AddSSHKey(in.Title, in.PublicKey)
+	k, err := s.svcFor(r).AddSSHKey(in.Title, in.PublicKey)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -906,7 +922,7 @@ func (s *Server) handleAddSSHKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSSHKey(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.DeleteSSHKey(r.PathValue("id")); err != nil {
+	if err := s.svcFor(r).DeleteSSHKey(r.PathValue("id")); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -924,8 +940,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &service.APIError{Status: 500, Code: "SSE_UNSUPPORTED", Message: "不支持 SSE"})
 		return
 	}
-	ch := s.svc.Hub.Subscribe()
-	defer s.svc.Hub.Unsubscribe(ch)
+	ch := s.svcFor(r).Hub.Subscribe()
+	defer s.svcFor(r).Hub.Unsubscribe(ch)
 	_, _ = io.WriteString(w, ": connected\n\n")
 	_, _ = io.WriteString(w, "retry: 2000\n\n")
 	flusher.Flush()

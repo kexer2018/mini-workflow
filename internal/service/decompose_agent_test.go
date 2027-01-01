@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,13 +169,22 @@ func makeTarGz(t *testing.T, files map[string]string) []byte {
 	return buf.Bytes()
 }
 
+func extractTestTar(t *testing.T, data []byte, dest string, max int64) error {
+	t.Helper()
+	archive := filepath.Join(t.TempDir(), "archive.tar.gz")
+	if err := os.WriteFile(archive, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return extractTarFile(context.Background(), archive, dest, max)
+}
+
 func TestExtractTarGzFlattensArchiveRootAndStaysInside(t *testing.T) {
 	dest := t.TempDir()
 	data := makeTarGz(t, map[string]string{
 		"repo-main/README.md":   "hello",
 		"repo-main/src/main.go": "package main",
 	})
-	if err := extractTarGz(data, dest, 1<<20); err != nil {
+	if err := extractTestTar(t, data, dest, 1<<20); err != nil {
 		t.Fatalf("extract failed: %v", err)
 	}
 	if b, err := os.ReadFile(filepath.Join(dest, "README.md")); err != nil || string(b) != "hello" {
@@ -190,7 +200,7 @@ func TestExtractTarGzFlattensArchiveRootAndStaysInside(t *testing.T) {
 		t.Fatal(err)
 	}
 	evil := makeTarGz(t, map[string]string{"../../evil.txt": "x"})
-	if err := extractTarGz(evil, dest2, 1<<20); err != nil {
+	if err := extractTestTar(t, evil, dest2, 1<<20); err != nil {
 		t.Fatalf("sanitized extraction failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "evil.txt")); !os.IsNotExist(err) {

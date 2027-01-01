@@ -310,7 +310,7 @@ const qk = {
 
 ### 3.6 分页与加载态
 
-- comments：首屏取最近 50 条（`before`/cursor），顶部加载更早；SSE 新评论插入尾部；避免整表卸载导致滚动跳动（使用稳定 key，保留滚动锚点）。
+- comments：`GET /api/comments?requirement_id=&limit=200` 返回 `{items,next_cursor,has_more}`；顶部「加载更早评论」以 `before=next_cursor` 增量前置拼接；SSE 新评论插入尾部；避免整表卸载导致滚动跳动（使用稳定 key，保留滚动锚点）。
 - notifications / pulls / requirements：cursor 分页；列表底部“加载更多”或 `IntersectionObserver` 触底加载（保留滚动位置）。
 - 每个 Query 三态：`Skeleton`（同布局尺寸）、`ErrorState`（含重试）、`EmptyState`；`isFetching` 且已有数据时不显示全屏骨架，只在局部显示细进度/按钮状态，避免 CLS。
 - 依赖多个 Query 的页面（如 PullDetail：pull + diff）用分块骨架分别占位；diff 独立加载，不阻塞头部/评论渲染。
@@ -364,7 +364,7 @@ const qk = {
 - 任务详情页 `/tasks/:id`：绑定卡片（状态机 + 同步重试）+ 从分支创建 PR 按钮 + 评论/派发（多 binding 需选择仓库，支持 `continue_pr` 显式选项）；复用 `TaskCard`/`BindingCard`/`CommentTimeline` 组件。
 
 **评论区与指令**
-- 聚合时间线 `GET /api/comments?requirement_id={id}`：requirement + 子 task scope 评论统一展示；游标分页；SSE 增量合并；
+- 聚合时间线 `GET /api/comments?requirement_id={id}`：requirement + 子 task scope 评论统一展示；`limit`/`before` 游标分页（`next_cursor`/`has_more`，默认最近 200 条）；SSE 增量合并；
 - 评论项：作者/avatar/bot handle/时间（本地时区）；`reply_to` 引用条；`Markdown` 正文；结构化 payload 卡片（decomposition/dev_result/review/diagnose）由服务端按 live 事实补全；
 - 占位 stream：`queued` 显示等待原因 + 队列位置（从评论 run 摘要/board 数据），`running` 显示 phase 步骤条（`PhaseStepper`）+ `步 X/Y` + 最新步骤 + 进度条；`done` 后由结构化 payload 替换；`RunDetail` 链接展示完整 `run_step`；
 - Composer：自动 `rows` 高度；@ 选择器（按 scope 可用助手，键盘/鼠标可操作）、快捷指令（仅插入文本，不绕过统一提交）；`Cmd/Ctrl+Enter` 发送；发送中禁用；`POST /api/comments`（`scope_type/scope_id/body_md/reply_to_id?`，`Idempotency-Key`）；成功后清空草稿、追加/失效 timeline 并滚到底部；错误保留草稿与 Toast/字段错误；

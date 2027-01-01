@@ -123,7 +123,9 @@ func DefaultConfig() Config {
 	}
 }
 
-type Service struct {
+// serviceCore holds process-wide resources shared by the root service (used by
+// background workers) and per-request service views.
+type serviceCore struct {
 	DB      *sql.DB
 	Hub     *Hub
 	Config  Config
@@ -137,7 +139,17 @@ type Service struct {
 	started    time.Time
 	wakeCh     chan struct{}
 
-	authMu  sync.RWMutex
+	cacheMu        sync.Mutex
+	cacheLocks     map[string]*sync.Mutex
+	cacheSweepMu   sync.Mutex
+	lastCacheSweep time.Time
+}
+
+// Service is a request-scoped view over serviceCore. actor/actCSRF live here,
+// never on shared state, so concurrent requests cannot attribute each other's
+// work or Gitea tokens.
+type Service struct {
+	*serviceCore
 	actor   model.User
 	actCSRF string
 }
@@ -176,7 +188,7 @@ func New(st *store.Store, cfg Config) *Service {
 			cfg.HostMemGB = int(math.Round(stHost.MemGB))
 		}
 	}
-	s := &Service{
+	core := &serviceCore{
 		DB:         st.DB,
 		Hub:        NewHub(),
 		Config:     cfg,
@@ -185,9 +197,19 @@ func New(st *store.Store, cfg Config) *Service {
 		lastHB:     time.Now().UTC(),
 		lastSlotAt: time.Now().UTC(),
 		wakeCh:     make(chan struct{}, 1),
+		cacheLocks: map[string]*sync.Mutex{},
 	}
+	s := &Service{serviceCore: core}
 	s.migrateLegacyAssistantProfiles()
 	return s
+}
+
+// ForRequest returns a lightweight per-request view with its own identity.
+func (s *Service) ForRequest(u model.User, csrf string) *Service {
+	if s == nil || s.serviceCore == nil {
+		return s
+	}
+	return &Service{serviceCore: s.serviceCore, actor: u, actCSRF: csrf}
 }
 
 // migrateLegacyAssistantProfiles moves pre-profile global assistant edits into
@@ -244,8 +266,20 @@ func (s *Service) migrateLegacyAssistantProfiles() {
 
 // Start launches the scheduler loop and heartbeat updater.
 func (s *Service) Start() {
+	go s.cleanupRepoCache()
 	go s.reconcileSandboxState()
 	go s.schedulerLoop()
+}
+
+func (s *Service) maybeCleanupRepoCache() {
+	s.cacheSweepMu.Lock()
+	if time.Since(s.lastCacheSweep) < 10*time.Minute {
+		s.cacheSweepMu.Unlock()
+		return
+	}
+	s.lastCacheSweep = time.Now()
+	s.cacheSweepMu.Unlock()
+	go s.cleanupRepoCache()
 }
 
 func (s *Service) Wake() {
@@ -309,14 +343,36 @@ func jint(v any) int {
 }
 
 func (s *Service) nextID(prefix string) string {
+	id, _ := s.nextIDTx(nil, prefix)
+	return id
+}
+
+// nextIDTx allocates an ID inside an existing transaction so task IDs and
+// their rows commit or roll back together.
+func (s *Service) nextIDTx(tx *sql.Tx, prefix string) (string, error) {
 	s.idMu.Lock()
 	defer s.idMu.Unlock()
 	var raw string
-	_ = s.DB.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&raw)
+	var err error
+	if tx != nil {
+		err = tx.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&raw)
+	} else {
+		err = s.DB.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&raw)
+	}
+	if err != nil && err != sql.ErrNoRows {
+		return "", err
+	}
 	n, _ := strconv.Atoi(raw)
 	n++
-	_, _ = s.DB.Exec(`UPDATE meta SET value=? WHERE key='seq'`, strconv.Itoa(n))
-	return fmt.Sprintf("%s-%d", prefix, n)
+	if tx != nil {
+		_, err = tx.Exec(`UPDATE meta SET value=? WHERE key='seq'`, strconv.Itoa(n))
+	} else {
+		_, err = s.DB.Exec(`UPDATE meta SET value=? WHERE key='seq'`, strconv.Itoa(n))
+	}
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s-%d", prefix, n), nil
 }
 
 func (s *Service) nextCounter(key string) int {
@@ -333,9 +389,7 @@ func (s *Service) nextCounter(key string) int {
 }
 
 func (s *Service) currentUser() model.User {
-	s.authMu.RLock()
 	u := s.actor
-	s.authMu.RUnlock()
 	if u.Username != "" {
 		return u
 	}
@@ -351,12 +405,12 @@ func (s *Service) actorName() string {
 	return u.Username
 }
 
-// SetRequestAuth binds the authenticated session identity to the service for the request.
+// SetRequestAuth is kept for callers that still mutate the root view in tests;
+// production HTTP middleware uses ForRequest instead. Never call it on a shared
+// root service while requests are in flight.
 func (s *Service) SetRequestAuth(u model.User, csrf string) {
-	s.authMu.Lock()
 	s.actor = u
 	s.actCSRF = csrf
-	s.authMu.Unlock()
 }
 
 func (s *Service) Me() model.User { return s.currentUser() }
@@ -369,11 +423,9 @@ func (s *Service) Summary() model.Summary {
 	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE status='queued'`).Scan(&queuedRuns)
 	_ = s.DB.QueryRow(`SELECT count(*) FROM notifications WHERE read=0`).Scan(&unread)
 	csrf := s.Config.CSRFToken
-	s.authMu.RLock()
 	if s.actCSRF != "" {
 		csrf = s.actCSRF
 	}
-	s.authMu.RUnlock()
 	mode := "unconfigured"
 	if s.llmConfigured() {
 		mode = "live"
@@ -391,9 +443,29 @@ func (s *Service) Summary() model.Summary {
 
 // ---------- audit / notifications / system comments ----------
 func (s *Service) audit(action, targetType, targetID string, meta any) {
+	s.auditAs(s.actorUsername(), action, targetType, targetID, meta)
+}
+
+func (s *Service) auditAs(actor, action, targetType, targetID string, meta any) {
 	id := s.nextID("audit")
 	_, _ = s.DB.Exec(`INSERT INTO audit_log(id,actor,action,target_type,target_id,meta,created_at) VALUES(?,?,?,?,?,?,?)`,
-		id, s.currentUser().Username, action, targetType, targetID, jstr(meta), nowRFC())
+		id, actor, action, targetType, targetID, jstr(meta), nowRFC())
+}
+
+func (s *Service) mergeRunMeta(runID string, updates map[string]any) {
+	if runID == "" || len(updates) == 0 {
+		return
+	}
+	var raw string
+	if err := s.DB.QueryRow(`SELECT meta FROM agent_runs WHERE id=?`, runID).Scan(&raw); err != nil {
+		return
+	}
+	meta := map[string]any{}
+	_ = json.Unmarshal([]byte(raw), &meta)
+	for k, v := range updates {
+		meta[k] = v
+	}
+	_, _ = s.DB.Exec(`UPDATE agent_runs SET meta=? WHERE id=?`, jstr(meta), runID)
 }
 
 func (s *Service) addNotification(kind, text, route string) model.Notification {

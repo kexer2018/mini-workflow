@@ -189,8 +189,8 @@ docker build -t wb-sandbox:v1.4.2 -f deploy/sandbox/Dockerfile deploy/sandbox
 - Docker Runtime 通过 Docker Engine API（unix socket）实现；本地开发机无 Docker daemon 时会显示降级提示，而不是假装容器运行；
 - Process 兜底仅隔离工作目录，不隔离文件系统/网络/进程权限，**不能作为生产隔离**；
 - 开发助手目前通过结构化 JSON 变更 + 沙箱测试/修复闭环执行，尚未接入通用多轮 tool-calling 循环（`sandbox_exec` 工具由宿主编排调用）；
-- `dsh` 需求拆解仍是宿主只读临时工作区进程（P2 再容器化）；本机 `dsh` 版本需支持 headless JSON 协议（`>= 0.4`），不满足时会降级到基础拆解并在评论显示 `fallback_reason`；
-- 未设置 `WB_DSH_BIN` 时需求拆解只使用仓库索引摘要（路径/类型/摘要/符号 + README 摘要），不读取源码正文，也不会伪造 evidence；
+- `dsh` 需求拆解仍是宿主只读工作区进程（P2 再容器化）；进程仅继承白名单环境变量（不透传 Gitea/LLM 凭据），临时工作区位于受管 `data/workspaces/_decompose/`；本机 `dsh` 版本需支持 headless JSON 协议（`>= 0.4`），不满足时会降级到基础拆解并在评论显示 `fallback_reason`；
+- 未设置 `WB_DSH_BIN` 时需求拆解只使用仓库索引摘要（路径/类型/摘要/符号 + README 摘要），不读取源码正文，也不会伪造 evidence；LLM 降级路径与 DSH 共用同一可行性/粒度/验收契约；
 - Gitea commit status 仅投影读取，rerun/日志仍需在 Gitea 侧操作。
 
 ## 需求拆解：源码上下文、可行性与粒度控制
@@ -200,6 +200,16 @@ docker build -t wb-sandbox:v1.4.2 -f deploy/sandbox/Dockerfile deploy/sandbox
 - **可行性出口**：只读 Agent 输出 `feasibility=ready|needs_clarification|infeasible`。需要澄清时只给 1-3 个关键问题且不生成任务；不可行时说明与现状冲突及替代方案且不生成任务；拆解评论卡片展示「待澄清/暂不可行」与问题列表。
 - **粒度硬校验**：DSH 解析器校验任务数（1..10）、规模估算（超过 5 个核心文件或 400 行拒绝并要求拆分）、多任务 `split_reason`、同仓库任务 evidence Jaccard ≥ 0.6 判为高度重叠并要求合并、evidence 路径真实存在且不越界、每任务至少 1 条验收标准；校验失败先自动做 1 次修复重试。
 - **降级规则**：DSH 失败降级到 `llmDecompose` 时评论 payload 记录 `fallback_reason`；无源码上下文的路径只产出粗粒度候选任务，不得声称已验证实现细节。
+
+### 需求助手性能与可靠性优化（v1.7）
+
+- **共享提交级仓库缓存**：`data/workspaces/_repo_cache/<repo>/<commit>/` 只下载/解压一次分支归档，`repo_index` 与 DSH 拆解复用同一份源码树；下载流式落盘，解压后以硬链接物化到每次 run 的工作区，按 `repo_id + branch + commit_sha` 隔离，按 TTL/容量预算清理；
+- **仓库索引**：改为从共享源码树本地扫描（top-K 堆选 48 个文件），不再逐文件请求 Gitea；整体 2 分钟超时 + 取消；DSH 模式跳过 `repo_index` 排队等待，不再重复下载；
+- **拆解原子发布**：任务批量插入与评论完成在同一事务；`(source_run_id, source_seq)` 唯一索引防重放；active run 由数据库部分唯一索引保证同一目标只有一个拆解/索引/实现/评审 run；
+- **统一拆解契约**：DSH、LLM、heuristic 三条路径都校验可行性、任务数、规模估算、拆分理由、验收标准与 evidence；LLM 证据只能引用已索引文件，无快照时禁止伪造；
+- **上下文与资源边界**：System Prompt / Skill / 仓库摘要 / 附件正文按 token 预算裁剪；解析后的附件文本注入 prompt，需求助手支持 vision 时附带图片（最多 4 张，单张 ≤5MB）；DSH 事件行 2MB 上限、工具调用只保留计数与最近 64 个；上下文超时覆盖归档下载/解压/索引/LLM 调用，取消会传播；
+- **请求隔离与读路径**：HTTP 请求使用 per-request `Service` 视图，后台 run 只使用 `run.Requester`，并发请求不再串用户或 Gitea token；需求列表任务/PR/评论批量查询，评论时间线分页（`limit`/`before` 返回 `next_cursor`/`has_more`）并批量回填任务/运行摘要；
+- **可观测**：`GET /api/metrics` 返回拆解引擎分布、平均耗时/任务数、fallback、附件/vision、仓库索引耗时/文件数/树大小、缓存条目与字节数；每次 run 的 `meta` 记录精简指标；
 
 ## 本地 OrbStack 一键部署（推荐）
 
@@ -358,6 +368,7 @@ docs/                       设计、技术、后端取数、前端实现与评�
 - 需求：`GET/POST /api/requirements`、`GET /api/requirements/{id}`、`POST /api/requirements/{id}/tasks`、`POST /api/requirements/{id}/bindings`
 - 任务：`GET /api/tasks`、`GET/PATCH/DELETE /api/tasks/{id}`、`POST /api/tasks/{id}/runs`、`POST /api/tasks/{id}/sync-issues`
 - 评论：`GET /api/comments?requirement_id=` 或 `?scope_type=&scope_id=`、`POST /api/comments`
+- 指标：`GET /api/metrics`（拆解/索引/缓存/队列运行统计，需登录）
 - PR：`GET /api/pulls`、`GET /api/pulls/{id}`、`GET /api/pulls/{id}/diff`、`POST /api/pulls/{id}/refresh|fix-findings|merge|checks/rerun`、`POST /api/findings/{id}/resolve|dismiss|reopen`
 - 运行队列：`GET /api/runs?view=board&terminal_limit=8`、`GET /api/runs/{id}`、`POST /api/runs/{id}/cancel`、`GET /api/host/status`
 - 仓库：`GET /api/repos?include=branches,prs`、`GET /api/repos/{id}/branches`、`GET /api/repos/{id}/clone-url`、`POST /api/repos/{id}/pull-requests`

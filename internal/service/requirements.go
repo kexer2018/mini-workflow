@@ -92,65 +92,115 @@ type taskSignals struct {
 }
 
 func (s *Service) taskSignals(taskID string) taskSignals {
-	var sig taskSignals
-	rows, err := s.DB.Query(`SELECT b.id,b.task_id,b.repository_id,r.name,r.full_name,b.issue_number,b.issue_state,b.issue_sync_error,b.created_at
-		FROM task_bindings b JOIN repositories r ON r.id=b.repository_id WHERE b.task_id=? ORDER BY b.rowid`, taskID)
-	if err == nil {
+	return s.taskSignalsBatch([]string{taskID})[taskID]
+}
+
+func sqlPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// taskSignalsBatch loads bindings, active runs and latest PRs for many tasks
+// with a fixed number of queries instead of 3+ queries per task.
+func (s *Service) taskSignalsBatch(taskIDs []string) map[string]taskSignals {
+	out := map[string]taskSignals{}
+	if len(taskIDs) == 0 {
+		return out
+	}
+	for _, id := range taskIDs {
+		out[id] = taskSignals{bindings: []model.BindingDetail{}}
+	}
+	args := make([]any, len(taskIDs))
+	for i, id := range taskIDs {
+		args[i] = id
+	}
+	ph := sqlPlaceholders(len(taskIDs))
+	bindings := map[string][]model.BindingDetail{}
+	if rows, err := s.DB.Query(`SELECT b.task_id,b.id,b.repository_id,r.name,r.full_name,b.issue_number,b.issue_state,b.issue_sync_error,b.created_at
+		FROM task_bindings b JOIN repositories r ON r.id=b.repository_id WHERE b.task_id IN (`+ph+`) ORDER BY b.rowid`, args...); err == nil {
 		for rows.Next() {
+			var tid string
 			var b model.BindingDetail
 			var issueNo int
-			if rows.Scan(&b.ID, &b.TaskID, &b.RepositoryID, &b.RepositoryName, &b.FullName, &issueNo, &b.IssueState, &b.IssueSyncError, &b.CreatedAt) == nil {
+			if rows.Scan(&tid, &b.ID, &b.RepositoryID, &b.RepositoryName, &b.FullName, &issueNo, &b.IssueState, &b.IssueSyncError, &b.CreatedAt) == nil {
+				b.TaskID = tid
 				b.IssueNumber = issueNo
-				sig.bindings = append(sig.bindings, b)
+				bindings[tid] = append(bindings[tid], b)
 			}
 		}
 		rows.Close()
 	}
-	if sig.bindings == nil {
-		sig.bindings = []model.BindingDetail{}
-	}
-	var active int
-	_ = s.DB.QueryRow(`SELECT count(*) FROM agent_runs WHERE task_id=? AND kind='implement' AND status IN ('queued','running')`, taskID).Scan(&active)
-	sig.activeRun = active > 0
-	// PR info per binding
-	allClosed := len(sig.bindings) > 0
-	hasOpenIssue := false
-	allSubmitted := len(sig.bindings) > 0
-	for i := range sig.bindings {
-		b := &sig.bindings[i]
-		if b.IssueState == model.IssueOpen || b.IssueState == model.IssueClosed {
-			hasOpenIssue = true
-		}
-		if b.IssueState != model.IssueClosed {
-			allClosed = false
-		}
-		var prID string
-		var prNo int
-		var prState string
-		err := s.DB.QueryRow(`SELECT id, number, state FROM pull_requests WHERE task_id=? AND repository_id=? ORDER BY rowid DESC LIMIT 1`, taskID, b.RepositoryID).Scan(&prID, &prNo, &prState)
-		if err == nil {
-			sig.anyPR = true
-			if prState == model.PRStateOpen {
-				sig.openPR = true
-				b.OpenPRID = prID
-				b.OpenPRNumber = prNo
+	activeRunID := map[string]string{}
+	if rows, err := s.DB.Query(`SELECT task_id,id FROM agent_runs WHERE kind='implement' AND status IN ('queued','running') AND task_id IN (`+ph+`) ORDER BY rowid`, args...); err == nil {
+		for rows.Next() {
+			var tid, id string
+			if rows.Scan(&tid, &id) == nil {
+				activeRunID[tid] = id
 			}
 		}
-		if b.IssueState != model.IssueClosed && err != nil {
-			allSubmitted = false
-		}
+		rows.Close()
 	}
-	sig.allClosed = allClosed
-	sig.hasOpenIssue = hasOpenIssue
-	sig.allSubmitted = allSubmitted
-	var activeRunID string
-	_ = s.DB.QueryRow(`SELECT id FROM agent_runs WHERE task_id=? AND kind='implement' AND status IN ('queued','running') ORDER BY rowid DESC LIMIT 1`, taskID).Scan(&activeRunID)
-	for i := range sig.bindings {
-		if activeRunID != "" && sig.bindings[i].IssueState == model.IssueOpen {
-			sig.bindings[i].ActiveRunID = activeRunID
+	type prKey struct{ taskID, repoID string }
+	latestPR := map[prKey]struct {
+		id, state string
+		number    int
+	}{}
+	if rows, err := s.DB.Query(`SELECT task_id,repository_id,id,number,state FROM pull_requests WHERE task_id IN (`+ph+`) ORDER BY rowid`, args...); err == nil {
+		for rows.Next() {
+			var k prKey
+			var id, state string
+			var number int
+			if rows.Scan(&k.taskID, &k.repoID, &id, &number, &state) == nil {
+				latestPR[k] = struct {
+					id, state string
+					number    int
+				}{id: id, state: state, number: number}
+			}
 		}
+		rows.Close()
 	}
-	return sig
+	for _, tid := range taskIDs {
+		sig := taskSignals{bindings: bindings[tid]}
+		if sig.bindings == nil {
+			sig.bindings = []model.BindingDetail{}
+		}
+		sig.activeRun = activeRunID[tid] != ""
+		allClosed := len(sig.bindings) > 0
+		hasOpenIssue := false
+		allSubmitted := len(sig.bindings) > 0
+		for i := range sig.bindings {
+			b := &sig.bindings[i]
+			if b.IssueState == model.IssueOpen || b.IssueState == model.IssueClosed {
+				hasOpenIssue = true
+			}
+			if b.IssueState != model.IssueClosed {
+				allClosed = false
+			}
+			pr, ok := latestPR[prKey{tid, b.RepositoryID}]
+			if ok {
+				sig.anyPR = true
+				if pr.state == model.PRStateOpen {
+					sig.openPR = true
+					b.OpenPRID = pr.id
+					b.OpenPRNumber = pr.number
+				}
+				b.ActiveRunID = ""
+			}
+			if b.IssueState != model.IssueClosed && !ok {
+				allSubmitted = false
+			}
+			if activeRunID[tid] != "" && b.IssueState == model.IssueOpen {
+				b.ActiveRunID = activeRunID[tid]
+			}
+		}
+		sig.allClosed = allClosed
+		sig.hasOpenIssue = hasOpenIssue
+		sig.allSubmitted = allSubmitted
+		out[tid] = sig
+	}
+	return out
 }
 
 func deriveStatusAndStage(storedStatus string, sig taskSignals) (status, stage string) {
@@ -209,19 +259,52 @@ func (s *Service) taskDetailFromRow(id, reqID, reqTitle, title, summary, body, s
 }
 
 func (s *Service) tasksForRequirement(reqID string) ([]model.Task, error) {
-	var reqTitle string
-	_ = s.DB.QueryRow(`SELECT title FROM requirements WHERE id=?`, reqID).Scan(&reqTitle)
-	rows, err := s.DB.Query(`SELECT id,requirement_id,title,summary,body_md,status,source,human_edited,edited_by,edited_at,suggested_repo_id,suggested_score,suggested_reason,created_at,updated_at FROM tasks WHERE requirement_id=? ORDER BY sort_order, rowid`, reqID)
+	m, err := s.tasksForRequirements([]string{reqID})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	if out := m[reqID]; out != nil {
+		return out, nil
+	}
+	return []model.Task{}, nil
+}
+
+// tasksForRequirements loads tasks and all derived signals for one or many
+// requirements with a constant number of SQL queries.
+func (s *Service) tasksForRequirements(reqIDs []string) (map[string][]model.Task, error) {
+	out := map[string][]model.Task{}
+	if len(reqIDs) == 0 {
+		return out, nil
+	}
+	args := make([]any, len(reqIDs))
+	for i, id := range reqIDs {
+		args[i] = id
+		out[id] = []model.Task{}
+	}
+	ph := sqlPlaceholders(len(reqIDs))
+	titles := map[string]string{}
+	if rows, err := s.DB.Query(`SELECT id,title FROM requirements WHERE id IN (`+ph+`)`, args...); err == nil {
+		for rows.Next() {
+			var id, title string
+			if rows.Scan(&id, &title) == nil {
+				titles[id] = title
+			}
+		}
+		rows.Close()
+	}
 	type rawTaskRow struct {
 		id, rid, title, summary, body, status, source, editedBy, editedAt, sugRepoID, sugReason, created, updated string
 		humanEdited                                                                                               int
 		sugScore                                                                                                  float64
 	}
+	rows, err := s.DB.Query(`SELECT id,requirement_id,title,summary,body_md,status,source,human_edited,edited_by,edited_at,suggested_repo_id,suggested_score,suggested_reason,created_at,updated_at FROM tasks WHERE requirement_id IN (`+ph+`) ORDER BY requirement_id, sort_order, rowid`, args...)
+	if err != nil {
+		return nil, err
+	}
 	var raws []rawTaskRow
+	taskIDs := []string{}
+	repoIDs := []string{}
+	seenRepo := map[string]bool{}
 	for rows.Next() {
 		var r rawTaskRow
 		if err := rows.Scan(&r.id, &r.rid, &r.title, &r.summary, &r.body, &r.status, &r.source, &r.humanEdited, &r.editedBy, &r.editedAt, &r.sugRepoID, &r.sugScore, &r.sugReason, &r.created, &r.updated); err != nil {
@@ -229,15 +312,54 @@ func (s *Service) tasksForRequirement(reqID string) ([]model.Task, error) {
 			return nil, err
 		}
 		raws = append(raws, r)
+		taskIDs = append(taskIDs, r.id)
+		if r.sugRepoID != "" && !seenRepo[r.sugRepoID] {
+			seenRepo[r.sugRepoID] = true
+			repoIDs = append(repoIDs, r.sugRepoID)
+		}
 	}
 	rows.Close()
-	out := []model.Task{}
-	for _, r := range raws {
-		t, err := s.taskDetailFromRow(r.id, r.rid, reqTitle, r.title, r.summary, r.body, r.status, r.source, r.humanEdited, r.editedBy, r.editedAt, r.sugRepoID, r.sugScore, r.sugReason, r.created, r.updated)
-		if err != nil {
-			return nil, err
+	signals := s.taskSignalsBatch(taskIDs)
+	repoNames := map[string]string{}
+	if len(repoIDs) > 0 {
+		rargs := make([]any, len(repoIDs))
+		for i, id := range repoIDs {
+			rargs[i] = id
 		}
-		out = append(out, t)
+		if rrows, rerr := s.DB.Query(`SELECT id,name FROM repositories WHERE id IN (`+sqlPlaceholders(len(repoIDs))+`)`, rargs...); rerr == nil {
+			for rrows.Next() {
+				var id, name string
+				if rrows.Scan(&id, &name) == nil {
+					repoNames[id] = name
+				}
+			}
+			rrows.Close()
+		}
+	}
+	for _, r := range raws {
+		sig := signals[r.id]
+		if sig.bindings == nil {
+			sig.bindings = []model.BindingDetail{}
+		}
+		status, stage := deriveStatusAndStage(r.status, sig)
+		t := model.Task{
+			ID: r.id, RequirementID: r.rid, RequirementTitle: titles[r.rid], Title: r.title, Summary: r.summary, BodyMD: r.body,
+			Status: status, RequirementStage: stage, Source: r.source, HumanEdited: i2b(r.humanEdited),
+			EditedBy: r.editedBy, EditedAt: r.editedAt, Bindings: sig.bindings, CreatedAt: r.created, UpdatedAt: r.updated,
+			Progress: model.TaskProgress{
+				DevStarted:  sig.activeRun || sig.anyPR || sig.allClosed,
+				PRSubmitted: sig.anyPR || sig.allClosed,
+				Done:        sig.allClosed,
+			},
+		}
+		if r.sugRepoID != "" {
+			repoName := repoNames[r.sugRepoID]
+			if repoName == "" {
+				repoName = r.sugRepoID
+			}
+			t.Suggestion = &model.TaskSuggestion{RepoID: r.sugRepoID, RepoName: repoName, Score: r.sugScore, Reason: r.sugReason}
+		}
+		out[r.rid] = append(out[r.rid], t)
 	}
 	return out, nil
 }
@@ -264,6 +386,51 @@ func (s *Service) requirementCounts(reqID string, tasks []model.Task) model.Requ
 	_ = s.DB.QueryRow(`SELECT count(DISTINCT p.id) FROM pull_requests p JOIN tasks t ON t.id=p.task_id WHERE t.requirement_id=?`, reqID).Scan(&c.PRs)
 	_ = s.DB.QueryRow(`SELECT count(*) FROM comments c WHERE c.author_type <> 'system' AND ((c.scope_type='requirement' AND c.scope_id=?) OR (c.scope_type='task' AND c.scope_id IN (SELECT id FROM tasks WHERE requirement_id=?)))`, reqID, reqID).Scan(&c.Comments)
 	return c
+}
+
+func (s *Service) requirementCountsBatch(reqIDs []string, tasksByReq map[string][]model.Task) map[string]model.RequirementCounts {
+	out := map[string]model.RequirementCounts{}
+	if len(reqIDs) == 0 {
+		return out
+	}
+	for _, id := range reqIDs {
+		out[id] = model.RequirementCounts{Tasks: len(tasksByReq[id])}
+	}
+	args := make([]any, len(reqIDs))
+	for i, id := range reqIDs {
+		args[i] = id
+	}
+	ph := sqlPlaceholders(len(reqIDs))
+	if rows, err := s.DB.Query(`SELECT t.requirement_id, count(DISTINCT p.id) FROM pull_requests p JOIN tasks t ON t.id=p.task_id WHERE t.requirement_id IN (`+ph+`) GROUP BY t.requirement_id`, args...); err == nil {
+		for rows.Next() {
+			var id string
+			var n int
+			if rows.Scan(&id, &n) == nil {
+				c := out[id]
+				c.PRs = n
+				out[id] = c
+			}
+		}
+		rows.Close()
+	}
+	commentArgs := append(append([]any{}, args...), args...)
+	if rows, err := s.DB.Query(`SELECT rid, count(*) FROM (
+		SELECT c.id, c.scope_id AS rid FROM comments c WHERE c.author_type<>'system' AND c.scope_type='requirement' AND c.scope_id IN (`+ph+`)
+		UNION ALL
+		SELECT c.id, t.requirement_id AS rid FROM comments c JOIN tasks t ON t.id=c.scope_id WHERE c.author_type<>'system' AND c.scope_type='task' AND t.requirement_id IN (`+ph+`)
+	) GROUP BY rid`, commentArgs...); err == nil {
+		for rows.Next() {
+			var id string
+			var n int
+			if rows.Scan(&id, &n) == nil {
+				c := out[id]
+				c.Comments = n
+				out[id] = c
+			}
+		}
+		rows.Close()
+	}
+	return out
 }
 
 func displayReqStatus(persisted string, tasks []model.Task) string {
@@ -327,10 +494,16 @@ func (s *Service) ListRequirements(q string, page, pageSize int) (RequirementLis
 		raws = append(raws, x)
 	}
 	out := RequirementListResult{Items: []model.RequirementListItem{}, Total: total, Page: page, PageSize: pageSize}
+	reqIDs := make([]string, 0, len(raws))
 	for _, x := range raws {
-		tasks, _ := s.tasksForRequirement(x.id)
+		reqIDs = append(reqIDs, x.id)
+	}
+	tasksByReq, _ := s.tasksForRequirements(reqIDs)
+	countsByReq := s.requirementCountsBatch(reqIDs, tasksByReq)
+	for _, x := range raws {
+		tasks := tasksByReq[x.id]
 		progress := s.requirementProgress(tasks)
-		counts := s.requirementCounts(x.id, tasks)
+		counts := countsByReq[x.id]
 		out.Items = append(out.Items, model.RequirementListItem{
 			ID: x.id, Title: x.title, Excerpt: truncateRunes(strings.ReplaceAll(x.body, "\n", " "), 96),
 			Status: x.status, DisplayStatus: displayReqStatus(x.status, tasks),
@@ -1039,20 +1212,27 @@ func (s *Service) ListTasksCompact() ([]model.TaskCompact, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var all []model.TaskCompact
+	type compactRow struct {
+		t      model.TaskCompact
+		stored string
+	}
+	var all []compactRow
+	taskIDs := []string{}
 	for rows.Next() {
-		var t model.TaskCompact
-		var stored string
-		if err := rows.Scan(&t.ID, &t.Title, &t.RequirementID, &t.RequirementTitle, &stored); err == nil {
-			all = append(all, t)
+		var r compactRow
+		if err := rows.Scan(&r.t.ID, &r.t.Title, &r.t.RequirementID, &r.t.RequirementTitle, &r.stored); err == nil {
+			all = append(all, r)
+			taskIDs = append(taskIDs, r.t.ID)
 		}
 	}
 	rows.Close()
-	out := []model.TaskCompact{}
-	for _, t := range all {
-		cur, _ := s.GetTask(t.ID)
-		t.Status = cur.Status
-		out = append(out, t)
+	signals := s.taskSignalsBatch(taskIDs)
+	out := make([]model.TaskCompact, 0, len(all))
+	for _, r := range all {
+		sig := signals[r.t.ID]
+		status, _ := deriveStatusAndStage(r.stored, sig)
+		r.t.Status = status
+		out = append(out, r.t)
 	}
 	return out, nil
 }
@@ -1263,6 +1443,14 @@ type CommentQuery struct {
 	RequirementID string
 	ScopeType     string
 	ScopeID       string
+	Limit         int
+	BeforeID      string
+}
+
+type CommentPage struct {
+	Items      []model.Comment `json:"items"`
+	NextCursor string          `json:"next_cursor,omitempty"`
+	HasMore    bool            `json:"has_more"`
 }
 
 type CommentCreateResult struct {
@@ -1285,26 +1473,56 @@ func commentExcerpt(payload map[string]any) string {
 }
 
 func (s *Service) ListComments(q CommentQuery) ([]model.Comment, error) {
-	var rows *sql.Rows
-	var err error
-	if q.RequirementID != "" {
-		rows, err = s.DB.Query(`SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments
-			WHERE (scope_type='requirement' AND scope_id=?) OR (scope_type='task' AND scope_id IN (SELECT id FROM tasks WHERE requirement_id=?))
-			ORDER BY rowid ASC`, q.RequirementID, q.RequirementID)
-	} else {
-		rows, err = s.DB.Query(`SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments
-			WHERE scope_type=? AND scope_id=? ORDER BY rowid ASC`, q.ScopeType, q.ScopeID)
-	}
+	page, err := s.ListCommentsPage(q)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return page.Items, nil
+}
+
+func (s *Service) ListCommentsPage(q CommentQuery) (CommentPage, error) {
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	var rows *sql.Rows
+	var err error
+	if q.RequirementID != "" {
+		query := `SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments
+			WHERE ((scope_type='requirement' AND scope_id=?) OR (scope_type='task' AND scope_id IN (SELECT id FROM tasks WHERE requirement_id=?)))`
+		args := []any{q.RequirementID, q.RequirementID}
+		if q.BeforeID != "" {
+			query += ` AND rowid < COALESCE((SELECT rowid FROM comments WHERE id=?), 9223372036854775807)`
+			args = append(args, q.BeforeID)
+		}
+		query += ` ORDER BY rowid DESC LIMIT ?`
+		args = append(args, limit+1)
+		rows, err = s.DB.Query(query, args...)
+	} else {
+		query := `SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments
+			WHERE scope_type=? AND scope_id=?`
+		args := []any{q.ScopeType, q.ScopeID}
+		if q.BeforeID != "" {
+			query += ` AND rowid < COALESCE((SELECT rowid FROM comments WHERE id=?), 9223372036854775807)`
+			args = append(args, q.BeforeID)
+		}
+		query += ` ORDER BY rowid DESC LIMIT ?`
+		args = append(args, limit+1)
+		rows, err = s.DB.Query(query, args...)
+	}
+	if err != nil {
+		return CommentPage{}, err
+	}
 	comments := []model.Comment{}
 	for rows.Next() {
 		var c model.Comment
 		var authorType, authorKey, authorName, authorBot, state, runID, replyToID, payload, created string
 		if err := rows.Scan(&c.ID, &c.ScopeType, &c.ScopeID, &authorType, &authorKey, &authorName, &authorBot, &state, &runID, &replyToID, &payload, &created); err != nil {
-			return nil, err
+			rows.Close()
+			return CommentPage{}, err
 		}
 		c.Author = model.CommentAuthor{Type: authorType, Key: authorKey, Name: authorName, Bot: authorBot, IsBot: authorType == "assistant"}
 		if authorType == "human" && c.Author.Username == "" {
@@ -1321,6 +1539,18 @@ func (s *Service) ListComments(q CommentQuery) ([]model.Comment, error) {
 		comments = append(comments, c)
 	}
 	rows.Close()
+	hasMore := len(comments) > limit
+	if hasMore {
+		comments = comments[:limit]
+	}
+	// reverse DESC -> chronological ASC
+	for i, j := 0, len(comments)-1; i < j; i, j = i+1, j-1 {
+		comments[i], comments[j] = comments[j], comments[i]
+	}
+	nextCursor := ""
+	if hasMore && len(comments) > 0 {
+		nextCursor = comments[0].ID
+	}
 	byID := map[string]model.Comment{}
 	repliesByTarget := map[string][]model.ReplyRef{}
 	for _, c := range comments {
@@ -1329,11 +1559,42 @@ func (s *Service) ListComments(q CommentQuery) ([]model.Comment, error) {
 			repliesByTarget[c.ReplyToID] = append(repliesByTarget[c.ReplyToID], model.ReplyRef{ID: c.ID, AuthorName: c.Author.Name, AuthorType: c.Author.Type})
 		}
 	}
-	// enrich replies, decomposition payload, run summaries
+	taskIDSet := map[string]bool{}
+	runIDSet := map[string]bool{}
+	for _, c := range comments {
+		if c.RunID != "" {
+			runIDSet[c.RunID] = true
+		}
+		if t, _ := c.Payload["type"].(string); t == "decomposition" {
+			if raw, ok := c.Payload["tasks"].([]any); ok {
+				for _, item := range raw {
+					if m, ok := item.(map[string]any); ok {
+						id, _ := m["task_id"].(string)
+						if id == "" {
+							id, _ = m["id"].(string)
+						}
+						if id != "" {
+							taskIDSet[id] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	taskIDs := make([]string, 0, len(taskIDSet))
+	for id := range taskIDSet {
+		taskIDs = append(taskIDs, id)
+	}
+	runIDs := make([]string, 0, len(runIDSet))
+	for id := range runIDSet {
+		runIDs = append(runIDs, id)
+	}
+	taskBasics := s.taskBasicsBatch(taskIDs)
 	var qinfo map[string]queueInfo
 	if hasQueuedRun(comments) {
 		qinfo = s.queueSnapshot()
 	}
+	runSummaries := s.runSummariesBatch(runIDs, qinfo)
 	for i := range comments {
 		c := &comments[i]
 		if c.ReplyToID != "" {
@@ -1344,26 +1605,51 @@ func (s *Service) ListComments(q CommentQuery) ([]model.Comment, error) {
 			}
 		}
 		c.Replies = repliesByTarget[c.ID]
-		s.enrichCommentPayload(c)
-		if c.RunID != "" {
-			c.RunSummary = s.runSummaryForComment(c.RunID, qinfo)
+		if t, _ := c.Payload["type"].(string); t == "decomposition" {
+			s.applyCommentTaskBasics(c, taskBasics)
 		}
-		if c.RunSummary != nil {
-			if t, ok := c.Payload["type"].(string); ok && t == "stream" {
-				if qs, ok := c.Payload["queue"].(map[string]any); ok {
-					_ = qs
-				}
-			}
+		if c.RunID != "" {
+			c.RunSummary = runSummaries[c.RunID]
 		}
 	}
-	return comments, nil
+	if comments == nil {
+		comments = []model.Comment{}
+	}
+	return CommentPage{Items: comments, NextCursor: nextCursor, HasMore: hasMore}, nil
 }
 
-func (s *Service) enrichCommentPayload(c *model.Comment) {
-	t, _ := c.Payload["type"].(string)
-	if t != "decomposition" {
-		return
+type commentTaskBasic struct {
+	title, summary, source string
+	humanEdited            bool
+}
+
+func (s *Service) taskBasicsBatch(ids []string) map[string]commentTaskBasic {
+	out := map[string]commentTaskBasic{}
+	if len(ids) == 0 {
+		return out
 	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := s.DB.Query(`SELECT id,title,summary,source,human_edited FROM tasks WHERE id IN (`+sqlPlaceholders(len(ids))+`)`, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var b commentTaskBasic
+		var edited int
+		if rows.Scan(&id, &b.title, &b.summary, &b.source, &edited) == nil {
+			b.humanEdited = edited != 0
+			out[id] = b
+		}
+	}
+	return out
+}
+
+func (s *Service) applyCommentTaskBasics(c *model.Comment, basics map[string]commentTaskBasic) {
 	raw, ok := c.Payload["tasks"].([]any)
 	if !ok {
 		return
@@ -1381,21 +1667,43 @@ func (s *Service) enrichCommentPayload(c *model.Comment) {
 		if id == "" {
 			continue
 		}
-		var title, summary, source string
-		var humanEdited int
-		err := s.DB.QueryRow(`SELECT title,summary,source,human_edited FROM tasks WHERE id=?`, id).Scan(&title, &summary, &source, &humanEdited)
-		if err != nil {
-			continue // task deleted
+		b, ok := basics[id]
+		if !ok {
+			continue
 		}
 		m["task_id"] = id
 		m["id"] = id
-		m["title"] = title
-		m["summary"] = summary
-		m["source"] = source
-		m["human_edited"] = i2b(humanEdited)
+		m["title"] = b.title
+		m["summary"] = b.summary
+		m["source"] = b.source
+		m["human_edited"] = b.humanEdited
 		live = append(live, m)
 	}
 	c.Payload["tasks"] = live
+}
+
+func (s *Service) enrichCommentPayload(c *model.Comment) {
+	t, _ := c.Payload["type"].(string)
+	if t != "decomposition" {
+		return
+	}
+	raw, ok := c.Payload["tasks"].([]any)
+	if !ok {
+		return
+	}
+	ids := []string{}
+	for _, item := range raw {
+		if m, ok := item.(map[string]any); ok {
+			id, _ := m["task_id"].(string)
+			if id == "" {
+				id, _ = m["id"].(string)
+			}
+			if id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	s.applyCommentTaskBasics(c, s.taskBasicsBatch(ids))
 }
 
 func (s *Service) getCommentByRun(runID string) *model.Comment {

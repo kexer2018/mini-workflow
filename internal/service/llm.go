@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"mini-workflow/internal/model"
 )
@@ -190,10 +192,38 @@ func (l *llmClient) complete(system, user string) (string, error) {
 	return l.completeCtx(context.Background(), system, user)
 }
 
-func (l *llmClient) completeCtx(ctx context.Context, system, user string) (string, error) {
+func (l *llmClient) completeWithImages(ctx context.Context, system, user string, images []llmImage) (string, error) {
 	var endpoint string
 	var body map[string]any
 	headers := map[string]string{"Content-Type": "application/json"}
+	userContent := any(user)
+	if len(images) > 0 {
+		parts := []map[string]any{}
+		if strings.TrimSpace(user) != "" {
+			if l.kind == "anthropic" {
+				parts = append(parts, map[string]any{"type": "text", "text": user})
+			} else {
+				parts = append(parts, map[string]any{"type": "text", "text": user})
+			}
+		}
+		for _, img := range images {
+			encoded := base64.StdEncoding.EncodeToString(img.Data)
+			if l.kind == "anthropic" {
+				parts = append(parts, map[string]any{
+					"type": "image",
+					"source": map[string]any{
+						"type": "base64", "media_type": img.MimeType, "data": encoded,
+					},
+				})
+			} else {
+				parts = append(parts, map[string]any{
+					"type":      "image_url",
+					"image_url": map[string]any{"url": "data:" + img.MimeType + ";base64," + encoded},
+				})
+			}
+		}
+		userContent = parts
+	}
 	if l.kind == "anthropic" {
 		endpoint = l.baseURL + "/messages"
 		headers["x-api-key"] = l.apiKey
@@ -202,7 +232,7 @@ func (l *llmClient) completeCtx(ctx context.Context, system, user string) (strin
 			"model":      l.model,
 			"max_tokens": 4096,
 			"system":     system,
-			"messages":   []map[string]any{{"role": "user", "content": user}},
+			"messages":   []map[string]any{{"role": "user", "content": userContent}},
 		}
 	} else {
 		endpoint = l.baseURL + "/chat/completions"
@@ -211,7 +241,7 @@ func (l *llmClient) completeCtx(ctx context.Context, system, user string) (strin
 			"model": l.model,
 			"messages": []map[string]any{
 				{"role": "system", "content": system},
-				{"role": "user", "content": user},
+				{"role": "user", "content": userContent},
 			},
 		}
 	}
@@ -270,6 +300,10 @@ func (l *llmClient) completeCtx(ctx context.Context, system, user string) (strin
 	return out.Choices[0].Message.Content, nil
 }
 
+func (l *llmClient) completeCtx(ctx context.Context, system, user string) (string, error) {
+	return l.completeWithImages(ctx, system, user, nil)
+}
+
 // extractJSON pulls the first JSON object/array out of an LLM reply, tolerating
 // markdown code fences and surrounding prose.
 func extractJSON(text string) string {
@@ -318,6 +352,37 @@ func extractJSON(text string) string {
 	return t[start:]
 }
 
+const (
+	systemPromptBudgetTokens  = 8000
+	decomposeUserBudgetTokens = 9000
+)
+
+func approxPromptTokens(s string) int {
+	// Conservative: CJK ~2 runes/token, ASCII ~4 chars/token. Using runes/2
+	// avoids blowing context budgets for mixed Chinese prompts.
+	return utf8.RuneCountInString(s)/2 + 1
+}
+
+func truncateToPromptBudget(s string, budget int) string {
+	if budget <= 0 {
+		return ""
+	}
+	if approxPromptTokens(s) <= budget {
+		return s
+	}
+	runes := []rune(s)
+	// Keep at most roughly budget*2 runes; trim a little for the marker.
+	maxRunes := budget * 2
+	if maxRunes > len(runes) {
+		maxRunes = len(runes)
+	}
+	marker := "\n...(已按 token 预算截断)"
+	if maxRunes <= 0 {
+		return marker
+	}
+	return string(runes[:maxRunes]) + marker
+}
+
 func (s *Service) assistantSystemPrompt(asst model.Assistant, appliesTo string) string {
 	parts := []string{}
 	if strings.TrimSpace(asst.Prompt) != "" {
@@ -328,5 +393,23 @@ func (s *Service) assistantSystemPrompt(asst model.Assistant, appliesTo string) 
 			parts = append(parts, "## Skill: "+sk.Name+"\n"+strings.TrimSpace(sk.ContentMD))
 		}
 	}
-	return strings.Join(parts, "\n\n")
+	if len(parts) == 0 {
+		return ""
+	}
+	out := ""
+	for i, part := range parts {
+		remaining := systemPromptBudgetTokens - approxPromptTokens(out)
+		if remaining <= 0 {
+			break
+		}
+		if i > 0 {
+			part = "\n\n" + part
+		}
+		if approxPromptTokens(part) > remaining {
+			out += truncateToPromptBudget(part, remaining)
+			break
+		}
+		out += part
+	}
+	return out
 }

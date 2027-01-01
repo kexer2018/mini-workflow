@@ -33,7 +33,7 @@ import {
 type RequirementsResponse = { items: RequirementListItem[]; total: number; page: number; page_size: number };
 const REQUIREMENTS_PAGE_SIZE = 10;
 type DetailResponse = RequirementDetail;
-type CommentsResponse = { items: Comment[] };
+type CommentsResponse = { items: Comment[]; has_more?: boolean; next_cursor?: string };
 type AssistantsResponse = { items: Assistant[] };
 type ReposResponse = { items: Repository[] };
 
@@ -627,6 +627,10 @@ export function RequirementDetailPage() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [reqBusy, setReqBusy] = useState(false);
   const [reqError, setReqError] = useState('');
+  const [olderComments, setOlderComments] = useState<Comment[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const [commentsHasMore, setCommentsHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['requirement', id],
@@ -640,6 +644,25 @@ export function RequirementDetailPage() {
   });
   // Safety net: if SSE drops the final comment.updated event, keep polling while
   // any placeholder comment is still queued/running so progress can never stick.
+  useEffect(() => {
+    setOlderComments([]);
+    setOlderCursor(commentsData?.next_cursor || null);
+    setCommentsHasMore(!!commentsData?.has_more);
+  }, [id, commentsData?.next_cursor, commentsData?.has_more]);
+  const loadOlderComments = async () => {
+    if (!olderCursor || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const res = await api<CommentsResponse>(`/api/comments?requirement_id=${encodeURIComponent(id)}&before=${encodeURIComponent(olderCursor)}`);
+      setOlderComments((prev) => [...res.items, ...prev]);
+      setOlderCursor(res.next_cursor || null);
+      setCommentsHasMore(!!res.has_more);
+    } catch (err) {
+      toast.error(errorText(err));
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
   const hasActiveStream = (commentsData?.items || []).some((c) => {
     const p = c.payload || {};
     const st = c.state || p.state || '';
@@ -704,9 +727,9 @@ export function RequirementDetailPage() {
   const requirementRepos = data.repos || [];
   // 任务绑定仓库限定为需求创建时绑定的仓库;旧需求无绑定记录时回退为全部仓库。
   const taskRepoChoices = requirementRepos.length ? requirementRepos : repos;
-  const comments = commentsData?.items || [];
-  const commentCount = comments.filter((c) => c.author.type !== 'system').length;
-  const activityCount = comments.length - commentCount;
+  const comments = [...olderComments, ...(commentsData?.items || [])];
+  const commentCount = requirement.counts.comments;
+  const activityCount = comments.filter((c) => c.author.type === 'system').length;
   const activeRuns = [...(runsData?.running || []), ...(runsData?.queued || [])].filter((r) => r.requirement_id === id);
   const [statusLabel, statusColor] = REQ_STATUS_LABEL[requirement.display_status] || [requirement.display_status, 'slate'];
   const submitted = progress.submitted_pr;
@@ -1157,6 +1180,11 @@ export function RequirementDetailPage() {
             </div>
             <div className="divider" />
             <div className="timeline comment-list">
+              {commentsHasMore && (
+                <button type="button" className="btn ghost sm" onClick={loadOlderComments} disabled={loadingOlder}>
+                  {loadingOlder ? '加载中...' : '加载更早评论'}
+                </button>
+              )}
               {comments.length === 0 ? <div className="empty">还没有评论,点击上方快捷指令试试。</div> : comments.map((c) => <CommentItem key={c.id} c={c} />)}
             </div>
             <div className="composer-wrap">

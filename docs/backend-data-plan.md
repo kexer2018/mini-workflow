@@ -482,9 +482,9 @@ POST /api/comments
   -- 解析 @ 指令：触发 run 时返回占位评论；重复指令命中唯一索引返回已有 run（200）
   -- 评审/运维快捷按钮 = pull_request scope 评论文本
 
-GET /api/comments?requirement_id={id}&cursor=&limit=
-GET /api/comments?scope_type=&scope_id=&cursor=&limit=
-  -> {items:[Comment], next_cursor, total}
+GET /api/comments?requirement_id={id}&before={oldest_comment_id}&limit=200  -> {items, next_cursor, has_more}
+GET /api/comments?scope_type=&scope_id=&before=&limit=
+  -> {items:[Comment], next_cursor, has_more}
   Comment: {
     id, scope_type, scope_id, reply_to_id,
     author:{id?,name,type:"human|bot|system",bot_username?,assistant_kind?},

@@ -39,6 +39,7 @@ func protectedHits(files []model.DiffFile, patterns []string) []string {
 
 type decomposeDraft struct {
 	Title              string        `json:"title"`
+	Goal               string        `json:"goal,omitempty"`
 	Summary            string        `json:"summary"`
 	BodyMD             string        `json:"body_md,omitempty"`
 	RepoID             string        `json:"repo_id"`
@@ -239,22 +240,49 @@ func DecomposeDrafts(title, body string, repos []model.Repository, filesByRepo m
 	}
 	out := make([]decomposeDraft, 0, len(matched))
 	for _, m := range matched {
-		if len(out) >= 12 {
+		if len(out) >= dshMaxTasks {
 			break
 		}
 		titlePrefix, summary := "后端接口与数据模型:", "在 "+m.Repo.Name+" 中补充「"+title+"」相关的接口、数据模型与参数校验"
+		verify := "人工验证接口行为与回归测试"
 		switch m.Role {
 		case "web":
 			titlePrefix, summary = "前端页面与交互:", "在 "+m.Repo.Name+" 中补充「"+title+"」相关的页面交互与后端接口调用"
+			verify = "人工验证页面交互并运行前端构建"
 		case "infra":
 			titlePrefix, summary = "测试与 CI 检查:", "在 "+m.Repo.Name+" 中为「"+title+"」补充自动化测试与 CI 检查"
+			verify = "运行新增测试/CI 检查"
+		}
+		evidence := make([]string, 0, len(m.Files))
+		seenEvidence := map[string]bool{}
+		for _, p := range m.Files {
+			if !seenEvidence[p] {
+				seenEvidence[p] = true
+				evidence = append(evidence, p)
+			}
+		}
+		splitReason := ""
+		if len(matched) > 1 {
+			splitReason = "按关联仓库形成独立可交付变更"
 		}
 		out = append(out, decomposeDraft{
-			Title:   titlePrefix + t,
-			Summary: summary + matchedFileHint(m) + "。",
-			RepoID:  m.Repo.ID,
-			Score:   m.Score,
-			Reason:  m.Reason,
+			Title:    titlePrefix + t,
+			Goal:     summary + matchedFileHint(m) + "。",
+			Summary:  summary + matchedFileHint(m) + "。",
+			RepoID:   m.Repo.ID,
+			Score:    m.Score,
+			Reason:   m.Reason,
+			ScopeIn:  []string{summary},
+			ScopeOut: []string{"不涉及未绑定仓库与无关模块"},
+			Evidence: evidence,
+			AcceptanceCriteria: []decomposeAC{{
+				ID: "AC1", Text: "完成「" + title + "」在 " + m.Repo.Name + " 中的变更并交付可验证结果", Verify: verify,
+			}},
+			Verification:   []string{verify},
+			EstimatedFiles: 1,
+			EstimatedLines: 60,
+			SplitReason:    splitReason,
+			Risk:           "未配置 LLM，本任务由确定性关键词匹配生成，实施前需人工确认范围。",
 		})
 	}
 	return out

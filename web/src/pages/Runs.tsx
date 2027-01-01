@@ -41,6 +41,18 @@ function runStatusBadge(status: string) {
   return <Badge color="amber">排队中</Badge>;
 }
 
+function niceHourCeiling(max: number): number {
+  if (max <= 6) return 6;
+  const target = max * 1.15;
+  const magnitude = 10 ** Math.floor(Math.log10(target));
+  const steps = [1, 1.2, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 10];
+  for (const step of steps) {
+    const candidate = Math.ceil(step * magnitude);
+    if (candidate >= target) return candidate;
+  }
+  return Math.ceil(10 * magnitude);
+}
+
 function durationBetween(start?: string, end?: string, nowMs?: number): string {
   if (!start) return '-';
   const s = new Date(start).getTime();
@@ -135,7 +147,9 @@ export function RunsPage() {
 
   const hourly = stats?.hourly_completed?.length ? stats.hourly_completed : [0, 0, 0, 0, 0, 0, 0];
   const hourlyLabels = stats?.hourly_labels?.length ? stats.hourly_labels : ['', '', '', '', '', '', ''];
-  const maxHour = Math.max(1, ...hourly);
+  const maxHour = Math.max(0, ...hourly);
+  const chartMax = niceHourCeiling(maxHour);
+  const chartTicks = [chartMax, chartMax / 2, 0];
   const completed24h = stats?.completed_24h ?? 0;
   const failed24h = stats?.failed_24h ?? 0;
   const avgWait = stats?.avg_queue_wait_seconds ?? 0;
@@ -195,24 +209,32 @@ export function RunsPage() {
 
         <div className="ops-card">
           <div className="ops-title"><span>运行趋势 · 近 7 小时</span><span className="mono">runs / h · 单位:次</span></div>
-          <div
-            className="spark-bars"
-            role="img"
-            aria-label={`近 7 小时完成次数:${hourly.map((v, i) => `${hourlyLabels[i] || i} 时 ${v} 次`).join('，')}`}
-          >
-            {hourly.map((v, i) => {
-              const h = v > 0 ? Math.max(16, Math.round((v / maxHour) * 78)) : 10;
-              const cls = v === 0 ? 'dim' : v === maxHour ? 'hot' : '';
-              return (
-                <span className="spark-col" key={i} title={`${hourlyLabels[i] || ''} · ${v} 次`}>
-                  <em className={v === 0 ? 'dim' : ''}>{v}</em>
-                  <span className={`spark-bar ${cls}`} style={{ height: `${h}%` }} />
-                </span>
-              );
-            })}
-          </div>
-          <div className="spark-labels">
-            {hourlyLabels.map((l, i) => <span key={i}>{l}</span>)}
+          <div className="spark-plot">
+            <div className="spark-axis" aria-hidden="true">
+              {chartTicks.map((tick) => <span key={tick}>{Number.isInteger(tick) ? tick : tick.toFixed(1)}</span>)}
+            </div>
+            <div className="spark-main">
+              <div className="spark-guides" aria-hidden="true"><span /><span /><span /></div>
+              <div
+                className="spark-bars"
+                role="img"
+                aria-label={`近 7 小时完成次数(刻度 0-${chartMax}):${hourly.map((v, i) => `${hourlyLabels[i] || i} 时 ${v} 次`).join('，')}`}
+              >
+                {hourly.map((v, i) => {
+                  const barHeight = v > 0 ? Math.max(4, Math.round((v / chartMax) * 64)) : 3;
+                  const cls = v === 0 ? 'dim' : v === maxHour ? 'hot' : '';
+                  return (
+                    <span className="spark-col" key={i} title={`${hourlyLabels[i] || ''} · ${v} 次`}>
+                      <em className={v === 0 ? 'dim' : ''}>{v}</em>
+                      <span className={`spark-bar ${cls}`} style={{ height: `${barHeight}px` }} />
+                    </span>
+                  );
+                })}
+              </div>
+              <div className="spark-labels">
+                {hourlyLabels.map((l, i) => <span key={i}>{l}</span>)}
+              </div>
+            </div>
           </div>
         </div>
       </div>

@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +49,10 @@ func giteaFlags(code int) bool {
 }
 
 func (c *giteaClient) do(method, apiPath string, q url.Values, body any) ([]byte, int, error) {
+	return c.doCtx(context.Background(), method, apiPath, q, body)
+}
+
+func (c *giteaClient) doCtx(ctx context.Context, method, apiPath string, q url.Values, body any) ([]byte, int, error) {
 	u := c.baseURL + "/api/v1" + apiPath
 	if len(q) > 0 {
 		u += "?" + q.Encode()
@@ -59,7 +65,7 @@ func (c *giteaClient) do(method, apiPath string, q url.Values, body any) ([]byte
 		}
 		rdr = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequest(method, u, rdr)
+	req, err := http.NewRequestWithContext(ctx, method, u, rdr)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -247,95 +253,64 @@ func (c *giteaClient) listBranches(owner, repo string) ([]giteaBranch, error) {
 }
 
 func (c *giteaClient) getBranch(owner, repo, branch string) (giteaBranch, error) {
+	return c.getBranchCtx(context.Background(), owner, repo, branch)
+}
+
+func (c *giteaClient) getBranchCtx(ctx context.Context, owner, repo, branch string) (giteaBranch, error) {
 	var b giteaBranch
-	err := c.getJSON("/repos/"+giteaPath(owner, repo)+"/branches/"+url.PathEscape(branch), nil, &b)
-	return b, err
-}
-
-type giteaTreeEntry struct {
-	Path string `json:"path"`
-	Mode string `json:"mode"`
-	Type string `json:"type"`
-	Size int64  `json:"size"`
-	SHA  string `json:"sha"`
-}
-
-type giteaTreeResponse struct {
-	SHA        string           `json:"sha"`
-	Tree       []giteaTreeEntry `json:"tree"`
-	Truncated  bool             `json:"truncated"`
-	TotalCount int              `json:"total_count"`
-}
-
-func (c *giteaClient) listTree(owner, repo, sha string) ([]giteaTreeEntry, error) {
-	var all []giteaTreeEntry
-	seen := map[string]bool{}
-	for page := 1; page <= 20; page++ {
-		var res giteaTreeResponse
-		q := url.Values{"recursive": {"true"}, "page": {strconv.Itoa(page)}, "per_page": {"1000"}}
-		if err := c.getJSON("/repos/"+giteaPath(owner, repo)+"/git/trees/"+url.PathEscape(sha), q, &res); err != nil {
-			return nil, err
-		}
-		added := 0
-		for _, e := range res.Tree {
-			if e.Type != "blob" {
-				continue
-			}
-			if !seen[e.Path] {
-				seen[e.Path] = true
-				all = append(all, e)
-				added++
-			}
-		}
-		if len(res.Tree) == 0 || added == 0 || (!res.Truncated && (res.TotalCount == 0 || len(all) >= res.TotalCount)) {
-			break
-		}
-		if res.TotalCount > 0 && len(all) >= res.TotalCount {
-			break
-		}
-	}
-	return all, nil
-}
-
-func (c *giteaClient) getRawFile(owner, repo, ref, filePath string) ([]byte, error) {
-	q := url.Values{}
-	if ref != "" {
-		q.Set("ref", ref)
-	}
-	data, _, err := c.do(http.MethodGet, "/repos/"+giteaPath(owner, repo)+"/raw/"+escapeRepoFilePath(filePath), q, nil)
-	return data, err
-}
-
-// downloadArchive fetches a tar.gz snapshot of one repository branch without
-// putting any credentials into a git remote or workspace.
-func (c *giteaClient) downloadArchive(owner, repo, ref string, maxBytes int64) ([]byte, error) {
-	u := c.baseURL + "/api/v1/repos/" + giteaPath(owner, repo) + "/archive/" + url.PathEscape(ref) + ".tar.gz"
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+	data, _, err := c.doCtx(ctx, http.MethodGet, "/repos/"+giteaPath(owner, repo)+"/branches/"+url.PathEscape(branch), nil, nil)
 	if err != nil {
-		return nil, err
+		return b, err
+	}
+	if err := json.Unmarshal(data, &b); err != nil {
+		return b, err
+	}
+	return b, nil
+}
+
+// downloadArchiveFile streams a tar.gz snapshot of one repository branch to
+// disk without putting credentials into a git remote or workspace.
+func (c *giteaClient) downloadArchiveFile(ctx context.Context, owner, repo, ref, dest string, maxBytes int64) error {
+	u := c.baseURL + "/api/v1/repos/" + giteaPath(owner, repo) + "/archive/" + url.PathEscape(ref) + ".tar.gz"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "token "+c.token)
 	} else if c.user != "" {
 		req.SetBasicAuth(c.user, c.password)
 	}
-	resp, err := c.hc.Do(req)
+	archiveClient := *c.hc
+	archiveClient.Timeout = 2 * time.Minute
+	resp, err := archiveClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("gitea archive request failed: %w", err)
+		return fmt.Errorf("gitea archive request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, &giteaError{Status: resp.StatusCode, Body: strings.TrimSpace(string(msg))}
+		return &giteaError{Status: resp.StatusCode, Body: strings.TrimSpace(string(msg))}
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("仓库归档超过大小上限(%d MB)", maxBytes>>20)
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, maxBytes+1))
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(dest)
+		return copyErr
 	}
-	return data, nil
+	if closeErr != nil {
+		_ = os.Remove(dest)
+		return closeErr
+	}
+	if n > maxBytes {
+		_ = os.Remove(dest)
+		return fmt.Errorf("仓库归档超过大小上限(%d MB)", maxBytes>>20)
+	}
+	return nil
 }
 
 type giteaContent struct {

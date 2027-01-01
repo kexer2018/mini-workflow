@@ -13,8 +13,10 @@ import (
 )
 
 const (
-	dshMaxEventBytes = 16 << 20
+	dshMaxEventBytes = 2 << 20
 	dshMaxStderr     = 64 << 10
+	dshMaxKeptTools  = 64
+	dshEnvWhitelist  = "PATH,HOME,TMPDIR,TEMP,TMP,LANG,LC_ALL,LC_CTYPE,TERM,NO_COLOR,SSL_CERT_FILE,SSL_CERT_DIR,GO_WANT_DSH_HELPER,DSH_HELPER_MODE"
 )
 
 type dshRunRequest struct {
@@ -31,11 +33,12 @@ type dshRunRequest struct {
 }
 
 type dshRunResult struct {
-	SessionID   string
-	FinalText   string
-	FinalReason string
-	ToolCalls   []string
-	Duration    time.Duration
+	SessionID     string
+	FinalText     string
+	FinalReason   string
+	ToolCalls     []string
+	ToolCallCount int
+	Duration      time.Duration
 }
 
 type dshStreamEvent struct {
@@ -68,17 +71,26 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 func (b *limitedBuffer) String() string { return b.buf.String() }
 
 func withEnv(overrides map[string]string) []string {
+	allowed := map[string]bool{}
+	for _, k := range strings.Split(dshEnvWhitelist, ",") {
+		allowed[strings.ToLower(strings.TrimSpace(k))] = true
+	}
 	keys := map[string]bool{}
 	for k := range overrides {
 		keys[strings.ToLower(k)] = true
 	}
-	env := make([]string, 0, len(os.Environ())+len(overrides))
+	env := make([]string, 0, len(overrides)+16)
 	for _, kv := range os.Environ() {
 		key := kv
 		if i := strings.IndexByte(kv, '='); i >= 0 {
 			key = kv[:i]
 		}
-		if keys[strings.ToLower(key)] {
+		lk := strings.ToLower(key)
+		if keys[lk] || !allowed[lk] {
+			continue
+		}
+		// Never pass proxy credentials or service secrets to the agent process.
+		if strings.Contains(strings.ToLower(key), "TOKEN") || strings.Contains(strings.ToLower(key), "SECRET") || strings.Contains(strings.ToLower(key), "KEY") {
 			continue
 		}
 		env = append(env, kv)
@@ -148,7 +160,10 @@ func runDSH(ctx context.Context, req dshRunRequest) (dshRunResult, error) {
 			}
 		case "tool_call":
 			if ev.Tool != "" {
-				res.ToolCalls = append(res.ToolCalls, ev.Tool)
+				res.ToolCallCount++
+				if len(res.ToolCalls) < dshMaxKeptTools {
+					res.ToolCalls = append(res.ToolCalls, ev.Tool)
+				}
 			}
 		case "error":
 			streamErr = ev.Message

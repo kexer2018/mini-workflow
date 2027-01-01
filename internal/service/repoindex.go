@@ -2,10 +2,17 @@ package service
 
 import (
 	"bytes"
+	"container/heap"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,7 +25,7 @@ import (
 const repoSnapshotTTL = 10 * time.Minute
 
 // RepoSnapshotFile is one indexed chunk of a repository snapshot, built from
-// the real file tree and file contents read through the Gitea API.
+// the real file tree and file contents read through the shared commit cache.
 type RepoSnapshotFile struct {
 	Path    string   `json:"path"`
 	Kind    string   `json:"kind"` // readme | doc | manifest | source | test | ci
@@ -117,54 +124,95 @@ func repoFileKind(p string) string {
 	return "source"
 }
 
-func selectIndexCandidates(entries []giteaTreeEntry) []giteaTreeEntry {
-	type cand struct {
-		e   giteaTreeEntry
-		pri int
+type indexCandidate struct {
+	path  string
+	size  int64
+	pri   int
+	depth int
+}
+
+func indexCandidateBetter(a, b indexCandidate) bool {
+	if a.pri != b.pri {
+		return a.pri < b.pri
 	}
-	var cands []cand
-	for _, e := range entries {
-		if e.Type != "blob" {
-			continue
-		}
-		if e.Size > 512<<10 {
-			continue
-		}
-		if !isIndexablePath(e.Path) {
-			continue
-		}
-		pri := indexFilePriority(e.Path)
-		if pri > 5 {
-			continue
-		}
-		cands = append(cands, cand{e: e, pri: pri})
+	if a.depth != b.depth {
+		return a.depth < b.depth
 	}
-	// stable sort by priority then path depth/name
-	for i := 1; i < len(cands); i++ {
-		for j := i; j > 0; j-- {
-			a, b := cands[j-1], cands[j]
-			swap := a.pri > b.pri
-			if a.pri == b.pri {
-				if strings.Count(a.e.Path, "/") != strings.Count(b.e.Path, "/") {
-					swap = strings.Count(a.e.Path, "/") > strings.Count(b.e.Path, "/")
-				} else {
-					swap = a.e.Path > b.e.Path
+	return a.path < b.path
+}
+
+// worstHeap keeps the worst candidate at the root so we retain only the K best
+// candidates without sorting the whole tree.
+type worstHeap []indexCandidate
+
+func (h worstHeap) Len() int           { return len(h) }
+func (h worstHeap) Less(i, j int) bool { return indexCandidateBetter(h[j], h[i]) }
+func (h worstHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *worstHeap) Push(x any)        { *h = append(*h, x.(indexCandidate)) }
+func (h *worstHeap) Pop() any {
+	old := *h
+	n := len(old)
+	x := old[n-1]
+	*h = old[:n-1]
+	return x
+}
+
+func selectIndexCandidates(ctx context.Context, treeDir string) ([]indexCandidate, error) {
+	h := &worstHeap{}
+	heap.Init(h)
+	err := filepath.WalkDir(treeDir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(treeDir, p)
+		if err != nil || rel == "." {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			lp := strings.ToLower(rel) + "/"
+			for _, pre := range skipDirPrefixes {
+				if strings.HasPrefix(lp, pre) || strings.Contains(lp, "/"+pre) {
+					return filepath.SkipDir
 				}
 			}
-			if !swap {
-				break
+			if strings.HasPrefix(path.Base(rel), ".") && rel != ".gitea" && rel != ".github" {
+				return filepath.SkipDir
 			}
-			cands[j-1], cands[j] = cands[j], cands[j-1]
+			return nil
 		}
+		info, err := d.Info()
+		if err != nil || info.Size() > 512<<10 {
+			return nil
+		}
+		if !isIndexablePath(rel) {
+			return nil
+		}
+		pri := indexFilePriority(rel)
+		if pri > 5 {
+			return nil
+		}
+		c := indexCandidate{path: rel, size: info.Size(), pri: pri, depth: strings.Count(rel, "/")}
+		if h.Len() < indexMaxFiles {
+			heap.Push(h, c)
+		} else if indexCandidateBetter(c, (*h)[0]) {
+			(*h)[0] = c
+			heap.Fix(h, 0)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if len(cands) > indexMaxFiles {
-		cands = cands[:indexMaxFiles]
+	out := make([]indexCandidate, 0, h.Len())
+	for _, c := range *h {
+		out = append(out, c)
 	}
-	out := make([]giteaTreeEntry, 0, len(cands))
-	for _, c := range cands {
-		out = append(out, c.e)
-	}
-	return out
+	sort.Slice(out, func(i, j int) bool { return indexCandidateBetter(out[i], out[j]) })
+	return out, nil
 }
 
 var (
@@ -222,7 +270,6 @@ func summarizeRepoContent(p string, raw []byte) string {
 			continue
 		}
 		if strings.HasPrefix(t, "#") && strings.HasPrefix(strings.TrimSpace(strings.TrimLeft(t, "#")), "") {
-			// keep markdown headings, strip leading # markers
 			t = strings.TrimSpace(strings.TrimLeft(t, "#"))
 		}
 		if t == "" {
@@ -237,83 +284,155 @@ func summarizeRepoContent(p string, raw []byte) string {
 	return truncateRunes(summary, 260)
 }
 
-func (s *Service) snapshotStatus(repoID string) (status, indexedAt string) {
-	_ = s.DB.QueryRow(`SELECT status, indexed_at FROM repo_snapshots WHERE repo_id=?`, repoID).Scan(&status, &indexedAt)
+func readIndexFile(treeDir, rel string) ([]byte, error) {
+	f, err := os.Open(filepath.Join(treeDir, filepath.FromSlash(rel)))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, indexMaxFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > indexMaxFileBytes {
+		raw = raw[:indexMaxFileBytes]
+	}
+	return raw, nil
+}
+
+func (s *Service) dshEnabled() bool {
+	return strings.TrimSpace(s.Config.DSHBin) != ""
+}
+
+func uniqueBranches(repo model.Repository) []string {
+	def := strings.TrimSpace(repo.DefaultBranch)
+	if def == "" {
+		def = "main"
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(b string) {
+		b = strings.TrimSpace(b)
+		if b != "" && !seen[b] {
+			seen[b] = true
+			out = append(out, b)
+		}
+	}
+	for _, b := range repo.BoundBranches {
+		add(b)
+	}
+	if len(out) == 0 {
+		add(def)
+	}
+	return out
+}
+
+func (s *Service) snapshotStatus(repoID, branch string) (status, indexedAt string) {
+	_ = s.DB.QueryRow(`SELECT status, indexed_at FROM repo_snapshots WHERE repo_id=? AND branch=?`, repoID, branch).Scan(&status, &indexedAt)
 	return
 }
 
-func (s *Service) setRepoSnapshotStatus(repoID, status, errMsg string) {
+func (s *Service) setRepoSnapshotStatus(repoID, branch, status, errMsg string) {
 	now := nowRFC()
-	_, _ = s.DB.Exec(`INSERT INTO repo_snapshots(repo_id,status,error,updated_at) VALUES(?,?,?,?)
-		ON CONFLICT(repo_id) DO UPDATE SET status=excluded.status, error=excluded.error, updated_at=excluded.updated_at`,
-		repoID, status, errMsg, now)
+	_, _ = s.DB.Exec(`INSERT INTO repo_snapshots(repo_id,branch,status,error,updated_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(repo_id,branch) DO UPDATE SET status=excluded.status, error=excluded.error, updated_at=excluded.updated_at`,
+		repoID, branch, status, errMsg, now)
 }
 
 func (s *Service) markRepoIndexFailed(run model.Run, msg string) {
 	if run.Kind == model.RunKindRepoIndex && run.RepositoryID != "" {
-		s.setRepoSnapshotStatus(run.RepositoryID, "failed", msg)
+		branch, _ := run.Meta["branch"].(string)
+		if branch == "" {
+			branch = s.indexBranchForRun(run)
+		}
+		s.setRepoSnapshotStatus(run.RepositoryID, branch, "failed", msg)
 	}
 }
 
-// ensureRepoIndex schedules a repo_index run when the snapshot is missing,
-// stale, or previously failed. Ready+fresh snapshots are reused across runs.
-func (s *Service) ensureRepoIndex(repoID string) {
-	s.enqueueRepoIndex(repoID, "")
+func (s *Service) indexBranchForRun(run model.Run) string {
+	if v, _ := run.Meta["branch"].(string); strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	if repo, err := s.getRepo(run.RepositoryID); err == nil {
+		return s.indexBranch(repo, run.RequirementID)
+	}
+	return "main"
 }
 
-func (s *Service) enqueueRepoIndex(repoID, reqID string) {
+// ensureRepoIndex schedules a repo_index run for the repository's default (or
+// requirement-bound first) branch.
+func (s *Service) ensureRepoIndex(repoID string) {
+	s.enqueueRepoIndex(repoID, "", "", s.actorUsername())
+}
+
+func (s *Service) enqueueRepoIndex(repoID, reqID, branch, requester string) {
 	if repoID == "" {
 		return
-	}
-	if s.activeRunExists(model.RunKindRepoIndex, "", "", "", repoID, "") {
-		return
-	}
-	status, indexedAt := s.snapshotStatus(repoID)
-	if status == "ready" {
-		if t, err := time.Parse(time.RFC3339, indexedAt); err == nil && time.Since(t) < repoSnapshotTTL {
-			return
-		}
 	}
 	repo, err := s.getRepo(repoID)
 	if err != nil {
 		return
 	}
-	s.setRepoSnapshotStatus(repoID, "queued", "")
+	if strings.TrimSpace(branch) == "" {
+		branch = s.indexBranch(repo, reqID)
+	}
+	if s.activeRunExists(model.RunKindRepoIndex, "", "", "", repoID, "") {
+		return
+	}
+	status, indexedAt := s.snapshotStatus(repoID, branch)
+	if status == "ready" {
+		if t, err := time.Parse(time.RFC3339, indexedAt); err == nil && time.Since(t) < repoSnapshotTTL {
+			return
+		}
+	}
+	s.setRepoSnapshotStatus(repoID, branch, "queued", "")
 	_, _, _ = s.enqueueRun(enqueueOpts{
-		Kind: model.RunKindRepoIndex, RequirementID: reqID, RepositoryID: repoID, Summary: "仓库索引: " + repo.Name,
+		Kind: model.RunKindRepoIndex, RequirementID: reqID, RepositoryID: repoID, Branch: branch,
+		Requester: requester, Summary: "仓库索引: " + repo.Name + "@" + branch,
 	})
 }
 
-func (s *Service) ensureRequirementRepoIndex(reqID string) {
+func (s *Service) ensureRequirementRepoIndex(reqID, requester string) {
+	if s.dshEnabled() {
+		return
+	}
 	repos, _ := s.requirementRepos(reqID)
 	if len(repos) == 0 {
 		repos, _ = s.ListRepos("", false, false)
 	}
 	for _, r := range repos {
-		s.enqueueRepoIndex(r.ID, reqID)
+		for _, branch := range uniqueBranches(r) {
+			s.enqueueRepoIndex(r.ID, reqID, branch, requester)
+		}
 	}
 }
 
-// decomposeWaitingForIndex reports whether any bound repo still lacks a usable
-// snapshot (missing/queued/indexing). Failed repos do not block: decompose
-// proceeds with metadata-only matching and records the fallback.
+// decomposeWaitingForIndex reports whether any bound repo+branch still lacks a
+// usable snapshot. Failed repos do not block: decompose proceeds with
+// metadata-only matching and records the fallback. DSH runs read source
+// archives directly and never wait on repo_index.
 func (s *Service) decomposeWaitingForIndex(reqID string) bool {
+	if s.dshEnabled() {
+		return false
+	}
 	repos, _ := s.requirementRepos(reqID)
 	if len(repos) == 0 {
 		repos, _ = s.ListRepos("", false, false)
 	}
 	for _, r := range repos {
-		status, _ := s.snapshotStatus(r.ID)
-		if status != "ready" && status != "failed" {
-			return true
+		for _, branch := range uniqueBranches(r) {
+			status, _ := s.snapshotStatus(r.ID, branch)
+			if status != "ready" && status != "failed" {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func (s *Service) repoSnapshotFiles(repoID string) ([]RepoSnapshotFile, bool) {
+func (s *Service) repoSnapshotFiles(repoID, branch string) ([]RepoSnapshotFile, bool) {
 	var status, filesJSON string
-	if err := s.DB.QueryRow(`SELECT status, files_json FROM repo_snapshots WHERE repo_id=?`, repoID).Scan(&status, &filesJSON); err != nil {
+	if err := s.DB.QueryRow(`SELECT status, files_json FROM repo_snapshots WHERE repo_id=? AND branch=?`, repoID, branch).Scan(&status, &filesJSON); err != nil {
 		return nil, false
 	}
 	if status != "ready" {
@@ -332,7 +451,7 @@ func (s *Service) indexBranch(repo model.Repository, reqID string) string {
 	if reqID != "" {
 		if repos, err := s.requirementRepos(reqID); err == nil {
 			for _, r := range repos {
-				if r.ID == repo.ID && len(r.BoundBranches) > 0 {
+				if r.ID == repo.ID && len(r.BoundBranches) > 0 && r.BoundBranches[0] != "" {
 					return r.BoundBranches[0]
 				}
 			}
@@ -353,20 +472,18 @@ func (s *Service) completeRepoIndex(run model.Run) error {
 	if err != nil {
 		return err
 	}
-	owner, name, err := splitRepoFullName(repo.FullName)
+	branch := s.indexBranchForRun(run)
+	ctx, cancel := s.runContext(run.ID, repoIndexTimeout)
+	defer cancel()
+	commit, treeDir, err := s.ensureRepoTree(ctx, c, repo, branch)
 	if err != nil {
 		return err
 	}
-	branch := s.indexBranch(repo, run.RequirementID)
-	br, err := c.getBranch(owner, name, branch)
+	s.emitRunProgress(run, 2, "扫描共享源码树并提取符号")
+	candidates, err := selectIndexCandidates(ctx, treeDir)
 	if err != nil {
-		return giteaToAPIError(err)
+		return err
 	}
-	entries, err := c.listTree(owner, name, br.Commit.ID)
-	if err != nil {
-		return giteaToAPIError(err)
-	}
-	candidates := selectIndexCandidates(entries)
 	if len(candidates) == 0 {
 		return fmt.Errorf("仓库 %s 分支 %s 没有可索引的文本文件", repo.FullName, branch)
 	}
@@ -374,28 +491,28 @@ func (s *Service) completeRepoIndex(run model.Run) error {
 	readmeSummary := ""
 	topFiles := []string{}
 	for _, e := range candidates {
-		raw, rerr := c.getRawFile(owner, name, br.Commit.ID, e.Path)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		raw, rerr := readIndexFile(treeDir, e.path)
 		if rerr != nil {
 			continue
-		}
-		if len(raw) > indexMaxFileBytes {
-			raw = raw[:indexMaxFileBytes]
 		}
 		if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
 			continue
 		}
-		kind := repoFileKind(e.Path)
-		summary := summarizeRepoContent(e.Path, raw)
+		kind := repoFileKind(e.path)
+		summary := summarizeRepoContent(e.path, raw)
 		if summary == "" {
-			summary = repoFileKind(e.Path) + " 文件"
+			summary = kind + " 文件"
 		}
-		symbols := extractSymbols(e.Path, string(raw))
-		files = append(files, RepoSnapshotFile{Path: e.Path, Kind: kind, Summary: summary, Symbols: symbols})
+		symbols := extractSymbols(e.path, string(raw))
+		files = append(files, RepoSnapshotFile{Path: e.path, Kind: kind, Summary: summary, Symbols: symbols})
 		if kind == "readme" && readmeSummary == "" {
 			readmeSummary = truncateRunes(summary, 400)
 		}
 		if len(topFiles) < 8 {
-			topFiles = append(topFiles, e.Path)
+			topFiles = append(topFiles, e.path)
 		}
 	}
 	if len(files) == 0 {
@@ -406,15 +523,30 @@ func (s *Service) completeRepoIndex(run model.Run) error {
 		return err
 	}
 	now := nowRFC()
-	if _, err := s.DB.Exec(`INSERT INTO repo_snapshots(repo_id,status,branch,commit_sha,files_json,error,indexed_at,updated_at)
+	s.emitRunProgress(run, 3, "写入仓库快照索引")
+	if _, err := s.DB.Exec(`INSERT INTO repo_snapshots(repo_id,branch,status,commit_sha,files_json,error,indexed_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?)
-		ON CONFLICT(repo_id) DO UPDATE SET status='ready', branch=excluded.branch, commit_sha=excluded.commit_sha,
+		ON CONFLICT(repo_id,branch) DO UPDATE SET status='ready', commit_sha=excluded.commit_sha,
 			files_json=excluded.files_json, error='', indexed_at=excluded.indexed_at, updated_at=excluded.updated_at`,
-		repo.ID, "ready", branch, br.Commit.ID, string(raw), "", now, now); err != nil {
+		repo.ID, branch, "ready", commit, string(raw), "", now, now); err != nil {
 		return err
 	}
 	_, _ = s.DB.Exec(`UPDATE repositories SET readme_summary=?, top_files=? WHERE id=?`, readmeSummary, jstr(topFiles), repo.ID)
-	s.audit("repo.index", "repository", repo.ID, map[string]any{"files": len(files), "branch": branch, "commit_sha": br.Commit.ID})
-	s.runEmitSucceeded(run, map[string]any{"repository_id": repo.ID})
+	s.auditAs(run.Requester, "repo.index", "repository", repo.ID, map[string]any{
+		"files": len(files), "branch": branch, "commit_sha": commit, "tree_bytes": dirSize(treeDir),
+	})
+	indexDuration := int64(0)
+	if run.StartedAt != "" {
+		indexDuration = time.Since(parseRFC(run.StartedAt)).Milliseconds()
+	}
+	s.mergeRunMeta(run.ID, map[string]any{
+		"repo_index": map[string]any{
+			"branch": branch, "commit_sha": commit, "files": len(files),
+			"tree_bytes": dirSize(treeDir), "duration_ms": indexDuration,
+		},
+	})
+	s.runEmitSucceeded(run, map[string]any{
+		"repository_id": repo.ID, "branch": branch, "commit_sha": commit, "indexed_files": len(files),
+	})
 	return nil
 }
