@@ -44,7 +44,9 @@ func (s *Service) completeRun(run model.Run) error {
 }
 
 func (s *Service) runEmitSucceeded(run model.Run, extra map[string]any) {
-	s.markRunSucceeded(run.ID)
+	if !s.markRunSucceeded(run.ID) {
+		return
+	}
 	ev := map[string]any{
 		"run_id": run.ID, "status": model.RunSucceeded, "kind": run.Kind, "mode": run.Mode,
 		"task_id": run.TaskID, "requirement_id": run.RequirementID, "pull_request_id": run.PullRequestID,
@@ -114,6 +116,7 @@ func (s *Service) completeDecompose(run model.Run) error {
 	attachments := s.loadDecomposeAttachments(run.RequirementID, asst.SupportsVision)
 	indexedRepos := []string{}
 	fallbackRepos := []string{}
+	branchWarnings := multiBranchWarnings(repos)
 	for _, r := range repos {
 		branch := uniqueBranches(r)[0]
 		if status, _ := s.snapshotStatus(r.ID, branch); status == "ready" {
@@ -163,6 +166,11 @@ func (s *Service) completeDecompose(run model.Run) error {
 				}
 				fallbackReason = truncateRunes(derr.Error(), 300)
 				slog.Warn("dsh decompose failed, falling back", "run_id", run.ID, "error", derr)
+				if len(indexedRepos) == 0 {
+					for _, r := range repos {
+						s.enqueueRepoIndex(r.ID, run.RequirementID, uniqueBranches(r)[0], run.Requester)
+					}
+				}
 				if agentMeta == nil {
 					agentMeta = map[string]any{"engine": "dsh", "duration_ms": time.Since(started).Milliseconds(), "failed": true}
 				}
@@ -273,6 +281,10 @@ func (s *Service) completeDecompose(run model.Run) error {
 		}
 		if fallbackReason != "" {
 			payload["fallback_reason"] = fallbackReason
+			payload["degraded"] = true
+		}
+		if len(branchWarnings) > 0 {
+			payload["warnings"] = branchWarnings
 		}
 		if run.PlaceholderCommentID != "" {
 			if _, err := tx.Exec(`UPDATE comments SET state='done', payload=?, updated_at=? WHERE id=?`, jstr(payload), now, run.PlaceholderCommentID); err != nil {
@@ -325,6 +337,17 @@ func (s *Service) completeDecompose(run model.Run) error {
 	})
 	s.runEmitSucceeded(run, map[string]any{"engine": engineName, "task_count": len(published)})
 	return nil
+}
+
+func multiBranchWarnings(repos []model.Repository) []string {
+	var out []string
+	for _, r := range repos {
+		branches := uniqueBranches(r)
+		if len(branches) > 1 {
+			out = append(out, fmt.Sprintf("仓库 %s 绑定了多个分支(%s),当前拆解仅使用第一个分支 %s;请拆分需求或重新绑定分支。", r.Name, strings.Join(branches, "、"), branches[0]))
+		}
+	}
+	return out
 }
 
 func heuristicDecomposeOutcome(reqTitle, reqBody string, repos []model.Repository, filesByRepo map[string][]RepoSnapshotFile) decomposeOutcome {

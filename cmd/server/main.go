@@ -82,6 +82,7 @@ func main() {
 	defer st.Close()
 
 	cfg := service.DefaultConfig()
+	cfg.WorkerID = envOr("WB_WORKER_ID", cfg.WorkerID)
 	cfg.DSHBin = os.Getenv("WB_DSH_BIN")
 	cfg.DSHTimeout = envDurationSeconds("WB_DSH_TIMEOUT_SEC", cfg.DSHTimeout)
 	cfg.SandboxMode = envOr("WB_SANDBOX_MODE", cfg.SandboxMode)
@@ -103,6 +104,20 @@ func main() {
 		cfg.SandboxGID = v
 	}
 	cfg.SandboxGitInsecureTLS = strings.TrimSpace(os.Getenv("WB_SANDBOX_GIT_INSECURE_TLS")) == "1"
+	cfg.RunHeartbeatInterval = envDurationSeconds("WB_RUN_HEARTBEAT_SEC", cfg.RunHeartbeatInterval)
+	cfg.RunStaleAfter = envDurationSeconds("WB_RUN_STALE_SEC", cfg.RunStaleAfter)
+	cfg.RepoCacheTTL = envDurationSeconds("WB_REPO_CACHE_TTL_SEC", cfg.RepoCacheTTL)
+	cfg.RepoCacheMaterialize = envOr("WB_REPO_CACHE_MATERIALIZE", cfg.RepoCacheMaterialize)
+	if v := strings.TrimSpace(os.Getenv("WB_REPO_CACHE_MAX_MB")); v != "" {
+		if n, nerr := strconv.Atoi(v); nerr == nil && n > 0 {
+			cfg.RepoCacheMaxBytes = int64(n) << 20
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("WB_REPO_FETCH_CONCURRENCY")); v != "" {
+		if n, nerr := strconv.Atoi(v); nerr == nil && n > 0 {
+			cfg.RepoFetchConcurrency = n
+		}
+	}
 	cfg.GiteaURL = strings.TrimRight(strings.TrimSpace(os.Getenv("WB_GITEA_URL")), "/")
 	cfg.GiteaInternalURL = strings.TrimRight(strings.TrimSpace(os.Getenv("WB_GITEA_INTERNAL_URL")), "/")
 	svc := service.New(st, cfg)

@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
 import { api, errorText, uidempotencyKey } from '../api';
-import type { Check, Comment, DiffFile, DiffLine, Finding, Gate, PullRequest } from '../types';
+import { useCommentTimeline } from '../useComments';
+import type { Check, DiffFile, DiffLine, Finding, Gate, PullRequest } from '../types';
 import { CommentItem } from '../CommentView';
 import {
   Badge,
@@ -19,7 +20,6 @@ import {
 } from '../ui';
 
 type PullsResponse = { items: PullRequest[] };
-type CommentsResponse = { items: Comment[] };
 
 function pullStateInfo(state: string): [string, string] {
   if (state === 'merged') return ['已合并', 'green'];
@@ -115,17 +115,18 @@ export function PullDetailPage() {
     queryFn: () => api<PullRequest>(`/api/pulls/${id}`),
     enabled: !!id,
   });
-  const { data: commentsData } = useQuery({
-    queryKey: ['comments', 'pull', id],
-    queryFn: () => api<CommentsResponse>(`/api/comments?scope_type=pull_request&scope_id=${encodeURIComponent(id)}`),
-    enabled: !!id,
-  });
-  // Safety net for dropped SSE events while a review/diagnose/fix placeholder is active.
-  const hasActiveStream = (commentsData?.items || []).some((c) => {
-    const p = c.payload || {};
-    const st = c.state || p.state || '';
-    return p.type === 'stream' && (st === 'queued' || st === 'running');
-  });
+	const {
+		comments,
+		total: commentTotal,
+		hasMore: commentsHasMore,
+		loadingOlder,
+		loadOlder: loadOlderComments,
+		hasActiveStream,
+	} = useCommentTimeline(
+		['comments', 'pull', id],
+		id ? `scope_type=pull_request&scope_id=${encodeURIComponent(id)}` : '',
+		id,
+	);
   useEffect(() => {
     if (!hasActiveStream) return;
     const timer = window.setInterval(() => {
@@ -292,8 +293,7 @@ export function PullDetailPage() {
       </div>
     );
   }
-  const comments = commentsData?.items || [];
-  const [stateLabel, stateColor] = pullStateInfo(pr.state);
+	const [stateLabel, stateColor] = pullStateInfo(pr.state);
   const gate: Gate | undefined = pr.gate;
   const files = pr.diff?.files || [];
   const diffPaths = new Set(files.map((f) => f.path));
@@ -429,19 +429,24 @@ export function PullDetailPage() {
             ) : null}
           </section>
 
-          <section className="card comments-card" id="comments-pull">
-            <div className="card-head">
-              <div><h2>评审与讨论</h2></div>
-              <Badge color="slate">{comments.length} 条</Badge>
-            </div>
+	          <section className="card comments-card" id="comments-pull">
+	            <div className="card-head">
+	              <div><h2>评审与讨论</h2></div>
+	              <Badge color="slate">{commentTotal} 条</Badge>
+	            </div>
             <div className="quick-row">
               <span className="quick-label">快捷指令</span>
               <button type="button" className="btn ai small" onClick={() => quickComment(`@评审助手 评审 PR #${pr.number}`)} disabled={busy === 'quick-comment'}>@评审助手 评审 PR</button>
               <button type="button" className="btn ai small" onClick={() => quickComment('@运维助手 诊断 CI 失败')} disabled={busy === 'quick-comment'}>@运维助手 诊断 CI 失败</button>
             </div>
-            <div className="timeline">
-              {comments.length === 0 ? <Empty>还没有评论或评审结果。</Empty> : comments.map((c) => <CommentItem key={c.id} c={c} pr={pr} />)}
-            </div>
+	            <div className="timeline">
+	              {commentsHasMore && (
+	                <button type="button" className="btn ghost sm" onClick={loadOlderComments} disabled={loadingOlder}>
+	                  {loadingOlder ? '加载中...' : '加载更早评论'}
+	                </button>
+	              )}
+	              {comments.length === 0 ? <Empty>还没有评论或评审结果。</Empty> : comments.map((c) => <CommentItem key={c.id} c={c} pr={pr} />)}
+	            </div>
             <form className="composer" onSubmit={(e) => { e.preventDefault(); submitComment(); }}>
               <div className="composer-box">
                 <textarea

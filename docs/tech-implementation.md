@@ -581,7 +581,7 @@ run(ctx, run):
 
 **需求助手工程优化（v1.7 实现）**：
 
-- **分支/提交级快照与共享缓存**：`repo_snapshots` 主键升级为 `(repo_id, branch)`（旧库启动自动迁移）；`repo_index` 与 DSH 拆解共用 `data/workspaces/_repo_cache/<repo-hash>/<commit>/`，按绑定分支解析 `getBranch` → 流式下载 tar.gz（≤50MB）→ 流式解压（≤100MB/10000 文件）→ 原子 rename 发布；DSH 工作区使用硬链接物化，不重复下载/解压；缓存按 24h TTL 与 2GiB 上限清理，临时拆解目录 1h 清理；
+- **分支/提交级快照与共享缓存**：`repo_snapshots` 主键升级为 `(repo_id, branch)`（旧库启动自动迁移）；`repo_index` 与 DSH 拆解共用 `data/workspaces/_repo_cache/<repo-hash>/<commit>/`，按绑定分支解析 `getBranch` → 流式下载 tar.gz（≤50MB）→ 流式解压（≤100MB/10000 文件）→ 原子 rename 发布；DSH 工作区默认 copy 物化（v1.8 起；hardlink 需显式配置），不重复下载/解压；缓存按 24h TTL 与 2GiB 上限清理，临时拆解目录 1h 清理；
 - **索引与调度**：`repo_index` 不再逐文件调用 Gitea API，而是从共享树用 top-K 堆选候选文件并读本地文件；整体 2 分钟超时并响应取消；DSH 模式跳过 `repo_index` 排队等待和索引入队；队列调度每次 tick 只读一次 snapshot，并为同一需求的仓库等待检查做本地缓存；
 - **拆解原子性与幂等**：`tasks` 增 `source_seq`，唯一索引 `(source_run_id, source_seq) WHERE source_run_id<>''`；拆解任务插入与占位评论完成在同一事务；`agent_runs` 增加 decompose / repo_index / implement / PR 活跃 run 部分唯一索引，`enqueueRun` 冲突映射为 409；
 - **统一输出契约**：`parseDecomposeContract` 统一 DSH / LLM 输出校验（可行性、任务数 1..10、规模估算、多任务 `split_reason`、evidence 重叠、验收标准）；LLM 路径 evidence 只允许命中已索引快照路径，无快照时禁止伪造 evidence；LLM 失败做 1 次修复重试；heuristic 兜底也补齐规模/验收/拆分理由字段；
@@ -590,6 +590,17 @@ run(ctx, run):
 - **请求身份隔离**：`Service` 拆为共享 `serviceCore` + per-request 视图（`ForRequest(user, csrf)`），HTTP 中间件把 scoped 视图注入 context；后台 run 的 Gitea/审计/派发使用显式 `run.Requester`，避免并发请求串用户或凭据；
 - **读路径与分页**：需求列表/任务列表批量加载任务、binding、活跃 run、PR 与计数（固定查询数）；评论时间线支持 `limit`/`before` 游标（默认最近 200 条，返回 `next_cursor`/`has_more`），批量回填任务基线与 run 摘要；
 - **可观测**：`completeDecompose` / `completeRepoIndex` 将引擎、可行性、任务数、附件/vision、仓库索引耗时/文件数/树大小写入 `agent_runs.meta`；新增 `GET /api/metrics` 汇总引擎分布、平均耗时/任务数、fallback、索引指标、缓存条目/字节和队列状态。
+
+**生产化加固（v1.8 实现）**：
+
+- **run 恢复**：`executeRun` 每 15s 更新 `heartbeat_at`；`Start` 启动时立即回收本 `worker_id` 残留 running，scheduler 每 30s 回收心跳超过 `WB_RUN_STALE_SEC` 的 run；回收使用 CAS `status='running'`，释放槽位、结束占位评论、回滚 `fix_findings`、标记 repo_index 失败并推送 SSE；所有终态写入均带 `status='running'` CAS，防止迟到结果覆盖回收结果；
+- **事务入队**：`enqueueRun` 用单事务创建 `agent_runs` + 占位评论，`nextIDTx` 在事务内分配 ID；事务提交后才触发索引入队和 SSE；唯一索引冲突映射为具体活跃 run 错误码（`DECOMPOSE_ACTIVE` / `REVIEW_ACTIVE` / `DIAGNOSE_ACTIVE` / `FIX_FINDINGS_ACTIVE` / `ACTIVE_RUN_EXISTS`）；
+- **活跃 run 约束对齐**：review / diagnose 各自独立 PR 唯一索引；implement normal/continue_pr 按 `(task_id, repository_id)`；implement fix_findings 按 `pull_request_id`；`activeRunExists` 使用完全一致的谓词；
+- **迁移版本化**：`schema_migrations` 记录版本；v1 迁移 `repo_snapshots` 复合主键，v2 对齐活跃 run 索引、去重旧数据并回填一次 `source_seq`；后续启动只检查版本不再回写；
+- **缓存 entry 管理器**：`acquireRepoTree` 返回带 pin/refcount 的 release，索引和物化期间 GC 不会删除缓存；`removeRepoCacheEntry` 与并发获取通过 entry 状态协调；默认 `copy` 物化并缓存文件只读，`hardlink` 仅在显式配置时开启；`meta.json` 记录大小/文件数，metrics 不再递归扫描；归档下载/解压受 `WB_REPO_FETCH_CONCURRENCY` 信号量与缓存磁盘预算约束；
+- **边界语义**：需求绑定限制每仓库单分支（`MULTIPLE_BRANCHES_UNSUPPORTED`）；历史多分支需求拆解仅取第一分支并在 payload `warnings` 中返回；DSH 降级 payload 带 `degraded=true`，无已索引快照时触发一次仓库索引刷新；vision 图片限制为 4 张、单张 ≤2MB、总计 ≤4MB；
+- **评论分页**：`GET /api/comments` 支持 `before` / `after`，返回 `next_cursor/has_more` 与 `newer_cursor/has_more_newer`，并统计 `total/activity_count`；前端共享 `useCommentTimeline` 按 id 合并需求页与 PR 页时间线；
+- **指标与身份**：`GET /api/metrics` 仅 admin 可访问并缓存 10s；root `Service` 不再回退隐式 `kexer/admin`，移除 `SetRequestAuth`；后台任务显式使用 `run.Requester`。
 
 **结构化输出校验**：
 - 评审/拆解/诊断强制走 tool call（`write_findings` / `propose_tasks` / `write_diagnose`）而非自由 JSON；

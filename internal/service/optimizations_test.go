@@ -88,29 +88,34 @@ func TestEnsureRepoTreeStreamsAndReusesCache(t *testing.T) {
 	svc := New(st, cfg)
 	c := newGiteaClient(srv.URL, "token")
 	repo := model.Repository{ID: "gitea-1", Name: "repo", FullName: "org/repo", DefaultBranch: "main"}
-	commit, tree, err := svc.ensureRepoTree(context.Background(), c, repo, "main")
+	commit, tree, release, err := svc.acquireRepoTree(context.Background(), c, repo, "main")
 	if err != nil {
-		t.Fatalf("ensureRepoTree: %v", err)
+		t.Fatalf("acquireRepoTree: %v", err)
 	}
 	if commit != "abc123" || !repoCacheTreeReady(tree) {
 		t.Fatalf("unexpected tree: commit=%q tree=%q", commit, tree)
 	}
-	_, tree2, err := svc.ensureRepoTree(context.Background(), c, repo, "main")
+	_, tree2, release2, err := svc.acquireRepoTree(context.Background(), c, repo, "main")
 	if err != nil || tree2 != tree {
 		t.Fatalf("cache miss on second call: tree=%q tree2=%q err=%v", tree, tree2, err)
 	}
+	release2()
+	release()
 	if archiveHits.Load() != 1 {
 		t.Fatalf("archive downloaded %d times, want 1", archiveHits.Load())
 	}
 	ws := t.TempDir()
-	if err := materializeRepoTree(tree, ws); err != nil {
+	if err := svc.materializeRepoTree(tree, ws); err != nil {
 		t.Fatal(err)
 	}
 	if raw, err := os.ReadFile(filepath.Join(ws, "README.md")); err != nil || !strings.Contains(string(raw), "Repo") {
 		t.Fatalf("materialized README: %q err=%v", raw, err)
 	}
 	if st, err := os.Lstat(filepath.Join(ws, "README.md")); err != nil || st.Mode()&os.ModeSymlink != 0 {
-		t.Fatalf("workspace must contain regular hardlinked files: %v %v", st, err)
+		t.Fatalf("workspace must contain regular files: %v %v", st, err)
+	}
+	if meta, ok := readRepoCacheMeta(tree); !ok || meta.SizeBytes <= 0 || meta.CommitSHA != "abc123" {
+		t.Fatalf("cache metadata missing/invalid: %+v ok=%v", meta, ok)
 	}
 }
 

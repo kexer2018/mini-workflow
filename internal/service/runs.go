@@ -37,32 +37,52 @@ func needsSandboxForKind(kind string) bool {
 }
 
 func (s *Service) activeRunExists(kind, mode, requirementID, taskID, repoID, prID string) bool {
-	q := `SELECT count(*) FROM agent_runs WHERE status IN ('queued','running') AND kind=?`
-	args := []any{kind}
-	if mode != "" {
-		q += ` AND mode=?`
-		args = append(args, mode)
-	}
+	var q string
+	var args []any
 	switch {
 	case kind == model.RunKindDecompose:
-		q += ` AND requirement_id=?`
-		args = append(args, requirementID)
+		q = `SELECT count(*) FROM agent_runs WHERE status IN ('queued','running') AND kind='decompose' AND requirement_id=?`
+		args = []any{requirementID}
 	case kind == model.RunKindRepoIndex:
-		q += ` AND repository_id=?`
-		args = append(args, repoID)
-	case kind == model.RunKindReview || kind == model.RunKindDiagnose:
-		q += ` AND pull_request_id=?`
-		args = append(args, prID)
+		q = `SELECT count(*) FROM agent_runs WHERE status IN ('queued','running') AND kind='repo_index' AND repository_id=?`
+		args = []any{repoID}
+	case kind == model.RunKindReview:
+		q = `SELECT count(*) FROM agent_runs WHERE status IN ('queued','running') AND kind='review' AND pull_request_id=?`
+		args = []any{prID}
+	case kind == model.RunKindDiagnose:
+		q = `SELECT count(*) FROM agent_runs WHERE status IN ('queued','running') AND kind='diagnose' AND pull_request_id=?`
+		args = []any{prID}
 	case kind == model.RunKindImplement && mode == model.RunModeFixFinding:
-		q += ` AND pull_request_id=?`
-		args = append(args, prID)
-	case kind == model.RunKindImplement:
-		q += ` AND task_id=? AND repository_id=?`
-		args = append(args, taskID, repoID)
+		q = `SELECT count(*) FROM agent_runs WHERE status IN ('queued','running') AND kind='implement' AND mode='fix_findings' AND pull_request_id=?`
+		args = []any{prID}
+	default:
+		q = `SELECT count(*) FROM agent_runs WHERE status IN ('queued','running') AND kind='implement' AND mode IN ('normal','continue_pr') AND task_id=? AND repository_id=?`
+		args = []any{taskID, repoID}
 	}
 	var n int
 	_ = s.DB.QueryRow(q, args...).Scan(&n)
 	return n > 0
+}
+
+func activeRunConflictError(kind, mode string) *APIError {
+	switch {
+	case kind == model.RunKindDecompose:
+		return errf(http.StatusConflict, "DECOMPOSE_ACTIVE", "需求助手正在拆解中(同一需求同时只允许一个拆解 run)")
+	case kind == model.RunKindReview:
+		return errf(http.StatusConflict, "REVIEW_ACTIVE", "评审助手正在评审中")
+	case kind == model.RunKindDiagnose:
+		return errf(http.StatusConflict, "DIAGNOSE_ACTIVE", "运维助手正在诊断中")
+	case kind == model.RunKindImplement && mode == model.RunModeFixFinding:
+		return errf(http.StatusConflict, "FIX_FINDINGS_ACTIVE", "该 PR 已有进行中的修复运行")
+	default:
+		return errf(http.StatusConflict, "ACTIVE_RUN_EXISTS", "同一目标同时只允许一个活跃 run,请等待当前 run 完成")
+	}
+}
+
+func insertCommentTx(tx *sql.Tx, c model.Comment) error {
+	_, err := tx.Exec(`INSERT INTO comments(id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		c.ID, c.ScopeType, c.ScopeID, c.Author.Type, c.Author.Key, c.Author.Name, c.Author.Bot, c.State, c.RunID, c.ReplyToID, jstr(c.Payload), c.CreatedAt, c.UpdatedAt)
+	return err
 }
 
 func (s *Service) enqueueRun(opts enqueueOpts) (model.Run, *model.Comment, error) {
@@ -75,27 +95,16 @@ func (s *Service) enqueueRun(opts enqueueOpts) (model.Run, *model.Comment, error
 	if strings.TrimSpace(opts.Requester) == "" {
 		opts.Requester = s.actorUsername()
 	}
+	if strings.TrimSpace(opts.Requester) == "" {
+		return model.Run{}, nil, errf(http.StatusUnauthorized, "REQUESTER_REQUIRED", "无法确定操作者,请重新登录后重试")
+	}
 	if s.activeRunExists(opts.Kind, opts.Mode, opts.RequirementID, opts.TaskID, opts.RepositoryID, opts.PullRequestID) {
-		msg := "同一目标同时只允许一个活跃 run,请等待当前 run 完成"
-		code := "ACTIVE_RUN_EXISTS"
-		switch opts.Kind {
-		case model.RunKindDecompose:
-			msg, code = "需求助手正在拆解中(同一需求同时只允许一个拆解 run)", "DECOMPOSE_ACTIVE"
-		case model.RunKindReview:
-			msg, code = "评审助手正在评审中", "REVIEW_ACTIVE"
-		case model.RunKindDiagnose:
-			msg, code = "运维助手正在诊断中", "DIAGNOSE_ACTIVE"
-		}
-		return model.Run{}, nil, errf(http.StatusConflict, code, msg)
+		return model.Run{}, nil, activeRunConflictError(opts.Kind, opts.Mode)
 	}
 	isIndex := opts.Kind == model.RunKindRepoIndex
-	if opts.Kind == model.RunKindDecompose {
-		s.ensureRequirementRepoIndex(opts.RequirementID, opts.Requester)
-	}
 	key := assistantKeyForKind(opts.Kind)
 	ms := milestones(opts.Kind, opts.Mode)
 	total := len(ms)
-	runID := s.nextID("run")
 	now := nowRFC()
 	meta := map[string]any{}
 	if opts.Summary != "" {
@@ -107,45 +116,82 @@ func (s *Service) enqueueRun(opts enqueueOpts) (model.Run, *model.Comment, error
 	if len(opts.FindingIDs) > 0 {
 		meta["finding_ids"] = opts.FindingIDs
 	}
-	_, err := s.DB.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,phase,needs_sandbox,worker_id,trigger_comment_id,requirement_id,task_id,repository_id,pull_request_id,step_count,max_steps_snapshot,latest_step,created_at,queued_at,meta)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)`,
+	scopeType, scopeID := opts.ScopeType, opts.ScopeID
+	if !isIndex && scopeType == "" {
+		switch {
+		case opts.PullRequestID != "":
+			scopeType, scopeID = "pull_request", opts.PullRequestID
+		case opts.TaskID != "":
+			scopeType, scopeID = "task", opts.TaskID
+		default:
+			scopeType, scopeID = "requirement", opts.RequirementID
+		}
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return model.Run{}, nil, err
+	}
+	defer tx.Rollback()
+	runID, err := s.nextIDTx(tx, "run")
+	if err != nil {
+		return model.Run{}, nil, err
+	}
+	var c model.Comment
+	placeholderID := ""
+	if !isIndex {
+		c = model.Comment{
+			ScopeType: scopeType, ScopeID: scopeID,
+			Author: model.CommentAuthor{Type: "assistant", Key: key, Name: assistantName(key), Bot: assistantBot(key), IsBot: true},
+			State:  "queued", RunID: runID, ReplyToID: opts.ReplyTo, Payload: s.streamPayload(opts.Kind, opts.Mode, ms, "queued", "prepare", 0, ""), CreatedAt: now, UpdatedAt: now,
+		}
+		cid, idErr := s.nextIDTx(tx, "c")
+		if idErr != nil {
+			return model.Run{}, nil, idErr
+		}
+		c.ID = cid
+		placeholderID = cid
+	}
+	_, err = tx.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,phase,needs_sandbox,worker_id,trigger_comment_id,placeholder_comment_id,requirement_id,task_id,repository_id,pull_request_id,step_count,max_steps_snapshot,latest_step,created_at,queued_at,meta)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)`,
 		runID, opts.Kind, opts.Mode, key, opts.Requester, model.RunQueued, "prepare", b2i(needsSandboxForKind(opts.Kind)),
-		"", opts.TriggerCommentID, opts.RequirementID, opts.TaskID, opts.RepositoryID, opts.PullRequestID, total, "", now, now, jstr(meta))
+		"", opts.TriggerCommentID, placeholderID, opts.RequirementID, opts.TaskID, opts.RepositoryID, opts.PullRequestID, total, "", now, now, jstr(meta))
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
-			return model.Run{}, nil, errf(http.StatusConflict, "ACTIVE_RUN_EXISTS", "同一目标同时只允许一个活跃 run,请等待当前 run 完成")
+			return model.Run{}, nil, activeRunConflictError(opts.Kind, opts.Mode)
 		}
 		return model.Run{}, nil, err
 	}
+	if !isIndex {
+		if err := insertCommentTx(tx, c); err != nil {
+			return model.Run{}, nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return model.Run{}, nil, activeRunConflictError(opts.Kind, opts.Mode)
+		}
+		return model.Run{}, nil, err
+	}
+	if opts.Kind == model.RunKindDecompose {
+		s.ensureRequirementRepoIndex(opts.RequirementID, opts.Requester)
+	}
 	if isIndex {
-		run, _ := s.loadRun(runID, nil, 0)
+		run, lerr := s.loadRun(runID, nil, 0)
+		if lerr != nil {
+			return model.Run{}, nil, lerr
+		}
 		s.Hub.Publish("run.updated", map[string]any{"run_id": runID, "status": model.RunQueued, "kind": opts.Kind, "mode": opts.Mode, "repository_id": opts.RepositoryID})
 		s.Wake()
 		return run, nil, nil
 	}
-	// placeholder comment (stream)
-	payload := s.streamPayload(opts.Kind, opts.Mode, ms, "queued", "prepare", 0, "")
-	c := model.Comment{
-		ID: s.nextID("c"), ScopeType: opts.ScopeType, ScopeID: opts.ScopeID,
-		Author: model.CommentAuthor{Type: "assistant", Key: key, Name: assistantName(key), Bot: assistantBot(key), IsBot: true},
-		State:  "queued", RunID: runID, ReplyToID: opts.ReplyTo, Payload: payload, CreatedAt: now, UpdatedAt: now,
-	}
-	if c.ScopeType == "" {
-		if opts.PullRequestID != "" {
-			c.ScopeType, c.ScopeID = "pull_request", opts.PullRequestID
-		} else if opts.TaskID != "" {
-			c.ScopeType, c.ScopeID = "task", opts.TaskID
-		} else {
-			c.ScopeType, c.ScopeID = "requirement", opts.RequirementID
-		}
-	}
-	s.insertComment(c)
-	_, _ = s.DB.Exec(`UPDATE agent_runs SET placeholder_comment_id=? WHERE id=?`, c.ID, runID)
 	s.Hub.Publish("comment.created", map[string]any{
 		"comment_id": c.ID, "scope_type": c.ScopeType, "scope_id": c.ScopeID,
 		"requirement_id": s.requirementIDForScope(c.ScopeType, c.ScopeID),
 	})
-	run, _ := s.loadRun(runID, nil, 0)
+	run, lerr := s.loadRun(runID, nil, 0)
+	if lerr != nil {
+		return model.Run{}, nil, lerr
+	}
 	run.CommentID = c.ID
 	emitData := map[string]any{
 		"run_id": runID, "status": model.RunQueued, "kind": opts.Kind, "mode": opts.Mode,
@@ -424,13 +470,17 @@ func hasQueuedRun(comments []model.Comment) bool {
 // ---------- scheduler ----------
 func (s *Service) schedulerLoop() {
 	ticker := time.NewTicker(150 * time.Millisecond)
+	reapTicker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	defer reapTicker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			s.heartbeat()
 			s.maybeCleanupRepoCache()
 			s.dispatchQueued()
+		case <-reapTicker.C:
+			s.reapStaleRuns()
 		case <-s.wakeCh:
 			s.dispatchQueued()
 		}
@@ -601,6 +651,9 @@ func (s *Service) executeRun(runID string) {
 		s.finalizeCancelledRun(runID)
 		return
 	}
+	stopHeartbeat := make(chan struct{})
+	go s.runHeartbeatLoop(runID, stopHeartbeat)
+	defer close(stopHeartbeat)
 	if run.Kind != model.RunKindImplement {
 		ms := milestones(run.Kind, run.Mode)
 		if len(ms) > 0 {
@@ -616,18 +669,32 @@ func (s *Service) executeRun(runID string) {
 	}
 }
 
-func (s *Service) markRunSucceeded(runID string) {
-	_, _ = s.DB.Exec(`UPDATE agent_runs SET status=?, phase='finalize', ended_at=?, latest_step='完成', heartbeat_at=? WHERE id=?`,
-		model.RunSucceeded, nowRFC(), nowRFC(), runID)
+func (s *Service) markRunSucceeded(runID string) bool {
+	res, err := s.DB.Exec(`UPDATE agent_runs SET status=?, phase='finalize', ended_at=?, latest_step='完成', heartbeat_at=? WHERE id=? AND status=?`,
+		model.RunSucceeded, nowRFC(), nowRFC(), runID, model.RunRunning)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return false
+	}
 	s.releaseSandboxSlot(runID)
+	return true
 }
 
 func (s *Service) failRun(run model.Run, err error) {
-	s.releaseSandboxSlot(run.ID)
 	msg := err.Error()
 	phase := "execute"
-	_, _ = s.DB.Exec(`UPDATE agent_runs SET status=?, error=?, retryable=1, failed_phase=?, ended_at=?, latest_step=? WHERE id=?`,
-		model.RunFailed, msg, phase, nowRFC(), msg, run.ID)
+	res, uerr := s.DB.Exec(`UPDATE agent_runs SET status=?, error=?, retryable=1, failed_phase=?, ended_at=?, latest_step=? WHERE id=? AND status=?`,
+		model.RunFailed, msg, phase, nowRFC(), msg, run.ID, model.RunRunning)
+	if uerr != nil {
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return
+	}
+	s.releaseSandboxSlot(run.ID)
 	if run.PlaceholderCommentID != "" {
 		s.finishComment(run.PlaceholderCommentID, map[string]any{"version": 1, "type": "text", "body": "运行失败:" + msg})
 		s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "done"})
@@ -667,11 +734,17 @@ func (s *Service) finalizeCancelledRun(runID string) {
 	if err != nil {
 		return
 	}
-	if run.Status == model.RunCancelled || run.Status == model.RunSucceeded {
+	if run.Status == model.RunCancelled || run.Status == model.RunSucceeded || run.Status == model.RunFailed {
+		return
+	}
+	res, uerr := s.DB.Exec(`UPDATE agent_runs SET status=?, phase='finalize', ended_at=?, latest_step='已取消' WHERE id=? AND status IN ('queued','running')`, model.RunCancelled, nowRFC(), runID)
+	if uerr != nil {
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
 		return
 	}
 	s.releaseSandboxSlot(runID)
-	_, _ = s.DB.Exec(`UPDATE agent_runs SET status=?, phase='finalize', ended_at=?, latest_step='已取消' WHERE id=?`, model.RunCancelled, nowRFC(), runID)
 	if run.PlaceholderCommentID != "" {
 		s.finishComment(run.PlaceholderCommentID, map[string]any{"version": 1, "type": "text", "body": "已取消执行(运行中收到取消请求)。"})
 		s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "done"})
@@ -721,6 +794,87 @@ func (s *Service) CancelRun(id string) (model.Run, error) {
 	default:
 		return run, errf(http.StatusConflict, "RUN_TERMINAL", "run 已结束,无法取消")
 	}
+}
+
+func (s *Service) runHeartbeatLoop(runID string, stop <-chan struct{}) {
+	interval := s.Config.RunHeartbeatInterval
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			_, _ = s.DB.Exec(`UPDATE agent_runs SET heartbeat_at=? WHERE id=? AND status=?`, nowRFC(), runID, model.RunRunning)
+		}
+	}
+}
+
+func (s *Service) reapOwnStaleRuns() {
+	s.reapRunningRuns(`status=? AND worker_id=?`, model.RunRunning, s.Config.WorkerID)
+}
+
+func (s *Service) reapStaleRuns() int {
+	stale := s.Config.RunStaleAfter
+	if stale <= 0 {
+		stale = 2 * time.Minute
+	}
+	cutoff := time.Now().UTC().Add(-stale).Format(time.RFC3339)
+	return s.reapRunningRuns(`status=? AND COALESCE(NULLIF(heartbeat_at,''), started_at) < ?`, model.RunRunning, cutoff)
+}
+
+func (s *Service) reapRunningRuns(where string, args ...any) int {
+	rows, err := s.DB.Query(`SELECT id FROM agent_runs WHERE `+where+` LIMIT 100`, args...)
+	if err != nil {
+		return 0
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	reaped := 0
+	for _, id := range ids {
+		if s.reapRun(id) {
+			reaped++
+		}
+	}
+	return reaped
+}
+
+func (s *Service) reapRun(runID string) bool {
+	run, err := s.loadRun(runID, nil, 0)
+	if err != nil || run.Status != model.RunRunning {
+		return false
+	}
+	reason := "运行心跳超时或服务重启,任务已标记失败"
+	res, err := s.DB.Exec(`UPDATE agent_runs SET status=?, phase='finalize', ended_at=?, latest_step=?, error=?, failed_phase='heartbeat', retryable=1 WHERE id=? AND status=?`,
+		model.RunFailed, nowRFC(), "已回收过期运行", reason, runID, model.RunRunning)
+	if err != nil {
+		return false
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false
+	}
+	s.releaseSandboxSlot(runID)
+	if run.PlaceholderCommentID != "" {
+		s.finishComment(run.PlaceholderCommentID, map[string]any{"version": 1, "type": "text", "body": reason})
+		s.Hub.Publish("comment.updated", map[string]any{"comment_id": run.PlaceholderCommentID, "run_id": run.ID, "state": "done"})
+	}
+	if run.Mode == model.RunModeFixFinding {
+		s.resetFixingFindings(run.ID)
+	}
+	s.markRepoIndexFailed(run, reason)
+	s.Hub.Publish("run.updated", map[string]any{"run_id": run.ID, "status": model.RunFailed, "error": reason, "kind": run.Kind, "task_id": run.TaskID, "requirement_id": run.RequirementID, "pull_request_id": run.PullRequestID, "comment_id": run.PlaceholderCommentID})
+	s.auditAs(run.Requester, "run.reap", "run", run.ID, map[string]any{"reason": "stale_heartbeat"})
+	s.Wake()
+	return true
 }
 
 // loadRun loads one run and computes derived API fields. qinfo optional.

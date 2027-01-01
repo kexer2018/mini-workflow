@@ -2,8 +2,6 @@ package service
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"time"
 
 	"mini-workflow/internal/model"
@@ -59,6 +57,18 @@ type PromptBudget struct {
 }
 
 func (s *Service) Metrics() Metrics {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	if s.metricsCache != nil && time.Since(s.metricsAt) < 10*time.Second {
+		return *s.metricsCache
+	}
+	m := s.computeMetrics()
+	s.metricsCache = &m
+	s.metricsAt = time.Now()
+	return m
+}
+
+func (s *Service) computeMetrics() Metrics {
 	now := time.Now().UTC().Format(time.RFC3339)
 	m := Metrics{
 		GeneratedAt: now, RunsByKind: map[string]int{}, RunsByStatus: map[string]int{},
@@ -181,26 +191,6 @@ func (s *Service) Metrics() Metrics {
 		m.RepoIndex.AvgTreeBytes = idxSumBytes / float64(m.RepoIndex.Runs)
 	}
 
-	// Cache entries are commit trees published under _repo_cache.
-	root := s.repoCacheRoot()
-	if rows, err := os.ReadDir(root); err == nil {
-		for _, repoDir := range rows {
-			if !repoDir.IsDir() {
-				continue
-			}
-			entries, _ := os.ReadDir(filepath.Join(root, repoDir.Name()))
-			for _, ent := range entries {
-				if !ent.IsDir() {
-					continue
-				}
-				p := filepath.Join(root, repoDir.Name(), ent.Name())
-				if !repoCacheTreeReady(p) {
-					continue
-				}
-				m.CacheEntries++
-				m.CacheBytes += dirSize(p)
-			}
-		}
-	}
+	m.CacheEntries, m.CacheBytes = s.repoCacheStats()
 	return m
 }

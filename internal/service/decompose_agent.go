@@ -295,14 +295,16 @@ func (s *Service) prepareDecomposeWorkspace(ctx context.Context, workspace strin
 		if err != nil {
 			return nil, err
 		}
-		_, treeDir, err := s.ensureRepoTree(ctx, c, repo, branch)
+		_, treeDir, release, err := s.acquireRepoTree(ctx, c, repo, branch)
 		if err != nil {
 			return nil, err
 		}
 		dirName := repoWorkspaceDir(repo, used)
 		dest := filepath.Join(workspace, dirName)
-		if err := materializeRepoTree(treeDir, dest); err != nil {
-			return nil, fmt.Errorf("准备仓库 %s 只读工作区失败: %w", repo.FullName, err)
+		matErr := s.materializeRepoTree(treeDir, dest)
+		release()
+		if matErr != nil {
+			return nil, fmt.Errorf("准备仓库 %s 只读工作区失败: %w", repo.FullName, matErr)
 		}
 		dirs[repo.ID] = dirName
 	}

@@ -525,7 +525,7 @@ func (c *giteaClient) deleteSSHKey(id int64) error {
 // (for example a repository synced from a previous session).
 func (s *Service) giteaClientForUser(username, fallbackURL string) (*giteaClient, error) {
 	if strings.TrimSpace(username) == "" {
-		username = s.actorUsername()
+		return nil, errf(http.StatusUnauthorized, "REQUESTER_REQUIRED", "无法确定操作者,请重新登录后重试")
 	}
 	var baseURL, token string
 	err := s.DB.QueryRow(`SELECT gitea_url,gitea_token FROM users WHERE lower(username)=lower(?)`, username).Scan(&baseURL, &token)

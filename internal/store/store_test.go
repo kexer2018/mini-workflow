@@ -64,4 +64,22 @@ func TestOpenCreatesActiveRunAndSourceSeqIndexes(t *testing.T) {
 	if _, err := st.DB.Exec(`INSERT INTO tasks(id,requirement_id,title,created_at,updated_at,source_run_id,source_seq) VALUES('t2','req-1','b',?,?,'run-x',0)`, now, now); err == nil {
 		t.Fatal("expected source_run_id/source_seq unique index to reject duplicate")
 	}
+	// review and diagnose are independent kinds and may coexist on one PR.
+	if _, err := st.DB.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,created_at,queued_at,pull_request_id) VALUES('r3','review','normal','review','u','queued',?,?,'pr-1')`, now, now); err != nil {
+		t.Fatalf("insert review: %v", err)
+	}
+	if _, err := st.DB.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,created_at,queued_at,pull_request_id) VALUES('r4','diagnose','normal','ops','u','queued',?,?,'pr-1')`, now, now); err != nil {
+		t.Fatalf("diagnose should coexist with review: %v", err)
+	}
+	// fix_findings is active-run unique per PR.
+	if _, err := st.DB.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,created_at,queued_at,pull_request_id) VALUES('f1','implement','fix_findings','dev','u','queued',?,?,'pr-1')`, now, now); err != nil {
+		t.Fatalf("insert fix_findings: %v", err)
+	}
+	if _, err := st.DB.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,created_at,queued_at,pull_request_id) VALUES('f2','implement','fix_findings','dev','u','queued',?,?,'pr-1')`, now, now); err == nil {
+		t.Fatal("expected active fix_findings unique index to reject duplicate")
+	}
+	var versions int
+	if err := st.DB.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&versions); err != nil || versions != currentSchemaVersion {
+		t.Fatalf("schema migrations recorded=%d err=%v, want %d", versions, err, currentSchemaVersion)
+	}
 }

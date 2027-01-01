@@ -130,6 +130,8 @@ function DecompositionPayload({ p }: { p: CommentPayload }) {
   const feasibilityLabel = feasibility === 'needs_clarification' ? '待澄清' : feasibility === 'infeasible' ? '暂不可行' : '';
   const analysis = typeof p.analysis === 'string' ? p.analysis : '';
   const questions = Array.isArray(p.questions) ? p.questions.map(String) : [];
+  const warnings = Array.isArray(p.warnings) ? p.warnings.map(String) : [];
+  const degraded = p.degraded === true;
   return (
     <div className="payload-card decomposition">
       <div className="payload-head">
@@ -151,9 +153,11 @@ function DecompositionPayload({ p }: { p: CommentPayload }) {
           </ul>
         </div>
       ) : null}
+      {degraded ? <div className="warn-line">本次拆解为降级模式，未完成只读 Agent 源码验证。</div> : null}
       {typeof p.fallback_reason === 'string' && p.fallback_reason ? (
         <div className="warn-line">Agent 拆解失败，已降级：{p.fallback_reason}</div>
       ) : null}
+      {warnings.map((w, i) => <div className="warn-line" key={`warn-${i}`}>{w}</div>)}
       {tasks.length > 0 ? (
         <div className="draft-list">
           {tasks.map((t, idx) => {

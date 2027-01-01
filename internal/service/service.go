@@ -68,6 +68,12 @@ type Config struct {
 	SandboxTestCmd         string
 	SandboxMaxRepair       int
 	SandboxGitInsecureTLS  bool
+	RunHeartbeatInterval   time.Duration
+	RunStaleAfter          time.Duration
+	RepoCacheTTL           time.Duration
+	RepoCacheMaxBytes      int64
+	RepoCacheMaterialize   string
+	RepoFetchConcurrency   int
 	// GiteaURL is the pre-configured code hosting endpoint shown on the login
 	// page and used when the client leaves the Gitea URL blank.
 	GiteaURL string
@@ -120,6 +126,12 @@ func DefaultConfig() Config {
 		SandboxWorkspaceRoot:   "data/workspaces",
 		SandboxExecTimeout:     3 * time.Minute,
 		SandboxMaxRepair:       2,
+		RunHeartbeatInterval:   15 * time.Second,
+		RunStaleAfter:          2 * time.Minute,
+		RepoCacheTTL:           24 * time.Hour,
+		RepoCacheMaxBytes:      2 << 30,
+		RepoCacheMaterialize:   "copy",
+		RepoFetchConcurrency:   2,
 	}
 }
 
@@ -140,9 +152,15 @@ type serviceCore struct {
 	wakeCh     chan struct{}
 
 	cacheMu        sync.Mutex
-	cacheLocks     map[string]*sync.Mutex
+	cacheEntries   map[string]*repoCacheEntry
 	cacheSweepMu   sync.Mutex
 	lastCacheSweep time.Time
+
+	repoFetchSem chan struct{}
+
+	metricsMu    sync.Mutex
+	metricsAt    time.Time
+	metricsCache *Metrics
 }
 
 // Service is a request-scoped view over serviceCore. actor/actCSRF live here,
@@ -188,16 +206,21 @@ func New(st *store.Store, cfg Config) *Service {
 			cfg.HostMemGB = int(math.Round(stHost.MemGB))
 		}
 	}
+	fetchConcurrency := cfg.RepoFetchConcurrency
+	if fetchConcurrency <= 0 {
+		fetchConcurrency = 2
+	}
 	core := &serviceCore{
-		DB:         st.DB,
-		Hub:        NewHub(),
-		Config:     cfg,
-		Sandbox:    rt,
-		started:    time.Now().UTC(),
-		lastHB:     time.Now().UTC(),
-		lastSlotAt: time.Now().UTC(),
-		wakeCh:     make(chan struct{}, 1),
-		cacheLocks: map[string]*sync.Mutex{},
+		DB:           st.DB,
+		Hub:          NewHub(),
+		Config:       cfg,
+		Sandbox:      rt,
+		started:      time.Now().UTC(),
+		lastHB:       time.Now().UTC(),
+		lastSlotAt:   time.Now().UTC(),
+		wakeCh:       make(chan struct{}, 1),
+		cacheEntries: map[string]*repoCacheEntry{},
+		repoFetchSem: make(chan struct{}, fetchConcurrency),
 	}
 	s := &Service{serviceCore: core}
 	s.migrateLegacyAssistantProfiles()
@@ -266,6 +289,7 @@ func (s *Service) migrateLegacyAssistantProfiles() {
 
 // Start launches the scheduler loop and heartbeat updater.
 func (s *Service) Start() {
+	s.reapOwnStaleRuns()
 	go s.cleanupRepoCache()
 	go s.reconcileSandboxState()
 	go s.schedulerLoop()
@@ -388,29 +412,15 @@ func (s *Service) nextCounter(key string) int {
 	return n
 }
 
-func (s *Service) currentUser() model.User {
-	u := s.actor
-	if u.Username != "" {
-		return u
-	}
-	return model.User{ID: "u-1", Username: "kexer", DisplayName: "kexer", Role: model.RoleAdmin, Type: "human", AuthMethod: "dev"}
-}
+func (s *Service) currentUser() model.User { return s.actor }
 
-func (s *Service) actorUsername() string { return s.currentUser().Username }
+func (s *Service) actorUsername() string { return s.actor.Username }
 func (s *Service) actorName() string {
-	u := s.currentUser()
+	u := s.actor
 	if u.DisplayName != "" {
 		return u.DisplayName
 	}
 	return u.Username
-}
-
-// SetRequestAuth is kept for callers that still mutate the root view in tests;
-// production HTTP middleware uses ForRequest instead. Never call it on a shared
-// root service while requests are in flight.
-func (s *Service) SetRequestAuth(u model.User, csrf string) {
-	s.actor = u
-	s.actCSRF = csrf
 }
 
 func (s *Service) Me() model.User { return s.currentUser() }

@@ -13,6 +13,12 @@ type llmImage struct {
 	Data     []byte
 }
 
+const (
+	decomposeMaxImages      = 4
+	decomposeMaxImageBytes  = 2 << 20
+	decomposeMaxVisionBytes = 4 << 20
+)
+
 type decomposeAttachmentContext struct {
 	Text        string
 	Images      []llmImage
@@ -20,6 +26,7 @@ type decomposeAttachmentContext struct {
 	TextCount   int
 	VisionCount int
 	Bytes       int
+	ImageBytes  int
 }
 
 func extractDocxText(data []byte) string {
@@ -46,7 +53,9 @@ func extractDocxText(data []byte) string {
 // assistant supports vision, bounded image payloads for the decompose prompt.
 func (s *Service) loadDecomposeAttachments(reqID string, supportsVision bool) decomposeAttachmentContext {
 	var out decomposeAttachmentContext
-	rows, err := s.DB.Query(`SELECT filename,kind,mime_type,parse_status,content FROM attachments WHERE requirement_id=? ORDER BY rowid`, reqID)
+	rows, err := s.DB.Query(`SELECT filename,kind,mime_type,parse_status,content FROM attachments
+		WHERE requirement_id=? AND (kind IN ('md','txt','docx','png','jpg','jpeg','webp') OR mime_type LIKE 'image/%')
+		ORDER BY rowid`, reqID)
 	if err != nil {
 		return out
 	}
@@ -60,12 +69,14 @@ func (s *Service) loadDecomposeAttachments(reqID string, supportsVision bool) de
 		}
 		out.Count++
 		if strings.HasPrefix(kind, "image") || kind == "png" || strings.HasPrefix(mime, "image/") {
-			if supportsVision && len(out.Images) < 4 && len(content) > 0 && len(content) <= 5<<20 {
+			if supportsVision && len(out.Images) < decomposeMaxImages && len(content) > 0 &&
+				len(content) <= decomposeMaxImageBytes && out.ImageBytes+len(content) <= decomposeMaxVisionBytes {
 				if mime == "" {
 					mime = "image/png"
 				}
 				out.Images = append(out.Images, llmImage{MimeType: mime, Data: content})
 				out.VisionCount++
+				out.ImageBytes += len(content)
 				out.Bytes += len(content)
 			}
 			continue

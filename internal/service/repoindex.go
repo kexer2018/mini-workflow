@@ -361,8 +361,11 @@ func (s *Service) indexBranchForRun(run model.Run) string {
 
 // ensureRepoIndex schedules a repo_index run for the repository's default (or
 // requirement-bound first) branch.
-func (s *Service) ensureRepoIndex(repoID string) {
-	s.enqueueRepoIndex(repoID, "", "", s.actorUsername())
+func (s *Service) ensureRepoIndex(repoID, requester string) {
+	if strings.TrimSpace(requester) == "" {
+		return
+	}
+	s.enqueueRepoIndex(repoID, "", "", requester)
 }
 
 func (s *Service) enqueueRepoIndex(repoID, reqID, branch, requester string) {
@@ -376,7 +379,7 @@ func (s *Service) enqueueRepoIndex(repoID, reqID, branch, requester string) {
 	if strings.TrimSpace(branch) == "" {
 		branch = s.indexBranch(repo, reqID)
 	}
-	if s.activeRunExists(model.RunKindRepoIndex, "", "", "", repoID, "") {
+	if strings.TrimSpace(requester) == "" || s.activeRunExists(model.RunKindRepoIndex, "", "", "", repoID, "") {
 		return
 	}
 	status, indexedAt := s.snapshotStatus(repoID, branch)
@@ -385,11 +388,13 @@ func (s *Service) enqueueRepoIndex(repoID, reqID, branch, requester string) {
 			return
 		}
 	}
-	s.setRepoSnapshotStatus(repoID, branch, "queued", "")
-	_, _, _ = s.enqueueRun(enqueueOpts{
+	if _, _, err := s.enqueueRun(enqueueOpts{
 		Kind: model.RunKindRepoIndex, RequirementID: reqID, RepositoryID: repoID, Branch: branch,
 		Requester: requester, Summary: "仓库索引: " + repo.Name + "@" + branch,
-	})
+	}); err != nil {
+		return
+	}
+	s.setRepoSnapshotStatus(repoID, branch, "queued", "")
 }
 
 func (s *Service) ensureRequirementRepoIndex(reqID, requester string) {
@@ -475,9 +480,16 @@ func (s *Service) completeRepoIndex(run model.Run) error {
 	branch := s.indexBranchForRun(run)
 	ctx, cancel := s.runContext(run.ID, repoIndexTimeout)
 	defer cancel()
-	commit, treeDir, err := s.ensureRepoTree(ctx, c, repo, branch)
+	commit, treeDir, release, err := s.acquireRepoTree(ctx, c, repo, branch)
 	if err != nil {
 		return err
+	}
+	defer release()
+	treeBytes := int64(0)
+	if meta, ok := readRepoCacheMeta(treeDir); ok {
+		treeBytes = meta.SizeBytes
+	} else {
+		treeBytes = dirSize(treeDir)
 	}
 	s.emitRunProgress(run, 2, "扫描共享源码树并提取符号")
 	candidates, err := selectIndexCandidates(ctx, treeDir)
@@ -533,7 +545,7 @@ func (s *Service) completeRepoIndex(run model.Run) error {
 	}
 	_, _ = s.DB.Exec(`UPDATE repositories SET readme_summary=?, top_files=? WHERE id=?`, readmeSummary, jstr(topFiles), repo.ID)
 	s.auditAs(run.Requester, "repo.index", "repository", repo.ID, map[string]any{
-		"files": len(files), "branch": branch, "commit_sha": commit, "tree_bytes": dirSize(treeDir),
+		"files": len(files), "branch": branch, "commit_sha": commit, "tree_bytes": treeBytes,
 	})
 	indexDuration := int64(0)
 	if run.StartedAt != "" {
@@ -542,7 +554,7 @@ func (s *Service) completeRepoIndex(run model.Run) error {
 	s.mergeRunMeta(run.ID, map[string]any{
 		"repo_index": map[string]any{
 			"branch": branch, "commit_sha": commit, "files": len(files),
-			"tree_bytes": dirSize(treeDir), "duration_ms": indexDuration,
+			"tree_bytes": treeBytes, "duration_ms": indexDuration,
 		},
 	})
 	s.runEmitSucceeded(run, map[string]any{

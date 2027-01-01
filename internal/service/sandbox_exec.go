@@ -146,8 +146,9 @@ type cloneAuth struct {
 }
 
 func (s *Service) cloneAuthForRepo(requester string, repo model.Repository, c *giteaClient) cloneAuth {
-	if strings.TrimSpace(requester) == "" {
-		requester = s.actorUsername()
+	requester = strings.TrimSpace(requester)
+	if requester == "" {
+		return cloneAuth{}
 	}
 	a := cloneAuth{username: requester, baseURL: s.giteaTransportURL(c.baseURL), token: c.token}
 	var dbBase, dbToken string

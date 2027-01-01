@@ -64,11 +64,15 @@ func (s *Service) llmConfigured() bool {
 	if llmConfigured() {
 		return true
 	}
-	var n int
-	_ = s.DB.QueryRow(`SELECT count(*) FROM assistant_profiles WHERE username=? AND api_key<>''`, s.actorUsername()).Scan(&n)
-	if n > 0 {
-		return true
+	username := s.actorUsername()
+	if username != "" {
+		var n int
+		_ = s.DB.QueryRow(`SELECT count(*) FROM assistant_profiles WHERE username=? AND api_key<>''`, username).Scan(&n)
+		if n > 0 {
+			return true
+		}
 	}
+	var n int
 	_ = s.DB.QueryRow(`SELECT count(*) FROM assistants WHERE api_key<>''`).Scan(&n)
 	return n > 0
 }
@@ -193,6 +197,13 @@ func (l *llmClient) complete(system, user string) (string, error) {
 }
 
 func (l *llmClient) completeWithImages(ctx context.Context, system, user string, images []llmImage) (string, error) {
+	totalImageBytes := 0
+	for _, img := range images {
+		totalImageBytes += len(img.Data)
+	}
+	if totalImageBytes > decomposeMaxVisionBytes {
+		return "", errf(http.StatusBadRequest, "VISION_TOO_LARGE", "图片附件总大小超过上限")
+	}
 	var endpoint string
 	var body map[string]any
 	headers := map[string]string{"Content-Type": "application/json"}

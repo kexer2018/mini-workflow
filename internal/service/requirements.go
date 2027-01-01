@@ -708,20 +708,14 @@ func (s *Service) validateRepoBindings(repoBindings []RepoBindingInput) ([]RepoB
 			branches = append(branches, br)
 		}
 		if len(branches) == 0 {
-			return nil, errf(http.StatusBadRequest, "BRANCH_REQUIRED", "请为仓库选择至少一个分支: "+rid)
+			return nil, errf(http.StatusBadRequest, "BRANCH_REQUIRED", "请为仓库选择一个分支: "+rid)
+		}
+		if len(branches) > 1 {
+			return nil, errf(http.StatusBadRequest, "MULTIPLE_BRANCHES_UNSUPPORTED", "每个仓库只能绑定一个分支,多分支需求请拆分为多个需求: "+rid)
 		}
 		if idx, ok := seenRepo[rid]; ok {
-			for _, br := range branches {
-				merged := false
-				for _, ex := range bindings[idx].Branches {
-					if ex == br {
-						merged = true
-						break
-					}
-				}
-				if !merged {
-					bindings[idx].Branches = append(bindings[idx].Branches, br)
-				}
+			if bindings[idx].Branches[0] != branches[0] {
+				return nil, errf(http.StatusBadRequest, "MULTIPLE_BRANCHES_UNSUPPORTED", "每个仓库只能绑定一个分支,多分支需求请拆分为多个需求: "+rid)
 			}
 			continue
 		}
@@ -1445,12 +1439,17 @@ type CommentQuery struct {
 	ScopeID       string
 	Limit         int
 	BeforeID      string
+	AfterID       string
 }
 
 type CommentPage struct {
-	Items      []model.Comment `json:"items"`
-	NextCursor string          `json:"next_cursor,omitempty"`
-	HasMore    bool            `json:"has_more"`
+	Items         []model.Comment `json:"items"`
+	NextCursor    string          `json:"next_cursor,omitempty"`
+	HasMore       bool            `json:"has_more"`
+	NewerCursor   string          `json:"newer_cursor,omitempty"`
+	HasMoreNewer  bool            `json:"has_more_newer"`
+	Total         int             `json:"total"`
+	ActivityCount int             `json:"activity_count"`
 }
 
 type CommentCreateResult struct {
@@ -1481,6 +1480,9 @@ func (s *Service) ListComments(q CommentQuery) ([]model.Comment, error) {
 }
 
 func (s *Service) ListCommentsPage(q CommentQuery) (CommentPage, error) {
+	if q.BeforeID != "" && q.AfterID != "" {
+		return CommentPage{}, errf(http.StatusBadRequest, "INVALID_CURSOR", "before 和 after 不能同时使用")
+	}
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 200
@@ -1488,31 +1490,34 @@ func (s *Service) ListCommentsPage(q CommentQuery) (CommentPage, error) {
 	if limit > 500 {
 		limit = 500
 	}
-	var rows *sql.Rows
-	var err error
+	baseWhere := `WHERE scope_type=? AND scope_id=?`
+	baseArgs := []any{q.ScopeType, q.ScopeID}
 	if q.RequirementID != "" {
-		query := `SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments
-			WHERE ((scope_type='requirement' AND scope_id=?) OR (scope_type='task' AND scope_id IN (SELECT id FROM tasks WHERE requirement_id=?)))`
-		args := []any{q.RequirementID, q.RequirementID}
-		if q.BeforeID != "" {
-			query += ` AND rowid < COALESCE((SELECT rowid FROM comments WHERE id=?), 9223372036854775807)`
-			args = append(args, q.BeforeID)
-		}
-		query += ` ORDER BY rowid DESC LIMIT ?`
-		args = append(args, limit+1)
-		rows, err = s.DB.Query(query, args...)
-	} else {
-		query := `SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments
-			WHERE scope_type=? AND scope_id=?`
-		args := []any{q.ScopeType, q.ScopeID}
-		if q.BeforeID != "" {
-			query += ` AND rowid < COALESCE((SELECT rowid FROM comments WHERE id=?), 9223372036854775807)`
-			args = append(args, q.BeforeID)
-		}
-		query += ` ORDER BY rowid DESC LIMIT ?`
-		args = append(args, limit+1)
-		rows, err = s.DB.Query(query, args...)
+		baseWhere = `WHERE ((scope_type='requirement' AND scope_id=?) OR (scope_type='task' AND scope_id IN (SELECT id FROM tasks WHERE requirement_id=?)))`
+		baseArgs = []any{q.RequirementID, q.RequirementID}
 	}
+	page := CommentPage{}
+	if err := s.DB.QueryRow(`SELECT count(*), COALESCE(SUM(CASE WHEN author_type='system' THEN 1 ELSE 0 END),0) FROM comments `+baseWhere, baseArgs...).Scan(&page.Total, &page.ActivityCount); err != nil {
+		return CommentPage{}, err
+	}
+	query := `SELECT id,scope_type,scope_id,author_type,author_key,author_name,author_bot,state,run_id,reply_to_id,payload,created_at FROM comments ` + baseWhere
+	args := append([]any{}, baseArgs...)
+	ascending := false
+	switch {
+	case q.AfterID != "":
+		query += ` AND rowid > COALESCE((SELECT rowid FROM comments WHERE id=?), 0)`
+		args = append(args, q.AfterID)
+		query += ` ORDER BY rowid ASC LIMIT ?`
+		ascending = true
+	case q.BeforeID != "":
+		query += ` AND rowid < COALESCE((SELECT rowid FROM comments WHERE id=?), 9223372036854775807)`
+		args = append(args, q.BeforeID)
+		query += ` ORDER BY rowid DESC LIMIT ?`
+	default:
+		query += ` ORDER BY rowid DESC LIMIT ?`
+	}
+	args = append(args, limit+1)
+	rows, err := s.DB.Query(query, args...)
 	if err != nil {
 		return CommentPage{}, err
 	}
@@ -1539,17 +1544,28 @@ func (s *Service) ListCommentsPage(q CommentQuery) (CommentPage, error) {
 		comments = append(comments, c)
 	}
 	rows.Close()
-	hasMore := len(comments) > limit
-	if hasMore {
-		comments = comments[:limit]
+	hasMore := false
+	if ascending {
+		if len(comments) > limit {
+			page.HasMoreNewer = true
+			comments = comments[:limit]
+		}
+	} else {
+		hasMore = len(comments) > limit
+		if hasMore {
+			comments = comments[:limit]
+		}
+		// reverse DESC -> chronological ASC
+		for i, j := 0, len(comments)-1; i < j; i, j = i+1, j-1 {
+			comments[i], comments[j] = comments[j], comments[i]
+		}
 	}
-	// reverse DESC -> chronological ASC
-	for i, j := 0, len(comments)-1; i < j; i, j = i+1, j-1 {
-		comments[i], comments[j] = comments[j], comments[i]
-	}
-	nextCursor := ""
+	page.HasMore = hasMore
 	if hasMore && len(comments) > 0 {
-		nextCursor = comments[0].ID
+		page.NextCursor = comments[0].ID
+	}
+	if len(comments) > 0 {
+		page.NewerCursor = comments[len(comments)-1].ID
 	}
 	byID := map[string]model.Comment{}
 	repliesByTarget := map[string][]model.ReplyRef{}
@@ -1615,7 +1631,8 @@ func (s *Service) ListCommentsPage(q CommentQuery) (CommentPage, error) {
 	if comments == nil {
 		comments = []model.Comment{}
 	}
-	return CommentPage{Items: comments, NextCursor: nextCursor, HasMore: hasMore}, nil
+	page.Items = comments
+	return page, nil
 }
 
 type commentTaskBasic struct {

@@ -135,7 +135,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/runs/{id}", s.handleRunDetail)
 	s.mux.HandleFunc("POST /api/runs/{id}/cancel", s.handleCancelRun)
 	s.mux.HandleFunc("GET /api/host/status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svcFor(r).HostStatus()) })
-	s.mux.HandleFunc("GET /api/metrics", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.svcFor(r).Metrics()) })
+	s.mux.HandleFunc("GET /api/metrics", s.handleMetrics)
 
 	// repos
 	s.mux.HandleFunc("GET /api/repos", s.handleListRepos)
@@ -565,6 +565,15 @@ func (s *Server) handleTaskCreatePR(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, pr)
 }
 
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	svc := s.svcFor(r)
+	if svc.Me().Role != "admin" {
+		writeError(w, &service.APIError{Status: http.StatusForbidden, Code: "ADMIN_REQUIRED", Message: "仅管理员可查看运行指标"})
+		return
+	}
+	writeJSON(w, 200, svc.Metrics())
+}
+
 // ---------- comments ----------
 func (s *Server) handleListComments(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -574,6 +583,7 @@ func (s *Server) handleListComments(w http.ResponseWriter, r *http.Request) {
 		ScopeID:       r.URL.Query().Get("scope_id"),
 		Limit:         limit,
 		BeforeID:      r.URL.Query().Get("before"),
+		AfterID:       r.URL.Query().Get("after"),
 	}
 	if q.RequirementID == "" && q.ScopeType == "" {
 		writeError(w, &service.APIError{Status: 400, Code: "MISSING_SCOPE", Message: "需要 requirement_id 或 scope_type/scope_id"})

@@ -183,13 +183,21 @@ docker build -t wb-sandbox:v1.4.2 -f deploy/sandbox/Dockerfile deploy/sandbox
 | `WB_SANDBOX_MAX_REPAIR` | `2` | 测试失败后回传模型修复的最大次数；设为 `0` 关闭自动修复 |
 | `WB_SANDBOX_UID` / `WB_SANDBOX_GID` | 宿主当前用户 | Docker 容器内运行 UID/GID |
 | `WB_SANDBOX_GIT_INSECURE_TLS` | `0` | `1` 时宿主 git clone 跳过 TLS 校验（自签证书内网 Gitea 用） |
+| `WB_WORKER_ID` | `worker-1` | 单实例 worker 标识；多实例部署必须唯一，启动时只回收本 worker 的残留 running |
+| `WB_RUN_HEARTBEAT_SEC` | `15` | 运行中 run 心跳刷新间隔 |
+| `WB_RUN_STALE_SEC` | `120` | run 心跳超时回收阈值 |
+| `WB_REPO_CACHE_TTL_SEC` | `86400` | 共享仓库缓存 TTL |
+| `WB_REPO_CACHE_MAX_MB` | `2048` | 共享仓库缓存容量预算 |
+| `WB_REPO_CACHE_MATERIALIZE` | `copy` | 工作区物化方式：`copy`（安全默认）/ `hardlink`（仅容器只读挂载建议） |
+| `WB_REPO_FETCH_CONCURRENCY` | `2` | 归档下载/解压并发信号量 |
 
 ### 当前限制
 
 - Docker Runtime 通过 Docker Engine API（unix socket）实现；本地开发机无 Docker daemon 时会显示降级提示，而不是假装容器运行；
 - Process 兜底仅隔离工作目录，不隔离文件系统/网络/进程权限，**不能作为生产隔离**；
 - 开发助手目前通过结构化 JSON 变更 + 沙箱测试/修复闭环执行，尚未接入通用多轮 tool-calling 循环（`sandbox_exec` 工具由宿主编排调用）；
-- `dsh` 需求拆解仍是宿主只读工作区进程（P2 再容器化）；进程仅继承白名单环境变量（不透传 Gitea/LLM 凭据），临时工作区位于受管 `data/workspaces/_decompose/`；本机 `dsh` 版本需支持 headless JSON 协议（`>= 0.4`），不满足时会降级到基础拆解并在评论显示 `fallback_reason`；
+- `dsh` 需求拆解仍是宿主只读工作区进程（P2 再容器化）；进程仅继承白名单环境变量（不透传 Gitea/LLM 凭据），临时工作区位于受管 `data/workspaces/_decompose/`；本机 `dsh` 版本需支持 headless JSON 协议（`>= 0.4`），不满足时会降级到基础拆解并在评论显示 `fallback_reason` 与 `degraded` 标记；
+- 同一需求内每个仓库只允许绑定一个分支（API 校验 `MULTIPLE_BRANCHES_UNSUPPORTED`）；历史多分支需求暂按第一个分支拆解并显示警告；
 - 未设置 `WB_DSH_BIN` 时需求拆解只使用仓库索引摘要（路径/类型/摘要/符号 + README 摘要），不读取源码正文，也不会伪造 evidence；LLM 降级路径与 DSH 共用同一可行性/粒度/验收契约；
 - Gitea commit status 仅投影读取，rerun/日志仍需在 Gitea 侧操作。
 
@@ -203,13 +211,24 @@ docker build -t wb-sandbox:v1.4.2 -f deploy/sandbox/Dockerfile deploy/sandbox
 
 ### 需求助手性能与可靠性优化（v1.7）
 
-- **共享提交级仓库缓存**：`data/workspaces/_repo_cache/<repo>/<commit>/` 只下载/解压一次分支归档，`repo_index` 与 DSH 拆解复用同一份源码树；下载流式落盘，解压后以硬链接物化到每次 run 的工作区，按 `repo_id + branch + commit_sha` 隔离，按 TTL/容量预算清理；
+- **共享提交级仓库缓存**：`data/workspaces/_repo_cache/<repo>/<commit>/` 只下载/解压一次分支归档，`repo_index` 与 DSH 拆解复用同一份源码树；下载流式落盘，解压后以 copy 物化到每次 run 的工作区（可显式切换 hardlink），按 `repo_id + branch + commit_sha` 隔离，按 TTL/容量预算清理；
 - **仓库索引**：改为从共享源码树本地扫描（top-K 堆选 48 个文件），不再逐文件请求 Gitea；整体 2 分钟超时 + 取消；DSH 模式跳过 `repo_index` 排队等待，不再重复下载；
 - **拆解原子发布**：任务批量插入与评论完成在同一事务；`(source_run_id, source_seq)` 唯一索引防重放；active run 由数据库部分唯一索引保证同一目标只有一个拆解/索引/实现/评审 run；
 - **统一拆解契约**：DSH、LLM、heuristic 三条路径都校验可行性、任务数、规模估算、拆分理由、验收标准与 evidence；LLM 证据只能引用已索引文件，无快照时禁止伪造；
-- **上下文与资源边界**：System Prompt / Skill / 仓库摘要 / 附件正文按 token 预算裁剪；解析后的附件文本注入 prompt，需求助手支持 vision 时附带图片（最多 4 张，单张 ≤5MB）；DSH 事件行 2MB 上限、工具调用只保留计数与最近 64 个；上下文超时覆盖归档下载/解压/索引/LLM 调用，取消会传播；
+- **上下文与资源边界**：System Prompt / Skill / 仓库摘要 / 附件正文按 token 预算裁剪；解析后的附件文本注入 prompt，需求助手支持 vision 时附带图片（最多 4 张、单张 ≤2MB、总计 ≤4MB）；DSH 事件行 2MB 上限、工具调用只保留计数与最近 64 个；上下文超时覆盖归档下载/解压/索引/LLM 调用，取消会传播；
 - **请求隔离与读路径**：HTTP 请求使用 per-request `Service` 视图，后台 run 只使用 `run.Requester`，并发请求不再串用户或 Gitea token；需求列表任务/PR/评论批量查询，评论时间线分页（`limit`/`before` 返回 `next_cursor`/`has_more`）并批量回填任务/运行摘要；
 - **可观测**：`GET /api/metrics` 返回拆解引擎分布、平均耗时/任务数、fallback、附件/vision、仓库索引耗时/文件数/树大小、缓存条目与字节数；每次 run 的 `meta` 记录精简指标；
+
+### 生产化加固（v1.8）
+
+- **崩溃恢复**：运行中的 run 每 15s 刷新 `heartbeat_at`；进程启动时立即回收本 worker 残留 running，运行中周期回收心跳超时 run（CAS 状态转换），同时释放沙箱槽位、结束占位评论、回滚 `fix_findings` 并推送 SSE；终态写入都带 `status='running'` CAS，避免迟到结果覆盖已回收 run；
+- **事务入队**：`agent_runs` + 占位评论在同一事务创建，唯一冲突映射为具体活跃 run 错误码；
+- **迁移版本化**：新增 `schema_migrations`，旧库迁移与索引对齐只执行一次；
+- **缓存生命周期**：共享缓存改为带 pin/refcount 与 singleflight 的 entry 管理器，索引/物化期间禁止 GC 删除；默认使用 copy 物化（避免 hardlink 共享写风险），`hardlink` 仅在容器只读挂载场景显式开启；缓存元数据 `meta.json` 记录大小/文件数供 metrics 读取，不再每次递归扫描；归档下载/解压受并发信号量与磁盘预算约束；
+- **边界语义**：需求创建/编辑限制每个仓库只能绑定一个分支，历史多分支需求拆解时仅使用第一个分支并在拆解评论中输出警告；DSH 降级到 LLM/heuristic 时评论 payload 标记 `degraded=true`，必要时触发一次仓库索引刷新；
+- **评论分页**：`GET /api/comments` 支持 `before` / `after` 双向游标并返回 `total` / `activity_count`，需求页与 PR 页统一使用按 id 合并的时间线；
+- **指标与身份**：`GET /api/metrics` 仅 admin 可访问并做 10s 缓存；移除 root Service 默认 `kexer/admin` 与实际未使用的 `SetRequestAuth`，后台任务必须显式携带 requester；
+
 
 ## 本地 OrbStack 一键部署（推荐）
 
@@ -368,7 +387,7 @@ docs/                       设计、技术、后端取数、前端实现与评�
 - 需求：`GET/POST /api/requirements`、`GET /api/requirements/{id}`、`POST /api/requirements/{id}/tasks`、`POST /api/requirements/{id}/bindings`
 - 任务：`GET /api/tasks`、`GET/PATCH/DELETE /api/tasks/{id}`、`POST /api/tasks/{id}/runs`、`POST /api/tasks/{id}/sync-issues`
 - 评论：`GET /api/comments?requirement_id=` 或 `?scope_type=&scope_id=`、`POST /api/comments`
-- 指标：`GET /api/metrics`（拆解/索引/缓存/队列运行统计，需登录）
+- 指标：`GET /api/metrics`（拆解/索引/缓存/队列运行统计，仅 admin）
 - PR：`GET /api/pulls`、`GET /api/pulls/{id}`、`GET /api/pulls/{id}/diff`、`POST /api/pulls/{id}/refresh|fix-findings|merge|checks/rerun`、`POST /api/findings/{id}/resolve|dismiss|reopen`
 - 运行队列：`GET /api/runs?view=board&terminal_limit=8`、`GET /api/runs/{id}`、`POST /api/runs/{id}/cancel`、`GET /api/host/status`
 - 仓库：`GET /api/repos?include=branches,prs`、`GET /api/repos/{id}/branches`、`GET /api/repos/{id}/clone-url`、`POST /api/repos/{id}/pull-requests`
