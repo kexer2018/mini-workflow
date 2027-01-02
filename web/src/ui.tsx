@@ -366,8 +366,75 @@ export function PageHead({ title, sub, actions }: { title: string; sub?: string;
   );
 }
 
+export const LIST_PAGE_SIZE = 10;
+
+export function fmtTimeoutSec(sec: number | undefined, inheritLabel = '继承默认'): string {
+	if (!sec || sec <= 0) return inheritLabel;
+	if (sec % 60 === 0) return `${sec / 60} 分钟`;
+	return `${sec} 秒`;
+}
+
+export function timeoutSourceLabel(source?: string): string {
+	switch (source) {
+		case 'run_override':
+			return '本次派发覆盖';
+		case 'task':
+			return '任务设置';
+		case 'global_default':
+			return '全局默认';
+		case 'ai':
+			return 'AI 建议';
+		case 'suggested':
+			return '系统建议';
+		case 'manual':
+			return '手动设置';
+		default:
+			return source || '';
+	}
+}
+
+export function Pager({
+	page, totalPages, total, pageSize, onChange, unit = '条', compact = false, standalone = false,
+}: {
+	page: number; totalPages: number; total: number; pageSize: number;
+	onChange: (page: number) => void; unit?: string; compact?: boolean; standalone?: boolean;
+}) {
+	const pages = Math.max(1, totalPages || Math.ceil(total / Math.max(1, pageSize)));
+	if (total <= pageSize && pages <= 1) return null;
+	const current = Math.min(Math.max(1, page), pages);
+	const candidates = new Set<number>([1, pages, current, current - 1, current + 1]);
+	if (current <= 3) candidates.add(2);
+	if (current >= pages - 2) candidates.add(pages - 1);
+	const sorted = [...candidates].filter((n) => n >= 1 && n <= pages).sort((a, b) => a - b);
+	const items: (number | string)[] = [];
+	let last = 0;
+	for (const n of sorted) {
+		if (last && n - last > 1) items.push(`gap-${last}`);
+		items.push(n);
+		last = n;
+	}
+	return (
+		<div className={`pager${compact ? ' compact' : ''}${standalone ? ' standalone' : ''}`} role="navigation" aria-label="分页">
+			<span className="pager-info">共 {total} {unit} · 第 {current} / {pages} 页</span>
+			<div className="pager-actions">
+				<button type="button" className="pager-btn" disabled={current <= 1} onClick={() => onChange(current - 1)} aria-label="上一页">上一页</button>
+				{items.map((it) => typeof it === 'number' ? (
+					<button
+						key={`p-${it}`}
+						type="button"
+						className={`pager-btn pager-num${it === current ? ' current' : ''}`}
+						aria-current={it === current ? 'page' : undefined}
+						onClick={() => { if (it !== current) onChange(it); }}
+					>{it}</button>
+				) : <span className="pager-gap" key={it}>…</span>)}
+				<button type="button" className="pager-btn" disabled={current >= pages} onClick={() => onChange(current + 1)} aria-label="下一页">下一页</button>
+			</div>
+		</div>
+	);
+}
+
 export function Empty({ children, small }: { children: ReactNode; small?: boolean }) {
-  return <div className={`empty ${small ? 'small' : ''}`}>{children}</div>;
+	return <div className={`empty ${small ? 'small' : ''}`}>{children}</div>;
 }
 
 export function HelpTip({ text }: { text: string }) {

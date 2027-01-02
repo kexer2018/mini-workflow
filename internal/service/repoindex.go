@@ -301,7 +301,11 @@ func readIndexFile(treeDir, rel string) ([]byte, error) {
 }
 
 func (s *Service) dshEnabled() bool {
-	return strings.TrimSpace(s.Config.DSHBin) != ""
+	mode := strings.ToLower(strings.TrimSpace(s.Config.DSHDecomposeMode))
+	if mode == "" {
+		mode = "dsh"
+	}
+	return mode != "llm"
 }
 
 func uniqueBranches(repo model.Repository) []string {

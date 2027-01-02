@@ -78,6 +78,13 @@ func TestOpenCreatesActiveRunAndSourceSeqIndexes(t *testing.T) {
 	if _, err := st.DB.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,created_at,queued_at,pull_request_id) VALUES('f2','implement','fix_findings','dev','u','queued',?,?,'pr-1')`, now, now); err == nil {
 		t.Fatal("expected active fix_findings unique index to reject duplicate")
 	}
+	// continue_pr and fix_findings share one active-run lock per PR.
+	if _, err := st.DB.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,created_at,queued_at,pull_request_id) VALUES('c1','implement','continue_pr','dev','u','queued',?,?,'pr-2')`, now, now); err != nil {
+		t.Fatalf("insert continue_pr: %v", err)
+	}
+	if _, err := st.DB.Exec(`INSERT INTO agent_runs(id,kind,mode,assistant_key,requester,status,created_at,queued_at,pull_request_id) VALUES('f3','implement','fix_findings','dev','u','queued',?,?,'pr-2')`, now, now); err == nil {
+		t.Fatal("fix_findings must not coexist with active continue_pr on same PR")
+	}
 	var versions int
 	if err := st.DB.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&versions); err != nil || versions != currentSchemaVersion {
 		t.Fatalf("schema migrations recorded=%d err=%v, want %d", versions, err, currentSchemaVersion)

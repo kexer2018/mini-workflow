@@ -6,13 +6,22 @@ import (
 	"time"
 )
 
-const currentSchemaVersion = 2
+const currentSchemaVersion = 5
 
 func (s *Store) runMigrations() error {
 	if err := s.applyMigration(1, migrateRepoSnapshotsKeyTx); err != nil {
 		return err
 	}
 	if err := s.applyMigration(2, migrateActiveRunIndexesTx); err != nil {
+		return err
+	}
+	if err := s.applyMigration(3, migrateContinuePRIndexTx); err != nil {
+		return err
+	}
+	if err := s.applyMigration(4, migrateRunLogColumnsTx); err != nil {
+		return err
+	}
+	if err := s.applyMigration(5, migrateTestTimeoutColumnsTx); err != nil {
 		return err
 	}
 	return nil
@@ -84,6 +93,109 @@ func migrateRepoSnapshotsKeyTx(tx *sql.Tx) error {
 		return err
 	}
 	return nil
+}
+
+// migrateRunLogColumnsTx adds run log lifecycle flags to legacy databases.
+func migrateRunLogColumnsTx(tx *sql.Tx) error {
+	rows, err := tx.Query(`PRAGMA table_info(agent_runs)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt any
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+			existing[name] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, c := range []struct {
+		name string
+		ddl  string
+	}{
+		{"logs_expired", "logs_expired INTEGER NOT NULL DEFAULT 0"},
+		{"logs_truncated", "logs_truncated INTEGER NOT NULL DEFAULT 0"},
+		{"logs_omitted", "logs_omitted INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if existing[c.name] {
+			continue
+		}
+		if _, err := tx.Exec("ALTER TABLE agent_runs ADD COLUMN " + c.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateTestTimeoutColumnsTx adds per-repo/task test timeout settings.
+func migrateTestTimeoutColumnsTx(tx *sql.Tx) error {
+	specs := []struct {
+		table  string
+		column string
+		ddl    string
+	}{
+		{"tasks", "test_timeout_sec", "test_timeout_sec INTEGER NOT NULL DEFAULT 0"},
+		{"tasks", "suggested_test_timeout_sec", "suggested_test_timeout_sec INTEGER NOT NULL DEFAULT 0"},
+		{"tasks", "test_timeout_source", "test_timeout_source TEXT NOT NULL DEFAULT ''"},
+		{"tasks", "test_timeout_reason", "test_timeout_reason TEXT NOT NULL DEFAULT ''"},
+	}
+	existing := map[string]map[string]bool{}
+	for _, spec := range specs {
+		cols, ok := existing[spec.table]
+		if !ok {
+			cols = map[string]bool{}
+			rows, err := tx.Query(`PRAGMA table_info(` + spec.table + `)`)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var cid, notnull, pk int
+				var name, ctype string
+				var dflt any
+				if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+					cols[name] = true
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+			existing[spec.table] = cols
+		}
+		if cols[spec.column] {
+			continue
+		}
+		if _, err := tx.Exec("ALTER TABLE " + spec.table + " ADD COLUMN " + spec.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateContinuePRIndexTx shares one active-run lock per PR between
+// fix_findings and continue_pr.
+func migrateContinuePRIndexTx(tx *sql.Tx) error {
+	// fix_findings and continue_pr both append commits to an existing PR branch;
+	// they must share one active-run lock per PR.
+	if _, err := tx.Exec(`UPDATE agent_runs SET status='failed', error='legacy duplicate active PR implement run', ended_at=created_at
+		WHERE status IN ('queued','running') AND kind='implement' AND mode IN ('fix_findings','continue_pr') AND pull_request_id<>''
+		AND rowid NOT IN (SELECT MIN(rowid) FROM agent_runs WHERE status IN ('queued','running') AND kind='implement' AND mode IN ('fix_findings','continue_pr') GROUP BY pull_request_id)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_runs_active_fix_findings`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_active_pr_impl
+		ON agent_runs(pull_request_id)
+		WHERE kind='implement' AND mode IN ('fix_findings','continue_pr') AND status IN ('queued','running') AND pull_request_id<>''`)
+	return err
 }
 
 // migrateActiveRunIndexesTx runs once, aligns active-run uniqueness with the

@@ -10,8 +10,10 @@ import {
   Empty,
   HelpTip,
   Markdown,
+  LIST_PAGE_SIZE,
   Modal,
   PageHead,
+  Pager,
   SEVERITY_META,
   VERDICT_LABEL,
   fmtDateTime,
@@ -19,7 +21,7 @@ import {
   toast,
 } from '../ui';
 
-type PullsResponse = { items: PullRequest[] };
+type PullsResponse = { items: PullRequest[]; total: number; page: number; page_size: number; total_pages: number };
 
 function pullStateInfo(state: string): [string, string] {
   if (state === 'merged') return ['已合并', 'green'];
@@ -52,9 +54,10 @@ function checksMini(pr: PullRequest) {
 
 // ---------------- list ----------------
 export function PullsPage() {
+  const [page, setPage] = useState(1);
   const { data, isLoading } = useQuery({
-    queryKey: ['pulls'],
-    queryFn: () => api<PullsResponse>('/api/pulls'),
+    queryKey: ['pulls', page],
+    queryFn: () => api<PullsResponse>(`/api/pulls?page=${page}&page_size=${LIST_PAGE_SIZE}`),
   });
   const items = data?.items || [];
   return (
@@ -93,6 +96,7 @@ export function PullsPage() {
           })}
         </div>
       )}
+      <Pager standalone page={data?.page ?? page} totalPages={data?.total_pages ?? 1} total={data?.total ?? 0} pageSize={data?.page_size ?? LIST_PAGE_SIZE} onChange={setPage} />
     </>
   );
 }
@@ -211,6 +215,20 @@ export function PullDetailPage() {
       });
       await refresh();
     });
+
+  const continuePR = () => {
+    const instruction = window.prompt('输入继续修改当前 PR 的指令（开发助手将追加一个 fast-forward commit，不新建 PR）');
+    if (!instruction || !instruction.trim()) return;
+    void action('continue-pr', async () => {
+      await api(`/api/pulls/${id}/continue-pr`, {
+        method: 'POST',
+        body: { instruction: instruction.trim() },
+        idempotencyKey: uidempotencyKey(),
+      });
+      toast.info('已交给开发助手继续修改当前 PR，完成前旧评审会自动变为 stale');
+      await refresh();
+    });
+  };
 
   const submitComment = async () => {
     const text = draft.trim();
@@ -438,6 +456,7 @@ export function PullDetailPage() {
               <span className="quick-label">快捷指令</span>
               <button type="button" className="btn ai small" onClick={() => quickComment(`@评审助手 评审 PR #${pr.number}`)} disabled={busy === 'quick-comment'}>@评审助手 评审 PR</button>
               <button type="button" className="btn ai small" onClick={() => quickComment('@运维助手 诊断 CI 失败')} disabled={busy === 'quick-comment'}>@运维助手 诊断 CI 失败</button>
+              <button type="button" className="btn ai small" onClick={continuePR} disabled={busy === 'continue-pr'}>@开发助手 继续修改 PR</button>
             </div>
 	            <div className="timeline">
 	              {commentsHasMore && (

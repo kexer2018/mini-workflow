@@ -83,8 +83,25 @@ func main() {
 
 	cfg := service.DefaultConfig()
 	cfg.WorkerID = envOr("WB_WORKER_ID", cfg.WorkerID)
-	cfg.DSHBin = os.Getenv("WB_DSH_BIN")
 	cfg.DSHTimeout = envDurationSeconds("WB_DSH_TIMEOUT_SEC", cfg.DSHTimeout)
+	cfg.DSHDecomposeMode = envOr("WB_DSH_DECOMPOSE", cfg.DSHDecomposeMode)
+	cfg.DSHDevBin = envOr("WB_DSH_DEV_BIN", cfg.DSHDevBin)
+	cfg.DSHNetwork = envOr("WB_DSH_NETWORK", cfg.DSHNetwork)
+	cfg.DSHHostGateway = envOr("WB_DSH_HOST_GATEWAY", cfg.DSHHostGateway)
+	if v, nerr := strconv.Atoi(strings.TrimSpace(os.Getenv("WB_DSH_DEV_TMPFS_MB"))); nerr == nil && v > 0 {
+		cfg.DSHDevTmpfsMB = v
+	}
+	cfg.DSHEgressMode = envOr("WB_DSH_EGRESS_MODE", cfg.DSHEgressMode)
+	cfg.DSHEgressNetwork = envOr("WB_DSH_EGRESS_NETWORK", cfg.DSHEgressNetwork)
+	cfg.DSHEgressAllowPrivate = strings.TrimSpace(os.Getenv("WB_DSH_EGRESS_ALLOW_PRIVATE")) == "1"
+	if rawAllow := strings.TrimSpace(os.Getenv("WB_DSH_EGRESS_ALLOW")); rawAllow != "" {
+		for _, part := range strings.Split(rawAllow, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				cfg.DSHEgressAllow = append(cfg.DSHEgressAllow, part)
+			}
+		}
+	}
+	cfg.DevAgentMode = envOr("WB_DEV_AGENT", cfg.DevAgentMode)
 	cfg.SandboxMode = envOr("WB_SANDBOX_MODE", cfg.SandboxMode)
 	cfg.SandboxNetwork = envOr("WB_SANDBOX_NETWORK", cfg.SandboxNetwork)
 	cfg.SandboxWorkspaceRoot = envOr("WB_SANDBOX_WORKSPACE_ROOT", cfg.SandboxWorkspaceRoot)
@@ -92,6 +109,9 @@ func main() {
 	cfg.SandboxSocket = os.Getenv("WB_SANDBOX_SOCKET")
 	cfg.SandboxTestCmd = os.Getenv("WB_SANDBOX_TEST_CMD")
 	cfg.SandboxExecTimeout = envDurationSeconds("WB_SANDBOX_EXEC_TIMEOUT_SEC", cfg.SandboxExecTimeout)
+	cfg.SandboxTestTimeout = envDurationSeconds("WB_SANDBOX_TEST_TIMEOUT_SEC", cfg.SandboxTestTimeout)
+	cfg.SandboxTestTimeoutMin = envDurationSeconds("WB_SANDBOX_TEST_TIMEOUT_MIN_SEC", cfg.SandboxTestTimeoutMin)
+	cfg.SandboxTestTimeoutMax = envDurationSeconds("WB_SANDBOX_TEST_TIMEOUT_MAX_SEC", cfg.SandboxTestTimeoutMax)
 	if v := strings.TrimSpace(os.Getenv("WB_SANDBOX_MAX_REPAIR")); v != "" {
 		if n, nerr := strconv.Atoi(v); nerr == nil && n >= 0 {
 			cfg.SandboxMaxRepair = n
@@ -117,6 +137,21 @@ func main() {
 		if n, nerr := strconv.Atoi(v); nerr == nil && n > 0 {
 			cfg.RepoFetchConcurrency = n
 		}
+	}
+	if v, nerr := strconv.Atoi(strings.TrimSpace(os.Getenv("WB_RUN_LOG_RETENTION_DAYS"))); nerr == nil && v > 0 {
+		cfg.RunLogRetentionDays = v
+	}
+	if v, nerr := strconv.Atoi(strings.TrimSpace(os.Getenv("WB_RUN_LOG_FAILED_RETENTION_DAYS"))); nerr == nil && v > 0 {
+		cfg.RunLogFailedRetentionDays = v
+	}
+	if v, nerr := strconv.Atoi(strings.TrimSpace(os.Getenv("WB_RUN_LOG_MAX_PER_RUN_KB"))); nerr == nil && v > 0 {
+		cfg.RunLogMaxPerRunKB = v
+	}
+	if v, nerr := strconv.Atoi(strings.TrimSpace(os.Getenv("WB_RUN_LOG_GLOBAL_MAX_MB"))); nerr == nil && v > 0 {
+		cfg.RunLogGlobalMaxMB = v
+	}
+	if v, nerr := strconv.Atoi(strings.TrimSpace(os.Getenv("WB_RUN_LOG_GC_INTERVAL_HOURS"))); nerr == nil && v > 0 {
+		cfg.RunLogGCInterval = time.Duration(v) * time.Hour
 	}
 	cfg.GiteaURL = strings.TrimRight(strings.TrimSpace(os.Getenv("WB_GITEA_URL")), "/")
 	cfg.GiteaInternalURL = strings.TrimRight(strings.TrimSpace(os.Getenv("WB_GITEA_INTERNAL_URL")), "/")

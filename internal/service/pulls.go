@@ -624,34 +624,52 @@ func (s *Service) GetPullDiff(id string) (model.Diff, error) {
 	return *pr.Diff, nil
 }
 
-func (s *Service) ListPullRequests(stateFilter, repoID, taskID string) ([]model.PullRequest, error) {
-	q := `SELECT id FROM pull_requests WHERE 1=1`
+func (s *Service) pullListWhere(stateFilter, repoID, taskID string) (string, []any) {
+	where := ` WHERE 1=1`
 	args := []any{}
 	if stateFilter != "" {
-		q += ` AND state=?`
+		where += ` AND state=?`
 		args = append(args, stateFilter)
 	}
 	if repoID != "" {
-		q += ` AND repository_id=?`
+		where += ` AND repository_id=?`
 		args = append(args, repoID)
 	}
 	if taskID != "" {
-		q += ` AND task_id=?`
+		where += ` AND task_id=?`
 		args = append(args, taskID)
 	}
-	q += ` ORDER BY updated_at DESC, rowid DESC`
-	rows, err := s.DB.Query(q, args...)
-	if err != nil {
-		return nil, err
+	return where, args
+}
+
+func (s *Service) pullListIDs(stateFilter, repoID, taskID string, limit, offset int) ([]string, int, error) {
+	where, args := s.pullListWhere(stateFilter, repoID, taskID)
+	var total int
+	if err := s.DB.QueryRow(`SELECT count(*) FROM pull_requests`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
 	}
-	var ids []string
+	q := `SELECT id FROM pull_requests` + where + ` ORDER BY updated_at DESC, rowid DESC`
+	queryArgs := append([]any{}, args...)
+	if limit > 0 {
+		q += ` LIMIT ? OFFSET ?`
+		queryArgs = append(queryArgs, limit, offset)
+	}
+	rows, err := s.DB.Query(q, queryArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	ids := []string{}
 	for rows.Next() {
 		var id string
 		if rows.Scan(&id) == nil {
 			ids = append(ids, id)
 		}
 	}
-	rows.Close()
+	return ids, total, rows.Err()
+}
+
+func (s *Service) hydratePullRequests(ids []string) ([]model.PullRequest, error) {
 	out := []model.PullRequest{}
 	for _, id := range ids {
 		base, err := s.loadPRBase(id)
@@ -671,6 +689,43 @@ func (s *Service) ListPullRequests(stateFilter, repoID, taskID string) ([]model.
 		out = append(out, pr)
 	}
 	return out, nil
+}
+
+func (s *Service) ListPullRequests(stateFilter, repoID, taskID string) ([]model.PullRequest, error) {
+	ids, _, err := s.pullListIDs(stateFilter, repoID, taskID, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	return s.hydratePullRequests(ids)
+}
+
+func (s *Service) ListPullRequestsPage(stateFilter, repoID, taskID string, page, pageSize int) (PullListResult, error) {
+	where, args := s.pullListWhere(stateFilter, repoID, taskID)
+	var total int
+	if err := s.DB.QueryRow(`SELECT count(*) FROM pull_requests`+where, args...).Scan(&total); err != nil {
+		return PullListResult{}, err
+	}
+	page, pageSize, pages := normalizePagination(page, pageSize, listDefaultPageSize, listMaxPageSize, total)
+	res := PullListResult{Items: []model.PullRequest{}, Total: total, Page: page, PageSize: pageSize, TotalPages: pages}
+	if total == 0 {
+		return res, nil
+	}
+	q := `SELECT id FROM pull_requests` + where + ` ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
+	rows, err := s.DB.Query(q, queryArgs...)
+	if err != nil {
+		return PullListResult{}, err
+	}
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	res.Items, err = s.hydratePullRequests(ids)
+	return res, err
 }
 
 type RefreshResult struct {

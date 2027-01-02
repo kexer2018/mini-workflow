@@ -27,6 +27,7 @@ export type TaskProgress = { dev_started: boolean; pr_submitted: boolean; done: 
 export type Task = {
   id: string; requirement_id: string; requirement_title?: string; title: string; summary: string;
   body_md?: string; status: string; requirement_stage: string; source: string; human_edited: boolean;
+  test_timeout_sec?: number; suggested_test_timeout_sec?: number; test_timeout_source?: string; test_timeout_reason?: string;
   edited_by?: string; edited_at?: string; suggestion: TaskSuggestion | null; bindings: BindingDetail[];
   progress: TaskProgress; created_at: string; updated_at?: string;
 };
@@ -106,7 +107,7 @@ export type RunSubject = {
   type: string; id: string; title: string; requirement_id?: string; requirement_title?: string;
   pr_id?: string; href?: string;
 };
-export type RunStep = { seq: number; label: string; state: string; detail?: string };
+export type RunStep = { seq: number; type?: string; label: string; state: string; detail?: string; duration_ms?: number };
 export type Run = {
   id: string; kind: string; mode: string; assistant: RunAssistant; requester: string;
   status: string; phase: string; needs_sandbox: boolean; worker_id?: string;
@@ -117,13 +118,17 @@ export type Run = {
   requirement_id?: string; task_id?: string; repository_id?: string; repository_name?: string; pull_request_id?: string;
   subject: RunSubject; wait_reason?: string; queue_position?: number; can_cancel: boolean;
   finding_ids?: string[]; steps?: RunStep[];
+  test_timeout_sec?: number; test_timeout_source?: string; test_command?: string;
+  logs_expired?: boolean; logs_truncated?: boolean; logs_omitted?: number;
 };
 export type RunBoardStats = {
   completed_24h: number; failed_24h: number; avg_queue_wait_seconds: number;
   hourly_completed: number[]; hourly_labels: string[];
 };
+export type PageMeta = { page: number; page_size: number; total: number; total_pages: number };
 export type RunBoard = {
   server_time: string; queued: Run[]; running: Run[]; terminal: Run[];
+  queued_page?: PageMeta; running_page?: PageMeta; terminal_page?: PageMeta;
   stats?: RunBoardStats;
 };
 export type HostStatus = {

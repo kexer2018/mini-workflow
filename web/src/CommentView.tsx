@@ -55,7 +55,7 @@ function QueuedBox({ c }: { c: Comment }) {
       </div>
       <div className="run-queue-note">
         {RUN_KIND_LABEL[p.run_kind || c.run_summary?.kind || ''] || '助手'} run 已入队，等待调度执行。
-        <Link className="link-btn" to="/runs" style={{ marginLeft: 8 }}>查看运行队列</Link>
+        <Link className="link-btn" to={c.run_id ? `/runs/${c.run_id}` : '/runs'} style={{ marginLeft: 8 }}>查看运行详情 →</Link>
       </div>
     </div>
   );
@@ -115,8 +115,37 @@ function RunningBox({ c }: { c: Comment }) {
         </ol>
       ) : null}
       <div className="run-foot">
-        Host Agent Runtime 执行 · 占位评论只更新 phase/step_index/step_total/latest_step;完整曲目在 RunDetail 查看
+        <span>Host Agent Runtime 执行 · 占位评论仅更新阶段与最新步骤</span>
+        <Link className="link-btn" to={c.run_id ? `/runs/${c.run_id}` : '/runs'}>查看运行详情与日志 →</Link>
       </div>
+    </div>
+  );
+}
+
+function RunFailureNotice({ p, runId, cancelled }: { p: CommentPayload; runId: string; cancelled?: boolean }) {
+  const raw = typeof p.error === 'string' && p.error.trim()
+    ? p.error.trim()
+    : String(p.body || (cancelled ? '运行已取消。' : '运行失败。')).replace(/^运行失败[:：]\s*/, '').trim();
+  const failedPhase = typeof p.failed_phase === 'string' ? p.failed_phase : '';
+  return (
+    <div className={`comment-run-failure ${cancelled ? 'is-cancelled' : ''}`} role="alert">
+      <div className="comment-run-failure-head">
+        <span className="comment-run-failure-icon" aria-hidden="true">{cancelled ? '—' : '!'}</span>
+        <div>
+          <div className="comment-run-failure-title">{cancelled ? '运行已取消' : '运行失败'}</div>
+          <div className="comment-run-failure-sub">
+            {failedPhase ? <>失败阶段 <code>{failedPhase}</code> · </> : null}
+            {runId ? <>run <code>{runId}</code></> : '未返回运行详情'}
+          </div>
+        </div>
+      </div>
+      {!cancelled && raw ? <pre className="comment-run-failure-msg">{raw}</pre> : null}
+      {runId ? (
+        <div className="comment-run-failure-actions">
+          <Link className="btn small primary run-log-link" to={`/runs/${runId}`}>查看运行日志 →</Link>
+          <Link className="btn small ghost" to={`/runs/${runId}`}>打开执行详情</Link>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -233,15 +262,19 @@ function DecompositionPayload({ p }: { p: CommentPayload }) {
 
 function DevResultPayload({ p }: { p: CommentPayload }) {
   const prId = typeof p.pr_id === 'string' ? p.pr_id : '';
+  const continued = p.mode === 'continue_pr' || p.continued_pr === true;
   return (
     <div className="payload-card dev">
       <div className="payload-head">
-        <Badge color={p.is_fix ? 'amber' : 'green'}>{p.is_fix ? '开发助手已修复' : '开发助手已完成'}</Badge>
+        <Badge color={p.is_fix ? 'amber' : continued ? 'blue' : 'green'}>
+          {p.is_fix ? '开发助手已修复' : continued ? '开发助手继续修改 PR' : '开发助手已完成'}
+        </Badge>
         {p.pr_number ? <span className="payload-sub">PR #{p.pr_number} · {p.repo_name}</span> : null}
       </div>
       <div className="payload-summary">{p.summary || ''}</div>
       <div className="payload-kv">
         {p.branch ? <div><span className="lbl">分支</span><code className="mono">{p.branch}</code></div> : null}
+        {p.commit_sha ? <div><span className="lbl">提交</span><code className="mono">{String(p.commit_sha).slice(0, 12)}</code></div> : null}
         {p.files_count != null ? <div><span className="lbl">变更文件</span><span>{p.files_count} 个</span></div> : null}
         {p.sandbox_mode ? (
           <div>
@@ -336,6 +369,10 @@ export function CommentItem({ c, pr }: { c: Comment; pr?: PullRequest }) {
   const p = c.payload || {};
   const isStream = p.type === 'stream';
   const state = c.state || p.state || '';
+  const runId = c.run_id || (typeof p.run_id === 'string' ? p.run_id : '');
+  const bodyText = typeof p.body === 'string' ? p.body.trim() : '';
+  const runFailed = !isStream && (p.run_status === 'failed' || bodyText.startsWith('运行失败'));
+  const runCancelled = !isStream && p.run_status === 'cancelled';
   const runStatus = c.run_summary?.status || '';
   const runTerminal = runStatus === 'succeeded' || runStatus === 'failed' || runStatus === 'cancelled';
   let body: ReactNode;
@@ -358,6 +395,7 @@ export function CommentItem({ c, pr }: { c: Comment; pr?: PullRequest }) {
   else if (p.type === 'dev_result') body = <DevResultPayload p={p} />;
   else if (p.type === 'review') body = <ReviewPayload p={p} pr={pr} />;
   else if (p.type === 'diagnose') body = <DiagnosePayload p={p} />;
+  else if (runFailed || runCancelled) body = <RunFailureNotice p={p} runId={runId} cancelled={runCancelled} />;
   else if (state === 'done' && (p.body || p.summary)) body = <div className="msg-text"><Markdown text={p.body || p.summary || ''} /></div>;
   else body = <div className="msg-text"><Markdown text={p.body || p.summary || ''} /></div>;
 
@@ -390,6 +428,12 @@ export function CommentItem({ c, pr }: { c: Comment; pr?: PullRequest }) {
           </div>
         ) : null}
         {body}
+        {!isHuman && runId && !isStream && !runFailed && !runCancelled ? (
+          <div className="comment-run-link-row">
+            <span>运行记录 <code className="mono">{runId}</code></span>
+            <Link className="link-btn" to={`/runs/${runId}`}>查看运行日志 →</Link>
+          </div>
+        ) : null}
         {isHuman && c.replies && c.replies.some((r) => r.author_type === 'assistant') ? (
           <div className="reply-links">
             <span className="reply-icon">↳</span>

@@ -311,7 +311,7 @@ const qk = {
 ### 3.6 分页与加载态
 
 - comments：共享 `useCommentTimeline` 请求 `GET /api/comments?...&limit=200`，返回 `{items,next_cursor,has_more,newer_cursor,has_more_newer,total,activity_count}`；顶部「加载更早评论」用 `before` 前置拼接，SSE 刷新后用 `after` 补齐新评论，按 id 去重合并需求页与 PR 页时间线；避免整表卸载导致滚动跳动（使用稳定 key,保留滚动锚点）。
-- notifications / pulls / requirements：cursor 分页；列表底部“加载更多”或 `IntersectionObserver` 触底加载（保留滚动位置）。
+- 主列表统一页码分页(共享 `Pager` 组件,服务端返回 `{items,total,page,page_size,total_pages}`):requirements / pulls / repos / notifications / SSH Key 默认 **10 条/页**;运行队列 `running` **5 条/页**(卡片较高),`queued` / `terminal` **10 条/页**;`/runs` 三个区块各自独立分页,页码变化触发对应 QueryKey 重取,SSE 仍按 `['runs']` 前缀失效;server 会夹紧越界页码,避免空页。
 - 每个 Query 三态：`Skeleton`（同布局尺寸）、`ErrorState`（含重试）、`EmptyState`；`isFetching` 且已有数据时不显示全屏骨架，只在局部显示细进度/按钮状态，避免 CLS。
 - 依赖多个 Query 的页面（如 PullDetail：pull + diff）用分块骨架分别占位；diff 独立加载，不阻塞头部/评论渲染。
 
@@ -362,10 +362,12 @@ const qk = {
   - 删除：仅无 binding/run/PR 的草稿显示入口；`ConfirmDialog` → `DELETE /api/tasks/{id}`；409 `TASK_NOT_DELETABLE` 提示；已绑定任务隐藏删除并 hint 使用关闭任务；
   - 拆解评论草稿区：`decomposition` payload 由服务端按 live task 字段回填并过滤已删除草稿；前端渲染「人工修改/人工新增」标记与空态引导；同时渲染 `feasibility`（ready/needs_clarification/infeasible → 待澄清/暂不可行徽标）、`analysis`、`questions` 列表、任务 `estimated_files/estimated_lines` 规模估算与 `split_reason`；非 ready 时不显示「去任务卡片」入口；不缓存旧快照。
 - 任务详情页 `/tasks/:id`：绑定卡片（状态机 + 同步重试）+ 从分支创建 PR 按钮 + 评论/派发（多 binding 需选择仓库，支持 `continue_pr` 显式选项）；复用 `TaskCard`/`BindingCard`/`CommentTimeline` 组件。
+- PR 详情页提供「@开发助手 继续修改 PR」快捷动作（调用 `POST /api/pulls/{id}/continue-pr`，提示输入指令并刷新时间线）；评论框同样支持 `@开发助手 continue_pr <修改指令>`；`dev_result` 根据 `mode=continue_pr` 显示「开发助手继续修改 PR」徽标。
 
 **评论区与指令**
 - 聚合时间线 `GET /api/comments?requirement_id={id}`：requirement + 子 task scope 评论统一展示；`before`/`after` 双向游标分页（默认最近 200 条）；SSE 增量合并；评论数/活动数使用服务端统计；
 - 评论项：作者/avatar/bot handle/时间（本地时区）；`reply_to` 引用条；`Markdown` 正文；结构化 payload 卡片（decomposition/dev_result/review/diagnose）由服务端按 live 事实补全；
+- DSH 开发 run 的 dev_result 额外包含 `engine=dsh`、`commit_sha`、`base_sha`、`session_id`、`tool_call_count`、`tokens`、`sandbox_image`（旧 LLM 路径缺省字段不展示）；
 - 占位 stream：`queued` 显示等待原因 + 队列位置（从评论 run 摘要/board 数据），`running` 显示 phase 步骤条（`PhaseStepper`）+ `步 X/Y` + 最新步骤 + 进度条；`done` 后由结构化 payload 替换；`RunDetail` 链接展示完整 `run_step`；
 - Composer：自动 `rows` 高度；@ 选择器（按 scope 可用助手，键盘/鼠标可操作）、快捷指令（仅插入文本，不绕过统一提交）；`Cmd/Ctrl+Enter` 发送；发送中禁用；`POST /api/comments`（`scope_type/scope_id/body_md/reply_to_id?`，`Idempotency-Key`）；成功后清空草稿、追加/失效 timeline 并滚到底部；错误保留草稿与 Toast/字段错误；
 - 权限：非适用 scope 的 @ 指令由服务端返回引导评论（无 run），前端仍按时间线展示；bot 无 session 不可登录。
@@ -391,15 +393,18 @@ const qk = {
 ### 4.4 运行队列与 RunDetail
 
 **运行队列 `/runs`**
-- 并行 Query：`GET /api/runs?view=board&terminal_limit=8` 与 `GET /api/host/status`；首屏骨架分行占位；
+- 并行 Query：`GET /api/runs?view=board&running_page=1&running_page_size=5&queued_page=1&queued_page_size=10&terminal_page=1&terminal_page_size=10` 与 `GET /api/host/status`；首屏骨架分行占位；
 - Host 卡：槽位 / CPU（含超卖）/ 内存（含超卖）/ 模型并发四指标（`Metric`），公式、每用户 running 上限、工作区卷、镜像、worker 在线/心跳（以 `server_time` 计算 age）、`providers[]` 明细；
 - 排队表：公平位次、Run/助手/类型、subject 链接、requester、四类等待原因文案（`user_quota/sandbox_slot/provider_semaphore/worker_busy`）、入队时间、已等待（`useServerNow` 1s tick，仅存在 queued 行时运行）、取消排队（requester/admin；`POST /api/runs/{id}/cancel`，成功后失效 board/host/summary；409 已被 claim 时刷新并提示）；
 - 运行表：phase badge、`step_index/step_total`、`latest_step`、占槽位/不占槽位、worker、已运行时间、subject 链接；`RunPlaceholder` 与列表状态一致；
-- 终态表：最近 8 条，status/duration/error 摘要/链接；链接进 `/runs/:id`；
-- 无演示“模拟排队负载”按钮；所有数据真实接口；SSE `run.updated` 失效 board/host，`host.updated` 失效 host；SSE 离线时 10s 兜底轮询；`terminal_limit` 支持“查看更多”（跳转/展开分页）。
+- 终态表：服务端分页每页 10 条，status/duration/error 摘要/链接；链接进 `/runs/:id`；运行中卡片每页 5 条、排队中每页 10 条，三个区块各自独立 `Pager`；
+- 无演示“模拟排队负载”按钮；所有数据真实接口；SSE `run.updated` 失效 board/host，`host.updated` 失效 host；SSE 离线时 10s 兜底轮询；`running_page/queued_page/terminal_page` 分别驱动三个列表分页，兼容旧 `terminal_limit`。
 
 **RunDetail `/runs/:id`**
-- 当前实现:步骤来自后端真实 `run_steps`(含 `detail`:命令、exit code、耗时、stdout/stderr 摘要);`done` 显示 ✓、`active` 显示 spinner、`failed` 显示 ✗ 并展示错误输出;运行队列宿主卡片显示沙箱运行时(Docker 容器 / Process 兜底)与 fallback 提示、真实 CPU/内存/工作区磁盘与镜像信息;开发完成评论显示沙箱模式与真实测试结论。
+- 当前实现:步骤来自后端真实 `run_steps`(含 `type/state/detail/duration_ms`:命令、exit code、耗时、stdout/stderr 摘要);`RunLog` 组件统一渲染阶段时间线与 Agent 工具轨迹：阶段步骤固定序号/状态/耗时/全宽对齐日志块，工具调用按 call 折叠展示、JSON 输入格式化、失败调用默认展开，支持全部/阶段/工具/失败筛选与全部展开；`/runs` 最近结束表展示失败原因摘要并可一键打开 `RunLogDrawer`（右侧抽屉，内部复用同一日志面板），RunDetail 页展示运行元信息、复制失败信息按钮与完整日志；运行队列宿主卡片显示沙箱运行时(Docker 容器 / Process 兜底)与 fallback 提示、真实 CPU/内存/工作区磁盘与镜像信息;开发完成评论显示沙箱模式与真实测试结论；
+- 失败/取消评论由后端写入 `run_status/error/failed_phase/run_id`，评论卡片使用结构化失败样式，并提供「查看运行日志 → / 打开执行详情」直达 `/runs/:id`；所有非 stream 助手回复在存在 `run_id` 时也提供运行日志入口。
+- 测试超时设置:任务卡片展示「测试超时 AI 建议/手动/继承默认」并可点击「修改」或任务编辑弹窗修改;派发弹窗提供本次 run 临时覆盖;运行详情展示测试超时、来源与测试命令。
+- 日志保留状态：`RunDetail` 返回 `logs_expired/logs_truncated/logs_omitted`；`RunLogPanel` 在过期时展示「详细日志已过期」说明而不是伪造里程碑，在截断时展示 `notice` 步骤和省略条数提示。
 - `GET /api/runs/{id}`：phase 时间线（prepare/execute/publish/finalize）、`run_step` 列表（llm/tool 输入输出按需展开、截断提示）、token 账本、artifact 下载、失败原因 `failed_phase/retryable/error`、关联评论/PR/requirement 链接、`step_count/max_steps_snapshot`；
 - 操作：` canceled` 状态不可重试；`failed` 时显示“重新执行”（`POST /retry`）与 `failed_phase=publish` 时“重试发布（不重跑 AI）”（`POST /retry-publish`）；运行中可协作取消（requester/admin）；所有操作带 pending 与 409 处理（例如已被其他 worker requeue）；
 - 大数据量：`run_step` 输出按步骤折叠 + 虚拟化/分页（若后端支持 cursor）；长日志/evidence 区固定最大高度 + 展开查看。

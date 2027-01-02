@@ -206,21 +206,35 @@ func runHostGit(ctx context.Context, dir string, extraEnv []string, args ...stri
 	return strings.TrimSpace(string(out)), nil
 }
 
+func gitAuthEnv(auth cloneAuth) []string {
+	if strings.TrimSpace(auth.username) == "" || strings.TrimSpace(auth.token) == "" {
+		return nil
+	}
+	header := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(auth.username+":"+auth.token))
+	return []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.extraHeader",
+		"GIT_CONFIG_VALUE_0=" + header,
+	}
+}
+
+// runWorkspaceGit runs git against a workspace whose .git directory may live
+// outside the agent-writable workspace.
+func runWorkspaceGit(ctx context.Context, workspace, gitDir string, extraEnv []string, args ...string) (string, error) {
+	if strings.TrimSpace(gitDir) == "" {
+		return runHostGit(ctx, workspace, extraEnv, args...)
+	}
+	env := append([]string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + workspace}, extraEnv...)
+	return runHostGit(ctx, workspace, env, args...)
+}
+
 func (s *Service) cloneRepoToWorkspace(ctx context.Context, lease *sandbox.Lease, requester string, repo model.Repository, c *giteaClient, branch string) (string, error) {
 	auth := s.cloneAuthForRepo(requester, repo, c)
 	cloneURL := cleanCloneURL(auth, repo)
 	if cloneURL == "" || strings.TrimRight(auth.baseURL, "/") == "" {
 		return "", fmt.Errorf("仓库 %s 缺少 Gitea 地址/克隆地址", repo.FullName)
 	}
-	extra := []string{}
-	if strings.TrimSpace(auth.username) != "" && strings.TrimSpace(auth.token) != "" {
-		header := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(auth.username+":"+auth.token))
-		extra = append(extra,
-			"GIT_CONFIG_COUNT=1",
-			"GIT_CONFIG_KEY_0=http.extraHeader",
-			"GIT_CONFIG_VALUE_0="+header,
-		)
-	}
+	extra := gitAuthEnv(auth)
 	if s.Config.SandboxGitInsecureTLS {
 		extra = append(extra, "GIT_SSL_NO_VERIFY=1")
 	}
@@ -446,12 +460,16 @@ func applyWorkspaceChanges(workspace string, repo model.Repository, res llmCodeR
 }
 
 func (s *Service) collectWorkspacePatch(ctx context.Context, workspace, baseSHA string, repo model.Repository) (string, []string, error) {
+	return s.collectWorkspacePatchWithGit(ctx, workspace, "", baseSHA, repo)
+}
+
+func (s *Service) collectWorkspacePatchWithGit(ctx context.Context, workspace, gitDir, baseSHA string, repo model.Repository) (string, []string, error) {
 	gitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, err := runHostGit(gitCtx, workspace, nil, "add", "-A"); err != nil {
+	if _, err := runWorkspaceGit(gitCtx, workspace, gitDir, nil, "add", "-A"); err != nil {
 		return "", nil, err
 	}
-	patch, err := runHostGit(gitCtx, workspace, nil, "diff", "--cached", "--binary", "--no-renames", baseSHA)
+	patch, err := runWorkspaceGit(gitCtx, workspace, gitDir, nil, "diff", "--cached", "--binary", "--no-renames", baseSHA)
 	if err != nil {
 		return "", nil, err
 	}
@@ -461,7 +479,7 @@ func (s *Service) collectWorkspacePatch(ctx context.Context, workspace, baseSHA 
 	if len(patch) > 8<<20 {
 		return "", nil, fmt.Errorf("patch 超过 8MB 限制(%d bytes)", len(patch))
 	}
-	names, err := runHostGit(gitCtx, workspace, nil, "diff", "--cached", "--name-only", "--no-renames", baseSHA)
+	names, err := runWorkspaceGit(gitCtx, workspace, gitDir, nil, "diff", "--cached", "--name-only", "--no-renames", baseSHA)
 	if err != nil {
 		return "", nil, err
 	}
@@ -486,6 +504,75 @@ func (s *Service) collectWorkspacePatch(ctx context.Context, workspace, baseSHA 
 	}
 	sort.Strings(files)
 	return patch, files, nil
+}
+
+// validateWorkspaceChanges stages workspace changes, rejects protected paths,
+// and returns the changed files. It is used before sandbox tests so a forbidden
+// edit fails fast without running untrusted commands.
+func validateWorkspaceChanges(ctx context.Context, workspace, gitDir, baseSHA string, repo model.Repository) ([]string, error) {
+	gitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if _, err := runWorkspaceGit(gitCtx, workspace, gitDir, nil, "add", "-A"); err != nil {
+		return nil, err
+	}
+	names, err := runWorkspaceGit(gitCtx, workspace, gitDir, nil, "diff", "--cached", "--name-only", "--no-renames", baseSHA)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, line := range strings.Split(names, "\n") {
+		p := strings.TrimSpace(line)
+		if p != "" {
+			files = append(files, p)
+		}
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("模型未产生任何文件变更")
+	}
+	hits := []string{}
+	for _, p := range files {
+		if matchProtected(repo.ProtectedPaths, p) {
+			hits = append(hits, p)
+		}
+	}
+	if len(hits) > 0 {
+		sort.Strings(hits)
+		return nil, errf(http.StatusUnprocessableEntity, "PROTECTED_PATH_BLOCKED", "受保护路径禁止由 AI 修改: "+strings.Join(hits, ", "), map[string]any{"paths": hits})
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func (s *Service) commitAndPushWorktree(ctx context.Context, workspace, gitDir, requester string, repo model.Repository, c *giteaClient, branch, message string) (string, error) {
+	auth := s.cloneAuthForRepo(requester, repo, c)
+	cloneURL := cleanCloneURL(auth, repo)
+	if cloneURL == "" || strings.TrimRight(auth.baseURL, "/") == "" {
+		return "", fmt.Errorf("仓库 %s 缺少 Gitea 地址/克隆地址", repo.FullName)
+	}
+	gitCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if _, err := runWorkspaceGit(gitCtx, workspace, gitDir, nil, "add", "-A"); err != nil {
+		return "", err
+	}
+	if _, err := runWorkspaceGit(gitCtx, workspace, gitDir, nil, "commit", "-m", message); err != nil {
+		return "", err
+	}
+	commitSHA, err := runWorkspaceGit(gitCtx, workspace, gitDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	extra := gitAuthEnv(auth)
+	if s.Config.SandboxGitInsecureTLS {
+		extra = append(extra, "GIT_SSL_NO_VERIFY=1")
+	}
+	if _, err := runWorkspaceGit(gitCtx, workspace, gitDir, extra, "push", cloneURL, "HEAD:refs/heads/"+branch); err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "non-fast-forward") || strings.Contains(lower, "fetch first") || strings.Contains(lower, "rejected") {
+			return "", errf(http.StatusConflict, "PR_HEAD_CHANGED", "远端分支已更新，无法 fast-forward 推送；请刷新后重试")
+		}
+		return "", errf(http.StatusBadGateway, "GIT_PUSH_FAILED", "推送分支到 Gitea 失败: "+truncateRunes(err.Error(), 500))
+	}
+	return strings.TrimSpace(commitSHA), nil
 }
 
 func buildResultFromWorkspace(workspace string, base llmCodeResult, files []string) (llmCodeResult, error) {
@@ -549,33 +636,63 @@ func (s *Service) detectWorkspaceTest(workspace string) (command, skipped string
 	return "", "未检测到 go.mod 或 package.json test 脚本,已跳过测试"
 }
 
-func (s *Service) sandboxTestTimeout() time.Duration {
-	if s.Config.SandboxExecTimeout > 0 {
-		return s.Config.SandboxExecTimeout
-	}
-	return 3 * time.Minute
-}
-
-func (s *Service) runWorkspaceTests(ctx context.Context, lease *sandbox.Lease) (cmd, skipped string, res sandbox.ExecResult, err error) {
+func (s *Service) runWorkspaceTests(ctx context.Context, lease *sandbox.Lease, plan testTimeoutPlan) (cmd, skipped string, res sandbox.ExecResult, err error) {
 	cmd, skipped = s.detectWorkspaceTest(lease.Workspace)
 	if cmd == "" {
 		return "", skipped, res, nil
 	}
-	res, err = s.Sandbox.Exec(ctx, lease, sandbox.ExecRequest{
+	timeoutSec := plan.Seconds
+	if timeoutSec <= 0 {
+		timeoutSec = s.clampTestTimeout(0)
+	}
+	req := sandbox.ExecRequest{
 		Command: []string{"sh", "-c", cmd},
-		Timeout: s.sandboxTestTimeout(),
 		Env:     map[string]string{"CI": "true"},
-	})
+	}
+	isDocker := lease.Mode == "docker"
+	if isDocker {
+		// Kill only the test process inside the container, leaving the sandbox
+		// and workspace intact; DockerRuntime.Exec itself aborts the container
+		// when its own deadline fires.
+		req.Command = []string{"timeout", "--kill-after=5s", fmt.Sprintf("%ds", timeoutSec), "sh", "-c", cmd}
+		req.Timeout = time.Duration(timeoutSec+20) * time.Second
+	} else {
+		req.Timeout = time.Duration(timeoutSec) * time.Second
+	}
+	started := time.Now()
+	res, err = s.Sandbox.Exec(ctx, lease, req)
+	elapsed := time.Since(started)
 	if errors.Is(err, sandbox.ErrAborted) || ctx.Err() != nil {
 		return cmd, "", res, errRunCancelled
 	}
-	if errors.Is(err, sandbox.ErrTimeout) {
-		return cmd, "", res, errf(http.StatusGatewayTimeout, "SANDBOX_TEST_TIMEOUT", fmt.Sprintf("沙箱测试超时: %s", cmd))
+	timedOut := errors.Is(err, sandbox.ErrTimeout)
+	if !timedOut && err == nil && isDocker && (res.ExitCode == 124 || res.ExitCode == 137) {
+		timedOut = true
+	}
+	if timedOut {
+		msg := s.testTimeoutMessage(cmd, timeoutSec, elapsed, res)
+		return cmd, "", res, errf(http.StatusGatewayTimeout, "SANDBOX_TEST_TIMEOUT", msg, map[string]any{
+			"command": cmd, "timeout_sec": timeoutSec, "elapsed_ms": elapsed.Milliseconds(),
+			"stdout": truncateRunes(strings.TrimSpace(res.Stdout), 2000), "stderr": truncateRunes(strings.TrimSpace(res.Stderr), 2000),
+		})
 	}
 	if err != nil {
 		return cmd, "", res, errf(http.StatusBadGateway, "SANDBOX_EXEC_FAILED", "沙箱执行失败: "+err.Error())
 	}
 	return cmd, "", res, nil
+}
+
+func (s *Service) testTimeoutMessage(cmd string, timeoutSec int, elapsed time.Duration, res sandbox.ExecResult) string {
+	msg := fmt.Sprintf("沙箱测试超时: %s (timeout=%ds, elapsed=%.1fs)", cmd, timeoutSec, elapsed.Seconds())
+	output := strings.TrimSpace(strings.Join([]string{strings.TrimSpace(res.Stdout), strings.TrimSpace(res.Stderr)}, "\n"))
+	if output == "" {
+		return msg
+	}
+	runes := []rune(output)
+	if len(runes) > 1200 {
+		output = string(runes[len(runes)-1200:])
+	}
+	return msg + "\n最近输出:\n" + output
 }
 
 func parseLLMCodeResult(reply string) (llmCodeResult, error) {
@@ -721,7 +838,11 @@ func (s *Service) sandboxGenerateApplyTest(ctx context.Context, run model.Run, r
 			s.stepFailed(run, ms, stepTest, testTotalStart, "已取消")
 			return llmCodeResult{}, "", nil, "", errRunCancelled
 		}
-		cmd, skipped, execRes, err := s.runWorkspaceTests(ctx, lease)
+		testPlan := s.testTimeoutForRun(run)
+		cmd, skipped, execRes, err := s.runWorkspaceTests(ctx, lease, testPlan)
+		if cmd != "" {
+			s.mergeRunMeta(run.ID, map[string]any{"test_command": cmd, "test_timeout_sec": testPlan.Seconds, "test_timeout_source": testPlan.Source})
+		}
 		if err != nil {
 			s.stepFailed(run, ms, stepTest, testTotalStart, err.Error())
 			return llmCodeResult{}, "", nil, "", err
@@ -815,6 +936,21 @@ func (s *Service) sandboxGenerateApplyTest(ctx context.Context, run model.Run, r
 // ---------- implement (normal) ----------
 
 func (s *Service) completeImplementSandboxed(run model.Run) error {
+	if run.Mode == model.RunModeContinuePR {
+		if s.devAgentMode() != "dsh" {
+			return errf(http.StatusConflict, "CONTINUE_PR_UNSUPPORTED", "旧 LLM 结构化 JSON 回退路径不支持 continue_pr，请使用 WB_DEV_AGENT=dsh 或普通 implement")
+		}
+		if s.Sandbox == nil || s.Sandbox.Mode() != "docker" {
+			return errf(http.StatusServiceUnavailable, "DSH_SANDBOX_REQUIRED", "continue_pr 的 DSH 模式需要 Docker 沙箱")
+		}
+		return s.completeContinuePRDSH(run)
+	}
+	if s.devAgentMode() == "dsh" {
+		if s.Sandbox == nil || s.Sandbox.Mode() != "docker" {
+			return errf(http.StatusServiceUnavailable, "DSH_SANDBOX_REQUIRED", "开发助手 DSH 模式需要 Docker 沙箱；请启用 Docker 并构建带 DSH 的沙箱镜像，或设置 WB_DEV_AGENT=llm 回退到旧结构化 JSON 路径")
+		}
+		return s.completeImplementDSH(run)
+	}
 	task, err := s.GetTask(run.TaskID)
 	if err != nil {
 		return err
@@ -938,6 +1074,12 @@ func (s *Service) completeImplementSandboxed(run model.Run) error {
 // ---------- fix findings ----------
 
 func (s *Service) completeFixFindingsSandboxed(run model.Run) error {
+	if s.devAgentMode() == "dsh" {
+		if s.Sandbox == nil || s.Sandbox.Mode() != "docker" {
+			return errf(http.StatusServiceUnavailable, "DSH_SANDBOX_REQUIRED", "开发助手 DSH 模式需要 Docker 沙箱；请启用 Docker 并构建带 DSH 的沙箱镜像，或设置 WB_DEV_AGENT=llm 回退到旧结构化 JSON 路径")
+		}
+		return s.completeFixFindingsDSH(run)
+	}
 	base, err := s.loadPRBase(run.PullRequestID)
 	if err != nil {
 		return err

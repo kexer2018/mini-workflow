@@ -70,7 +70,7 @@ services:
         fi
 
   sandbox-image:
-    image: wb-sandbox:v1.4.2
+    image: wb-sandbox:v1.5.0
     build:
       context: ./sandbox
       dockerfile: Dockerfile
@@ -104,7 +104,17 @@ services:
       WB_GITEA_INTERNAL_URL: http://gitea:3000
       WB_GITEA_ADMIN_TOKEN_FILE: /run/gitea-config/mini-workflow-admin-token
       WB_SANDBOX_MODE: ${WB_SANDBOX_MODE:-auto}
-      WB_SANDBOX_IMAGE: wb-sandbox:v1.4.2
+      WB_SANDBOX_IMAGE: wb-sandbox:v1.5.0
+      WB_DSH_DECOMPOSE: ${WB_DSH_DECOMPOSE:-dsh}
+      WB_DEV_AGENT: ${WB_DEV_AGENT:-dsh}
+      WB_DSH_DEV_BIN: ${WB_DSH_DEV_BIN:-/usr/local/bin/dsh}
+      WB_DSH_NETWORK: ${WB_DSH_NETWORK:-bridge}
+      WB_DSH_HOST_GATEWAY: ${WB_DSH_HOST_GATEWAY:-host.docker.internal}
+      WB_DSH_DEV_TMPFS_MB: ${WB_DSH_DEV_TMPFS_MB:-512}
+      WB_DSH_EGRESS_MODE: ${WB_DSH_EGRESS_MODE:-proxy}
+      WB_DSH_EGRESS_NETWORK: ${WB_DSH_EGRESS_NETWORK:-wb-dsh-egress}
+      WB_DSH_EGRESS_ALLOW: ${WB_DSH_EGRESS_ALLOW:-}
+      WB_DSH_EGRESS_ALLOW_PRIVATE: ${WB_DSH_EGRESS_ALLOW_PRIVATE:-0}
       WB_SANDBOX_SOCKET: /var/run/docker.sock
       WB_SANDBOX_WORKSPACE_ROOT: "${PWD}/data/workspaces"
       WB_SANDBOX_NETWORK: ${WB_SANDBOX_NETWORK:-none}

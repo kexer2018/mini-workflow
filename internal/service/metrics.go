@@ -24,6 +24,14 @@ type Metrics struct {
 	RepoSnapshots    int              `json:"repo_snapshots"`
 	RepoSnapshotsOK  int              `json:"repo_snapshots_ready"`
 	RepoSnapshotsErr int              `json:"repo_snapshots_failed"`
+	RunLogs          RunLogMetrics    `json:"run_logs"`
+}
+
+type RunLogMetrics struct {
+	Bytes         int64 `json:"bytes"`
+	RunsWithLogs  int   `json:"runs_with_logs"`
+	ExpiredRuns   int   `json:"expired_runs"`
+	TruncatedRuns int   `json:"truncated_runs"`
 }
 
 type DecomposeMetrics struct {
@@ -192,5 +200,7 @@ func (s *Service) computeMetrics() Metrics {
 	}
 
 	m.CacheEntries, m.CacheBytes = s.repoCacheStats()
+	logBytes, logRuns, expiredRuns, truncatedRuns := s.RunLogStats()
+	m.RunLogs = RunLogMetrics{Bytes: logBytes, RunsWithLogs: logRuns, ExpiredRuns: expiredRuns, TruncatedRuns: truncatedRuns}
 	return m
 }

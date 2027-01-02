@@ -18,7 +18,7 @@ func TestDockerRuntimeIntegration(t *testing.T) {
 	}
 	image := os.Getenv("WB_SANDBOX_IMAGE")
 	if image == "" {
-		image = "wb-sandbox:v1.4.2"
+		image = "wb-sandbox:v1.5.0"
 	}
 	root := t.TempDir()
 	rt := NewRuntime(Options{
@@ -39,6 +39,7 @@ func TestDockerRuntimeIntegration(t *testing.T) {
 	defer cancel()
 	lease, err := rt.Acquire(ctx, AcquireRequest{
 		RunID: "run-docker-integration", Image: image, CPUCores: 1, MemoryMB: 1024, NetworkMode: "none",
+		ExecTmpfs: true, TmpfsMB: 128,
 		Labels: map[string]string{"wb.managed": "true", "wb.run_id": "run-docker-integration"},
 	})
 	if err != nil {
@@ -73,6 +74,34 @@ func TestDockerRuntimeIntegration(t *testing.T) {
 		t.Fatalf("unexpected tool output: %+v", res)
 	}
 	raw, err := os.ReadFile(filepath.Join(lease.Workspace, "host-check.txt"))
+
+	// StreamExec must deliver complete lines while capturing bounded output.
+	var streamed []string
+	sres, serr := rt.StreamExec(ctx, lease, ExecRequest{
+		Command: []string{"sh", "-c", "printf 'line-one\\nline-two\\n'; printf 'err-one\\n' >&2; exit 5"},
+		Timeout: 20 * time.Second,
+	}, ExecStreamHandlers{
+		OnStdoutLine: func(line []byte) error {
+			streamed = append(streamed, string(line))
+			return nil
+		},
+	})
+	if serr != nil {
+		t.Fatalf("StreamExec: %v", serr)
+	}
+	if sres.ExitCode != 5 || len(streamed) != 2 || streamed[0] != "line-one" || streamed[1] != "line-two" {
+		t.Fatalf("unexpected StreamExec result: res=%+v lines=%v", sres, streamed)
+	}
+	if !strings.Contains(sres.Stderr, "err-one") {
+		t.Fatalf("StreamExec stderr not captured: %+v", sres)
+	}
+	// ExecTmpfs must allow executing files copied into /tmp (DSH native loader).
+	if _, err := rt.Exec(ctx, lease, ExecRequest{
+		Command: []string{"sh", "-c", "cp /bin/true /tmp/exec-check && /tmp/exec-check"},
+		Timeout: 20 * time.Second,
+	}); err != nil {
+		t.Fatalf("ExecTmpfs check: %v", err)
+	}
 	if err != nil || strings.TrimSpace(string(raw)) != "from-container" {
 		t.Fatalf("workspace bind mount not visible: %q err=%v", string(raw), err)
 	}

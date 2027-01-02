@@ -325,7 +325,7 @@ COMMIT;
 | 数据 | 保留 | 说明 |
 |---|---|---|
 | `sandbox_slot` / 容器 / workspace 卷 | 随 run 结束/终态清理 | janitor + reconcile 兜底 |
-| `run_step`、`run_artifact`（日志/测试报告） | 30 天 | 事件/审计仍可查 run 摘要 |
+| `run_step`、`run_artifact`（日志/测试报告） | 成功 30 天；失败/取消 90 天 | 事件/审计仍可查 run 摘要；单 run 默认 1MB 预算，全局默认 2GB 淘汰；当前只实现 `run_steps` 摘要层，原始日志归档默认未启用 |
 | patch artifact | 90 天（PR 关闭/合并后 30 天） | 供 retry-publish 与审阅 |
 | `attachment` 原文 / 抽取文本 | 180 天 / 与原文一致 | 需求关闭后可提前 GC |
 | `webhook_delivery` | 7 天 | 去重窗口 |
@@ -333,7 +333,7 @@ COMMIT;
 | `audit_log` | 365 天 | 合规/面试演示留档 |
 | 旧镜像版本 / 孤儿卷 | 保留最近 3 个 tag | `docker image prune` 受控执行 |
 
-保留天数经 env 覆盖（`RETENTION_*_DAYS`）；GC 产出 metrics 与日志；删除失败不阻塞主流程。
+保留天数经 env 覆盖：`WB_RUN_LOG_RETENTION_DAYS`（成功，默认 30）、`WB_RUN_LOG_FAILED_RETENTION_DAYS`（失败/取消，默认 90）、`WB_RUN_LOG_MAX_PER_RUN_KB`（默认 1024）、`WB_RUN_LOG_GLOBAL_MAX_MB`（默认 2048）、`WB_RUN_LOG_GC_INTERVAL_HOURS`（默认 6）；启动时执行一次并周期 GC；GC 产出 `run_log.gc` 审计与 `GET /api/metrics` 的 `run_logs` 统计；删除失败不阻塞主流程。删除需求时同步清理对应 `run_steps`。
 
 ---
 
@@ -573,7 +573,7 @@ run(ctx, run):
 - 拆解 publish 同事务创建草稿任务（`status=draft`，`source_run_id + source_seq` 唯一防重放），持久化 `suggested_repo_id/suggested_score/suggested_reason/suggestion_meta`；评论 payload 中 tasks 引用真实 `task_id`；人采纳/拒绝建议记录到 `task_repo_binding.suggestion_score/reason` 与 `audit_log`（确认绑定时匹配建议仓库即视为采纳），作为检索/提示词的离线评测改进数据。v1 不引入向量库。
 
 **需求拆解质量契约（v1.6 补设计）**：
-- **源码上下文双路径**：配置 `WB_DSH_BIN` 时走只读 Agent（`dshDecompose`）：宿主按绑定仓库/分支下载 tar.gz 快照并解压到临时只读工作区（限制 ≤8 仓库、压缩 50MB、解压 100MB、10000 文件），模型只能读/搜索，`evidence` 必须是工作区真实路径；未配置 DSH 时的 `llmDecompose` 只拿仓库快照索引（`path/kind/summary/symbols` + README 摘要），不读源码正文，只用于粗粒度建议，不伪造 evidence。DSH 失败降级时评论 payload 记录 `fallback_reason` 与 `repo_context.indexed/fallback`。
+- **源码上下文双路径**：配置 `WB_DSH_DECOMPOSE=dsh`（默认）时走容器化只读 DSH Agent（`dshDecompose`）：宿主按绑定仓库/分支下载 tar.gz 快照并解压到缓存工作区，再以只读 bind 挂载给沙箱容器（限制 ≤8 仓库、压缩 50MB、解压 100MB、10000 文件），模型只能读/搜索，`evidence` 必须是工作区真实路径；未配置 DSH 时的 `llmDecompose` 只拿仓库快照索引（`path/kind/summary/symbols` + README 摘要），不读源码正文，只用于粗粒度建议，不伪造 evidence。DSH 失败降级时评论 payload 记录 `fallback_reason` 与 `repo_context.indexed/fallback`。
 - **内置只读 Skill**：需求助手内置《需求拆解与粒度控制》（`builtinSkillDefs`，代码内置、不落 DB 种子；通过 `assistantSystemPrompt(..., "decompose")` 注入稳定前缀；所有用户在 Skill 库/助手配置中可见但不可编辑，`NewSkillVersion` 返回 403 `SKILL_BUILTIN_READONLY`）。内容：先可行性后拆解；一个任务 = 一个仓库 + 一个可独立评审合并的 PR；默认 1-4 个任务，多任务需 `split_reason`；合并优先与拆分条件；禁止按技术层拆；实现与测试同任务；evidence、验收标准、规模估算与风险显式。
 - **可行性出口**：DSH 顶层输出 `feasibility=ready|needs_clarification|infeasible`、`summary`、`questions[]`。`needs_clarification` 必须至少 1 个问题且 `tasks=[]`；`infeasible` 同样不建任务并在 `summary` 说明冲突/替代方案；评论 payload 保存 `feasibility/analysis/questions` 并渲染「待澄清/暂不可行」与问题列表，不创建草稿任务/绑定。
 - **粒度硬校验（`parseDSHDecomposeResult`，失败触发 1 次修复重试）**：任务数 1..10；每任务必须有 `estimated_files`/`estimated_lines`，预估超过 5 个核心文件或 400 行拒绝并提示拆分；多任务时每任务必须有 `split_reason`（否则提示合并）；同仓库任务 evidence 集合 Jaccard ≥ 0.6 判为高度重叠，拒绝并提示合并；evidence 必须真实存在且拒绝绝对路径/`..` 越界；每任务至少 1 条验收标准；仓库必须属于本次关联仓库。冲突/重叠校验失败由修复提示让模型基于同一工作区重写 JSON，不静默接受坏拆解。
@@ -601,6 +601,50 @@ run(ctx, run):
 - **边界语义**：需求绑定限制每仓库单分支（`MULTIPLE_BRANCHES_UNSUPPORTED`）；历史多分支需求拆解仅取第一分支并在 payload `warnings` 中返回；DSH 降级 payload 带 `degraded=true`，无已索引快照时触发一次仓库索引刷新；vision 图片限制为 4 张、单张 ≤2MB、总计 ≤4MB；
 - **评论分页**：`GET /api/comments` 支持 `before` / `after`，返回 `next_cursor/has_more` 与 `newer_cursor/has_more_newer`，并统计 `total/activity_count`；前端共享 `useCommentTimeline` 按 id 合并需求页与 PR 页时间线；
 - **指标与身份**：`GET /api/metrics` 仅 admin 可访问并缓存 10s；root `Service` 不再回退隐式 `kexer/admin`，移除 `SetRequestAuth`；后台任务显式使用 `run.Requester`。
+
+**开发助手 DSH 沙箱化（v1.9 实现）**：
+
+- **沙箱运行接口**：`sandbox.Runtime` 增加 `StreamExec(ctx, lease, ExecRequest, ExecStreamHandlers)`；Docker 实现流式 demux attach（8 字节帧解析、逐行回调、行/总输出上限、回调错误立即 `Abort` 容器、超时/取消映射 `ErrTimeout`/`ErrAborted`）；Process 实现用行缓冲回调，保证本地测试一致；`AcquireRequest` 增加 `ExecTmpfs/TmpfsMB`，仅 DSH 开发 run 开启可执行 `/tmp`（DSH native binding loader 需要 `dlopen`，普通沙箱仍默认 `noexec`）；
+- **DSH 事件解析**：`dsh_runner.go` 抽象 `dshStreamState`，解析 `session/status/text/tool_call/tool_result/error/final`，累计 token usage，工具调用保留 callId/input/status/result/error（输入 ≤1000 字、结果 ≤2000 字、最多 64 条），宿主 `runDSH` 与沙箱 `runDSHInSandbox` 共用；
+- **开发沙箱镜像**：`deploy/sandbox/Dockerfile` 改为 Debian/glibc + Node 24 + Go 1.24 + bash + git + `@deepseek-ai/dsh@0.4.0-rc.2`，默认镜像 `wb-sandbox:v1.5.0`；构建时在 Linux 目标架构安装 DSH 原生依赖，禁止复用宿主 macOS `node_modules`；
+- **wb-dev patch**：`buildDSHDevPatch` 生成 `wb-dev` permission preset（`workspace-write` + `approval: never`），启用 `tool-bash`，禁用 web/jobs/subagent；provider key 只通过每次 `Exec` 的环境变量传入，不写入镜像或 workspace；
+- **Git 隔离与发布**：`prepareDSHRepo` 在宿主 clone 目标分支后把 `.git` 移出 `/workspace`（隐藏 sibling 目录），Agent 只能看到源码；宿主索引/测试/回收 patch 用 `GIT_DIR` + `GIT_WORK_TREE` 执行；`commitAndPushWorktree` 在宿主提交单个 commit，用一次性 `http.extraHeader` 执行 `git push` 到新分支或用非 force push fast-forward 当前 PR 分支（冲突映射 `PR_HEAD_CHANGED`），再调用 Gitea API 创建 PR / 更新 findings；`WB_DEV_AGENT=llm` 保留旧结构化 JSON 路径；
+- **步骤与修复**：`executeDSHDev` 覆盖步骤 2-6：写入 patch/prompt → DSH 工具循环（tool 事件落 `run_steps` 100+ seq）→ 删除临时配置/隔离 `.git` → 校验受保护路径 → 宿主自动探测测试并在失败时用 `--session-id` 续跑 DSH（最多 `WB_SANDBOX_MAX_REPAIR`）→ 回收 patch；步骤 7 由调用方 commit/push/PR；
+- **网络与资源边界**：DSH 容器（开发与拆解）使用内部 Docker 网络 + 每 run egress 代理 sidecar（`WB_DSH_EGRESS_MODE=proxy`，默认拒绝 IP 直连、私有/元数据地址，仅放行 provider `host:port` 与 `WB_DSH_EGRESS_ALLOW`）；普通沙箱保持 `WB_SANDBOX_NETWORK=none`；`WB_DSH_HOST_GATEWAY`（默认 `host.docker.internal`）用于把 host loopback provider URL 重写为容器可达地址；`WB_DSH_DEV_TMPFS_MB` 默认 512；DSH 模式要求 Docker，Process 兜底返回 `DSH_SANDBOX_REQUIRED`；
+- **验证**：`WB_TEST_DOCKER=1` 覆盖 Docker `StreamExec`/`ExecTmpfs`；`WB_TEST_DSH_DEV=1` 使用 mock provider 验证容器内 DSH 工具调用、workspace-write 写文件、外部 `GIT_DIR` patch/测试/回收完整步骤。
+
+**网络安全、只读拆解与 continue_pr（v1.10 实现）**：
+
+- **Egress 代理 sidecar**：`DockerRuntime.Acquire` 在 `EgressAllow` 非空时确保内部 Docker 网络（`Internal: true`，已有非 internal 网络直接报错），启动每 run 的 `wb-egress-proxy.mjs` 容器（Node 24，仅标准库），将其接入内部网络与外部 bridge；Agent 容器只接内部网络，并通过 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY` + `NODE_USE_ENV_PROXY=1` 走代理；代理执行 `CONNECT`/HTTP allowlist、拒绝 IP 直连/私有地址/元数据地址，记录拒绝日志；代理容器带 `wb.role=egress-proxy` + `wb.run_id` 标签，随 Lease 释放/Reconcile 回收；
+- **需求拆解只读容器**：`dshDecompose` 不再使用宿主 `runDSH`，改为准备只读仓库工作区 + 只读 config（patch/prompt）目录，调用 `Sandbox.Acquire`：`WorkspaceHostPath`（只读）、`ExtraBinds`（`/config:ro`）、`ReadOnlyRootfs`、`CapDrop ALL`、`no-new-privileges`、可执行 tmpfs `/tmp`；`runDSHInSandbox` 支持 `ConfigDir/HostConfigDir`、`wb-readonly` preset 与 egress 策略；`DSHDecomposeMode` 默认 `dsh`，失败回退 `llmDecompose`；
+- **continue_pr**：新增 `api/pulls/{id}/continue-pr` 与评论触发（PR/task scope）；`completeContinuePRDSH` 读取 run meta 中的 instruction，校验 open PR 与远端 head SHA，clone 固定 head 分支，执行 DSH，后以非 force `git push` fast-forward 追加单个 commit；不改 PR title/body、不触碰 findings，旧 review 因 head 变化自动 stale；`dev_result` 带 `mode=continue_pr/continued_pr=true`；
+- **活跃 run 对齐**：迁移 v3 用 `idx_runs_active_pr_impl` 共享 fix_findings/continue_pr 每 PR 唯一锁，`activeRunExists` 与 `activeRunConflictError` 对齐；`WB_DEV_AGENT=llm` 下 continue_pr 返回 `CONTINUE_PR_UNSUPPORTED`；
+- **验证**：`TestDSHDecomposeInReadOnlySandboxIntegration` 验证只读 workspace + 只读 config + DSH 容器拆解契约；`TestDockerRuntimeReadOnlyAndEgressProxyIntegration` 验证只读挂载、allowlist 放行与未列域名 403；`TestDSHSandboxRunWithMockProviderIntegration` 验证 DSH 通过 egress 代理访问 mock provider。
+
+**运行日志保留(v1.11 实现)**:
+
+- **TTL 清理**:`Start` 启动日志 GC(`WB_RUN_LOG_GC_INTERVAL_HOURS`,默认 6h,启动立即执行一次);成功 run `run_steps` 保留 30 天,失败/取消保留 90 天,`queued/running` 永不清理;过期删除 `run_steps` 并置 `agent_runs.logs_expired=1`;`RunDetail` 返回 `logs_expired/logs_truncated/logs_omitted`,过期时不再伪造里程碑步骤;
+- **单 run 预算**:DSH 每次工具轨迹写入后执行 `trimRunLogBudget`;总字节超过 `WB_RUN_LOG_MAX_PER_RUN_KB`(默认 1024KB)时按"最旧成功工具步骤优先"删除,保留阶段步骤与失败步骤,写入 `step_type=notice` 截断提示并累计 `logs_omitted`;
+- **全局容量**:超过 `WB_RUN_LOG_GLOBAL_MAX_MB`(默认 2048MB)时按"先最旧成功 run,再失败/取消 run"批量淘汰并标记 `logs_expired`;active/queued 永不淘汰;仍超出时只告警不删活动日志;`GET /api/metrics` 暴露 `run_logs.{bytes,runs_with_logs,expired_runs,truncated_runs}`;
+- **级联删除**:`DeleteRequirement` 先删对应 `run_steps` 再删 `agent_runs`,避免孤儿日志;迁移 v4 为 `agent_runs` 增加 `logs_expired/logs_truncated/logs_omitted` 并创建 `(status, ended_at)` 索引;
+- **前端**:`RunLogPanel` 对 `logs_expired` 展示过期说明,对 `logs_truncated` 展示截断提示并单独渲染 `notice` 步骤;全量日志归档仍保留为后续可选扩展(默认不落盘原始大日志);
+- **验证**:`TestDSHDecomposeInReadOnlySandboxIntegration`、`TestDockerRuntimeReadOnlyAndEgressProxyIntegration`、`TestDSHSandboxRunWithMockProviderIntegration` 保留原有覆盖。
+
+**测试超时配置(v1.13 实现)**:
+- **配置层次**:本次派发覆盖(`enqueueOpts.TestTimeoutSec` / `POST /api/tasks/{id}/runs` 的 `test_timeout_sec`) > 任务 `tasks.test_timeout_sec` > 全局 `WB_SANDBOX_TEST_TIMEOUT_SEC`(默认 300s);统一 clamp 到 `[30,1800]` 秒(可配置);
+- **任务编辑**:`POST /api/requirements/{id}/tasks` 与 `PATCH /api/tasks/{id}` 支持 `test_timeout_sec`(0 表示继承);人工设置写 `test_timeout_source=manual`,清空写空字符串;更新任务超时不会触发 Gitea Issue 标题/正文同步;任务接口返回 `suggested_test_timeout_sec/test_timeout_source/test_timeout_reason`;
+- **AI 建议**:DSH 与 LLM 拆解契约支持可选 `suggested_test_timeout_sec` + `timeout_reason`;`parseDecomposeContract` 传递给 `decomposeDraft`,`completeDecompose` 在写库前用 `suggestTestTimeout` 结合全局默认值和历史成功测试步骤(`run_steps.seq=5,state=done,duration_ms`)的 p90 校准并 clamp;AI 建议预填为任务超时,人工可修改/清空;
+- **run 快照**:`enqueueRun` 为 implement run 解析并写入 `agent_runs.meta`:`test_timeout_sec`、`test_timeout_source`(`run_override/task/repo_default/global_default`);`Run` API 返回 `test_timeout_sec/test_timeout_source/test_command`,运行中落地的 `test_command` 由 `runWorkspaceTests` 回填;
+- **执行语义**:Docker 测试命令用容器内 `timeout --kill-after=5s <sec>s sh -c <cmd>` 包裹,只终止测试进程而不 abort 开发容器;沙箱 Exec 自身超时留 `sec+20s` 余量;Process 回退路径使用 Exec 超时;超时返回 `504 SANDBOX_TEST_TIMEOUT` 并附带 `command/timeout_sec/elapsed_ms/stdout/stderr` 详情,错误消息包含 `timeout=Nds` 与最近输出片段;
+- **超时隔离**:`continue_pr` 不再使用 5 分钟固定总超时,改为仅监听取消;DSH 模型调用超时仍为 `WB_DSH_TIMEOUT_SEC`,测试命令按任务超时独立执行;`executeDSHDev` 与 legacy `sandboxGenerateApplyTest` 都使用有效测试超时计划;
+- **前端**:任务卡片展示测试超时来源与时长并支持编辑;派发弹窗可填写本次 run 临时覆盖;仓库页可设置默认测试超时;Run 详情/日志抽屉展示 `测试超时` 与来源、测试命令;
+- **验证**:`TestTestTimeoutResolutionAndSnapshot`、`TestSuggestTestTimeoutUsesHistoryAndBounds`、`TestTaskAndRepoTimeoutSettings`、`TestRunWorkspaceTestsTimeoutReturnsStructuredError`。
+
+**列表分页(v1.12 实现)**:
+- 统一页码分页:`page`/`page_size`(1-based,page_size 上限 100),响应返回 `{items,total,page,page_size,total_pages}`;越界页由服务端夹紧到最后一页;
+- 需求列表保持 10/页;`GET /api/pulls`、`GET /api/notifications`、`GET /api/me/ssh-keys`、`GET /api/repos` 在带 `page`/`page_size` 时启用分页(旧调用不带分页参数仍返回全量,兼容下拉/选择器);仓库分页支持 `q` 搜索与 `filter=all|pr|issue`,并返回全局 `stats{total_repos,branch_count,open_pr_count}`;
+- `GET /api/runs?view=board` 支持 `running_page/size`(默认 5)、`queued_page/size`(默认 10)、`terminal_page/size`(默认 10),返回 `running_page/queued_page/terminal_page` 元数据;兼容 `terminal_limit`;前端三个区块独立分页;
+- 前端共享 `Pager` 组件统一页码/上一页/下一页与总数展示;运行队列/仓库/通知/SSH/评审/需求列表分别为 10/页(运行中卡片 5/页);
 
 **结构化输出校验**：
 - 评审/拆解/诊断强制走 tool call（`write_findings` / `propose_tasks` / `write_diagnose`）而非自由 JSON；

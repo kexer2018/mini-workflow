@@ -237,12 +237,14 @@ func deriveStatusAndStage(storedStatus string, sig taskSignals) (status, stage s
 	return status, stage
 }
 
-func (s *Service) taskDetailFromRow(id, reqID, reqTitle, title, summary, body, storedStatus, source string, humanEdited int, editedBy, editedAt, sugRepoID string, sugScore float64, sugReason, created, updated string) (model.Task, error) {
+func (s *Service) taskDetailFromRow(id, reqID, reqTitle, title, summary, body, storedStatus, source string, humanEdited int, editedBy, editedAt, sugRepoID string, sugScore float64, sugReason string, testTimeoutSec, suggestedTestTimeoutSec int, testTimeoutSource, testTimeoutReason, created, updated string) (model.Task, error) {
 	sig := s.taskSignals(id)
 	status, stage := deriveStatusAndStage(storedStatus, sig)
 	t := model.Task{
 		ID: id, RequirementID: reqID, RequirementTitle: reqTitle, Title: title, Summary: summary, BodyMD: body,
 		Status: status, RequirementStage: stage, Source: source, HumanEdited: i2b(humanEdited),
+		TestTimeoutSec: testTimeoutSec, SuggestedTestTimeoutSec: suggestedTestTimeoutSec,
+		TestTimeoutSource: testTimeoutSource, TestTimeoutReason: testTimeoutReason,
 		EditedBy: editedBy, EditedAt: editedAt, Bindings: sig.bindings, CreatedAt: created, UpdatedAt: updated,
 		Progress: model.TaskProgress{
 			DevStarted:  sig.activeRun || sig.anyPR || sig.allClosed,
@@ -293,11 +295,12 @@ func (s *Service) tasksForRequirements(reqIDs []string) (map[string][]model.Task
 		rows.Close()
 	}
 	type rawTaskRow struct {
-		id, rid, title, summary, body, status, source, editedBy, editedAt, sugRepoID, sugReason, created, updated string
-		humanEdited                                                                                               int
-		sugScore                                                                                                  float64
+		id, rid, title, summary, body, status, source, editedBy, editedAt, sugRepoID, sugReason string
+		testTimeoutSource, testTimeoutReason, created, updated                                  string
+		humanEdited, testTimeoutSec, suggestedTestTimeoutSec                                    int
+		sugScore                                                                                float64
 	}
-	rows, err := s.DB.Query(`SELECT id,requirement_id,title,summary,body_md,status,source,human_edited,edited_by,edited_at,suggested_repo_id,suggested_score,suggested_reason,created_at,updated_at FROM tasks WHERE requirement_id IN (`+ph+`) ORDER BY requirement_id, sort_order, rowid`, args...)
+	rows, err := s.DB.Query(`SELECT id,requirement_id,title,summary,body_md,status,source,human_edited,edited_by,edited_at,suggested_repo_id,suggested_score,suggested_reason,test_timeout_sec,suggested_test_timeout_sec,test_timeout_source,test_timeout_reason,created_at,updated_at FROM tasks WHERE requirement_id IN (`+ph+`) ORDER BY requirement_id, sort_order, rowid`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +310,7 @@ func (s *Service) tasksForRequirements(reqIDs []string) (map[string][]model.Task
 	seenRepo := map[string]bool{}
 	for rows.Next() {
 		var r rawTaskRow
-		if err := rows.Scan(&r.id, &r.rid, &r.title, &r.summary, &r.body, &r.status, &r.source, &r.humanEdited, &r.editedBy, &r.editedAt, &r.sugRepoID, &r.sugScore, &r.sugReason, &r.created, &r.updated); err != nil {
+		if err := rows.Scan(&r.id, &r.rid, &r.title, &r.summary, &r.body, &r.status, &r.source, &r.humanEdited, &r.editedBy, &r.editedAt, &r.sugRepoID, &r.sugScore, &r.sugReason, &r.testTimeoutSec, &r.suggestedTestTimeoutSec, &r.testTimeoutSource, &r.testTimeoutReason, &r.created, &r.updated); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -345,6 +348,8 @@ func (s *Service) tasksForRequirements(reqIDs []string) (map[string][]model.Task
 		t := model.Task{
 			ID: r.id, RequirementID: r.rid, RequirementTitle: titles[r.rid], Title: r.title, Summary: r.summary, BodyMD: r.body,
 			Status: status, RequirementStage: stage, Source: r.source, HumanEdited: i2b(r.humanEdited),
+			TestTimeoutSec: r.testTimeoutSec, SuggestedTestTimeoutSec: r.suggestedTestTimeoutSec,
+			TestTimeoutSource: r.testTimeoutSource, TestTimeoutReason: r.testTimeoutReason,
 			EditedBy: r.editedBy, EditedAt: r.editedAt, Bindings: sig.bindings, CreatedAt: r.created, UpdatedAt: r.updated,
 			Progress: model.TaskProgress{
 				DevStarted:  sig.activeRun || sig.anyPR || sig.allClosed,
@@ -889,6 +894,7 @@ func (s *Service) DeleteRequirement(id string) error {
 		{`DELETE FROM attachments WHERE requirement_id=?`, []any{id}},
 		{`DELETE FROM requirement_repos WHERE requirement_id=?`, []any{id}},
 		{`DELETE FROM comments WHERE scope_type='requirement' AND scope_id=?`, []any{id}},
+		{`DELETE FROM run_steps WHERE run_id IN (SELECT id FROM agent_runs WHERE requirement_id=?)`, []any{id}},
 		{`DELETE FROM agent_runs WHERE requirement_id=?`, []any{id}},
 		{`DELETE FROM notifications WHERE route=?`, []any{"/requirements/" + id}},
 		{`DELETE FROM requirements WHERE id=?`, []any{id}},
@@ -999,9 +1005,10 @@ func stripXMLTags(s string) string {
 
 // ---------- tasks ----------
 type TaskCreateInput struct {
-	Title   string `json:"title"`
-	Summary string `json:"summary"`
-	BodyMD  string `json:"body_md"`
+	Title          string `json:"title"`
+	Summary        string `json:"summary"`
+	BodyMD         string `json:"body_md"`
+	TestTimeoutSec int    `json:"test_timeout_sec"`
 }
 
 func (s *Service) CreateTask(reqID string, in TaskCreateInput) (TaskResult, error) {
@@ -1023,12 +1030,19 @@ func (s *Service) CreateTask(reqID string, in TaskCreateInput) (TaskResult, erro
 	if len(body) > 20000 {
 		return TaskResult{}, errf(http.StatusBadRequest, "BODY_TOO_LONG", "任务描述不超过 20000 字符")
 	}
+	if err := s.validateTestTimeout(in.TestTimeoutSec); err != nil {
+		return TaskResult{}, err
+	}
+	timeoutSource := ""
+	if in.TestTimeoutSec > 0 {
+		timeoutSource = testTimeoutSourceManual
+	}
 	var maxOrder int
 	_ = s.DB.QueryRow(`SELECT COALESCE(MAX(sort_order),0) FROM tasks WHERE requirement_id=?`, reqID).Scan(&maxOrder)
 	id := s.nextID("t")
 	now := nowRFC()
-	_, err := s.DB.Exec(`INSERT INTO tasks(id,requirement_id,title,summary,body_md,status,source,human_edited,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,?,?)`,
-		id, reqID, title, summary, body, model.TaskDraft, "manual", maxOrder+1, now, now)
+	_, err := s.DB.Exec(`INSERT INTO tasks(id,requirement_id,title,summary,body_md,status,source,human_edited,test_timeout_sec,test_timeout_source,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?)`,
+		id, reqID, title, summary, body, model.TaskDraft, "manual", in.TestTimeoutSec, timeoutSource, maxOrder+1, now, now)
 	if err != nil {
 		return TaskResult{}, err
 	}
@@ -1059,25 +1073,28 @@ func (s *Service) GetTask(id string) (model.Task, error) {
 		return model.Task{}, err
 	}
 	var title, summary, body, status, source, editedBy, editedAt, sugRepoID, sugReason, created, updated string
-	var humanEdited int
+	var timeoutSource, timeoutReason string
+	var humanEdited, timeoutSec, suggestedTimeoutSec int
 	var sugScore float64
-	err = s.DB.QueryRow(`SELECT title,summary,body_md,status,source,human_edited,edited_by,edited_at,suggested_repo_id,suggested_score,suggested_reason,created_at,updated_at FROM tasks WHERE id=?`, id).
-		Scan(&title, &summary, &body, &status, &source, &humanEdited, &editedBy, &editedAt, &sugRepoID, &sugScore, &sugReason, &created, &updated)
+	err = s.DB.QueryRow(`SELECT title,summary,body_md,status,source,human_edited,edited_by,edited_at,suggested_repo_id,suggested_score,suggested_reason,test_timeout_sec,suggested_test_timeout_sec,test_timeout_source,test_timeout_reason,created_at,updated_at FROM tasks WHERE id=?`, id).
+		Scan(&title, &summary, &body, &status, &source, &humanEdited, &editedBy, &editedAt, &sugRepoID, &sugScore, &sugReason, &timeoutSec, &suggestedTimeoutSec, &timeoutSource, &timeoutReason, &created, &updated)
 	if err != nil {
 		return model.Task{}, err
 	}
-	return s.taskDetailFromRow(id, reqID, reqTitle, title, summary, body, status, source, humanEdited, editedBy, editedAt, sugRepoID, sugScore, sugReason, created, updated)
+	return s.taskDetailFromRow(id, reqID, reqTitle, title, summary, body, status, source, humanEdited, editedBy, editedAt, sugRepoID, sugScore, sugReason, timeoutSec, suggestedTimeoutSec, timeoutSource, timeoutReason, created, updated)
 }
 
 type TaskPatch struct {
-	Title   *string `json:"title"`
-	Summary *string `json:"summary"`
-	BodyMD  *string `json:"body_md"`
+	Title          *string `json:"title"`
+	Summary        *string `json:"summary"`
+	BodyMD         *string `json:"body_md"`
+	TestTimeoutSec *int    `json:"test_timeout_sec"`
 }
 
 func (s *Service) UpdateTask(id string, p TaskPatch) (TaskResult, error) {
-	var reqID, oldTitle, oldSummary, oldBody, storedStatus string
-	err := s.DB.QueryRow(`SELECT requirement_id,title,summary,body_md,status FROM tasks WHERE id=?`, id).Scan(&reqID, &oldTitle, &oldSummary, &oldBody, &storedStatus)
+	var reqID, oldTitle, oldSummary, oldBody, storedStatus, oldTimeoutSource string
+	var oldTimeoutSec int
+	err := s.DB.QueryRow(`SELECT requirement_id,title,summary,body_md,status,test_timeout_sec,test_timeout_source FROM tasks WHERE id=?`, id).Scan(&reqID, &oldTitle, &oldSummary, &oldBody, &storedStatus, &oldTimeoutSec, &oldTimeoutSource)
 	if err == sql.ErrNoRows {
 		return TaskResult{}, errf(http.StatusNotFound, "TASK_NOT_FOUND", "任务不存在")
 	}
@@ -1110,29 +1127,65 @@ func (s *Service) UpdateTask(id string, p TaskPatch) (TaskResult, error) {
 	if len(body) > 20000 {
 		return TaskResult{}, errf(http.StatusBadRequest, "BODY_TOO_LONG", "任务描述不超过 20000 字符")
 	}
-	if title == oldTitle && summary == oldSummary && body == oldBody {
+	timeoutSec, timeoutSource := oldTimeoutSec, oldTimeoutSource
+	if p.TestTimeoutSec != nil {
+		if err := s.validateTestTimeout(*p.TestTimeoutSec); err != nil {
+			return TaskResult{}, err
+		}
+		v := *p.TestTimeoutSec
+		if v != oldTimeoutSec {
+			timeoutSec = v
+			if v == 0 {
+				timeoutSource = ""
+			} else {
+				timeoutSource = testTimeoutSourceManual
+			}
+		} else if v == 0 {
+			timeoutSource = ""
+		}
+	}
+	contentChanged := title != oldTitle || summary != oldSummary || body != oldBody
+	timeoutChanged := timeoutSec != oldTimeoutSec
+	if !contentChanged && !timeoutChanged {
 		return TaskResult{Task: cur}, nil
 	}
 	now := nowRFC()
-	_, err = s.DB.Exec(`UPDATE tasks SET title=?,summary=?,body_md=?,human_edited=1,edited_by=?,edited_at=?,updated_at=? WHERE id=?`,
-		title, summary, body, s.currentUser().Username, now, now, id)
+	_, err = s.DB.Exec(`UPDATE tasks SET title=?,summary=?,body_md=?,test_timeout_sec=?,test_timeout_source=?,human_edited=1,edited_by=?,edited_at=?,updated_at=? WHERE id=?`,
+		title, summary, body, timeoutSec, timeoutSource, s.currentUser().Username, now, now, id)
 	if err != nil {
 		return TaskResult{}, err
 	}
+	msgParts := []string{}
+	if contentChanged {
+		titlePart := fmt.Sprintf("「%s」->「%s」", oldTitle, title)
+		if oldTitle == title {
+			titlePart = fmt.Sprintf("「%s」", title)
+		}
+		msgParts = append(msgParts, "标题/说明已更新 "+titlePart)
+	}
+	if timeoutChanged {
+		oldLabel := "继承默认"
+		if oldTimeoutSec > 0 {
+			oldLabel = fmt.Sprintf("%d 秒", oldTimeoutSec)
+		}
+		newLabel := "继承默认"
+		if timeoutSec > 0 {
+			newLabel = fmt.Sprintf("%d 秒", timeoutSec)
+		}
+		msgParts = append(msgParts, fmt.Sprintf("测试超时 %s -> %s", oldLabel, newLabel))
+	}
+	msg := fmt.Sprintf("%s 编辑任务「%s」:%s", s.actorName(), title, strings.Join(msgParts, ";"))
 	bindingIDs := []string{}
+	bound := contentChanged && len(cur.Bindings) > 0
+	syncErrors := []string{}
+	// 仅在标题/说明变化时同步更新 Gitea 中已创建的 Issue
 	for _, b := range cur.Bindings {
+		if !contentChanged {
+			break
+		}
 		if b.IssueState == model.IssueOpen {
 			bindingIDs = append(bindingIDs, b.ID)
 		}
-	}
-	bound := len(cur.Bindings) > 0
-	msg := fmt.Sprintf("%s 编辑任务%s:标题/说明已更新", s.actorName(), fmt.Sprintf("「%s」->「%s」", oldTitle, title))
-	if oldTitle == title {
-		msg = fmt.Sprintf("%s 编辑任务「%s」:标题/说明已更新", s.actorName(), title)
-	}
-	// 同步更新 Gitea 中已创建的 Issue
-	syncErrors := []string{}
-	for _, b := range cur.Bindings {
 		if b.IssueState != model.IssueOpen || b.IssueNumber == 0 {
 			continue
 		}
@@ -1168,10 +1221,13 @@ func (s *Service) UpdateTask(id string, p TaskPatch) (TaskResult, error) {
 	}
 	msg += "。"
 	c := s.addSystemComment("requirement", reqID, msg)
-	s.audit("task.update", "task", id, map[string]any{"binding_ids": bindingIDs})
+	s.audit("task.update", "task", id, map[string]any{"binding_ids": bindingIDs, "test_timeout_sec": timeoutSec, "test_timeout_source": timeoutSource})
 	s.Hub.Publish("task.updated", map[string]any{"task_id": id, "requirement_id": reqID, "action": "updated"})
 	updated, _ := s.GetTask(id)
 	sync := &TaskSyncInfo{IssueUpdateQueued: len(bindingIDs) > 0, BindingIDs: bindingIDs}
+	if !contentChanged {
+		sync = nil
+	}
 	return TaskResult{Task: updated, Comment: &c, Sync: sync}, nil
 }
 
@@ -1848,11 +1904,25 @@ func (s *Service) CreateComment(scopeType, scopeID, bodyMD, replyToID string) (C
 				s.addAssistantText(scopeType, scopeID, "dev", "请指定仓库(例如 `repo=repo-api`)或使用任务卡片的「派发 @开发助手」。", c.ID)
 				return res, nil
 			}
+			if isContinuePRInstruction(bodyMD) {
+				run, placeholder, cerr := s.DispatchContinuePRFromTask(scopeID, chosen.RepositoryID, bodyMD, c.ID)
+				if cerr != nil {
+					var ae *APIError
+					if ok := asAPIError(cerr, &ae); ok {
+						s.addAssistantText(scopeType, scopeID, "dev", ae.Message, c.ID)
+						return res, nil
+					}
+					return res, cerr
+				}
+				res.Run = &run
+				res.PlaceholderComment = placeholder
+				return res, nil
+			}
 			if chosen.IssueState != model.IssueOpen {
 				s.addAssistantText(scopeType, scopeID, "dev", "Issue 尚未创建完成或已关闭,当前不能派发。", c.ID)
 				return res, nil
 			}
-			run, placeholder, err := s.DispatchImplement(scopeType, scopeID, task, chosen.RepositoryID, &c, bodyMD)
+			run, placeholder, err := s.DispatchImplement(scopeType, scopeID, task, chosen.RepositoryID, &c, bodyMD, 0)
 			if err != nil {
 				var ae *APIError
 				if ok := asAPIError(err, &ae); ok {
@@ -1888,7 +1958,25 @@ func (s *Service) CreateComment(scopeType, scopeID, bodyMD, replyToID string) (C
 			res.Run = &run
 			res.PlaceholderComment = placeholder
 		} else if strings.Contains(bodyMD, "开发助手") || strings.Contains(lower, "bot-dev") {
-			s.addAssistantText(scopeType, scopeID, "dev", "PR 上的修改请使用「接受审查建议修复」;这里可 @评审助手 评审 PR,或 @运维助手 诊断 CI。", c.ID)
+			if isContinuePRInstruction(bodyMD) {
+				base, berr := s.loadPRBase(scopeID)
+				if berr != nil {
+					return res, berr
+				}
+				run, placeholder, cerr := s.enqueueContinuePR(base, bodyMD, "pull_request", scopeID, c.ID)
+				if cerr != nil {
+					var ae *APIError
+					if ok := asAPIError(cerr, &ae); ok {
+						s.addAssistantText(scopeType, scopeID, "dev", ae.Message, c.ID)
+						return res, nil
+					}
+					return res, cerr
+				}
+				res.Run = &run
+				res.PlaceholderComment = placeholder
+				return res, nil
+			}
+			s.addAssistantText(scopeType, scopeID, "dev", "PR 上的修改请使用「接受审查建议修复」或 `@开发助手 continue_pr <修改指令>` 继续修改当前 PR。", c.ID)
 		}
 	}
 	return res, nil

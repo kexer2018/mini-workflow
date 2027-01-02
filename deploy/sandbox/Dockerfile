@@ -1,27 +1,38 @@
 # General-purpose sandbox image for Mini Workflow agent runs.
 # Build:
-#   docker build -t wb-sandbox:v1.4.2 -f deploy/sandbox/Dockerfile deploy/sandbox
+#   docker build -t wb-sandbox:v1.5.0 -f deploy/sandbox/Dockerfile deploy/sandbox
 # The runtime mounts a per-run workspace at /workspace, runs as the host UID/GID,
 # with a read-only rootfs, tmpfs /tmp, no capabilities and network=none by default.
-# Included runtimes: Go (golang:1.24-alpine), Node.js 22 + npm (copied from local
-# node:22-alpine image). Repository cloning happens on the host, so git is not
-# required inside the sandbox.
-FROM node:22-alpine AS nodejs
+# Included runtimes: Go (copied from golang:1.24-bookworm), Node.js 24 + npm and
+# DeepSeek Harness (dsh) 0.4.0-rc.2 for the development assistant.
+# Repository cloning happens on the host; git is included because DSH/bash agents
+# may inspect repository metadata or run verification commands that need it.
+FROM node:24-bookworm-slim AS runtime
 
-FROM golang:1.24-alpine
+COPY --from=golang:1.24-bookworm /usr/local/go /usr/local/go
 
-COPY --from=nodejs /usr/local/bin/node /usr/local/bin/node
-COPY --from=nodejs /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    bash git ca-certificates libstdc++6 \
+  && rm -rf /var/lib/apt/lists/*
 
-RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
-  && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-  && apk add --no-cache ca-certificates libstdc++
+# Install DSH in the Linux glibc image so its prebuilt arm64/x64 native
+# dependencies are selected at build time. Do not copy host node_modules.
+RUN npm install -g @deepseek-ai/dsh@0.4.0-rc.2 --no-audit --no-fund \
+  && npm cache clean --force \
+  && dsh --version
 
-ENV HOME=/tmp/wb-home \
+COPY egress-proxy.mjs /usr/local/bin/wb-egress-proxy.mjs
+RUN chmod 755 /usr/local/bin/wb-egress-proxy.mjs
+
+ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/tmp/wb-home \
+    TMPDIR=/tmp \
     GOCACHE=/tmp/go-cache \
     GOMODCACHE=/tmp/go-mod \
     GOPATH=/tmp/go-path \
     NPM_CONFIG_CACHE=/tmp/npm-cache \
+    DSH_TELEMETRY_DISABLED=1 \
     CI=true
 
 WORKDIR /workspace

@@ -21,18 +21,21 @@ import {
   HelpTip,
   Icon,
   Markdown,
-  Modal,
-  PageHead,
-  REQ_STATUS_LABEL,
-  TASK_STATUS_META,
-  attachmentStatus,
-  fmtBytes,
-  fmtDateTime,
-  toast,
+	LIST_PAGE_SIZE,
+	Modal,
+	PageHead,
+	Pager,
+	REQ_STATUS_LABEL,
+	TASK_STATUS_META,
+	attachmentStatus,
+	fmtBytes,
+	fmtDateTime,
+	fmtTimeoutSec,
+	timeoutSourceLabel,
+	toast,
 } from '../ui';
 
 type RequirementsResponse = { items: RequirementListItem[]; total: number; page: number; page_size: number };
-const REQUIREMENTS_PAGE_SIZE = 10;
 type DetailResponse = RequirementDetail;
 type AssistantsResponse = { items: Assistant[] };
 type ReposResponse = { items: Repository[] };
@@ -60,12 +63,12 @@ export function RequirementsPage() {
     queryKey: ['requirements', query, page],
     queryFn: () =>
       api<RequirementsResponse>(
-        `/api/requirements?q=${encodeURIComponent(query)}&page=${page}&page_size=${REQUIREMENTS_PAGE_SIZE}`,
+        `/api/requirements?q=${encodeURIComponent(query)}&page=${page}&page_size=${LIST_PAGE_SIZE}`,
       ),
   });
   const items = data?.items || [];
   const total = data?.total ?? 0;
-  const pages = Math.max(1, Math.ceil(total / REQUIREMENTS_PAGE_SIZE));
+  const pages = Math.max(1, Math.ceil(total / LIST_PAGE_SIZE));
   const resetSearch = () => {
     setSearchInput('');
     setQuery('');
@@ -157,14 +160,7 @@ export function RequirementsPage() {
           })}
         </div>
       )}
-      {total > REQUIREMENTS_PAGE_SIZE || pages > 1 ? (
-        <div className="req-pager">
-          <span className="muted small">共 {total} 条</span>
-          <button type="button" className="btn small" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button>
-          <span className="small">第 {page} / {pages} 页</span>
-          <button type="button" className="btn small" disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页</button>
-        </div>
-      ) : null}
+      <Pager standalone page={page} totalPages={pages} total={data?.total ?? 0} pageSize={data?.page_size ?? LIST_PAGE_SIZE} onChange={setPage} />
       {open ? (
         <RequirementFormModal
           mode="create"
@@ -665,7 +661,7 @@ export function RequirementDetailPage() {
   });
   const { data: runsData } = useQuery({
     queryKey: ['runs'],
-    queryFn: () => api<RunBoard>('/api/runs?view=board&terminal_limit=8'),
+    queryFn: () => api<RunBoard>('/api/runs?view=board&running_page=1&running_page_size=100&queued_page=1&queued_page_size=100&terminal_page=1&terminal_page_size=1'),
   });
 
   const reqAsst = (assistantsData?.items || []).find((a) => a.key === 'req');
@@ -825,13 +821,6 @@ export function RequirementDetailPage() {
     setModal({ type: 'dispatch', preset: `${options[0].task.id}|${options[0].binding.repository_id}` });
   };
 
-  const dispatchOne = (taskId: string, repoId: string) =>
-    run(`dispatch-${taskId}-${repoId}`, async () => {
-      await api(`/api/tasks/${taskId}/runs`, { method: 'POST', body: { repository_id: repoId }, idempotencyKey: uidempotencyKey() });
-      toast.info('已派发 @开发助手 run');
-      await refresh();
-    });
-
   const syncIssues = (taskId: string) =>
     run(`sync-${taskId}`, async () => {
       await api(`/api/tasks/${taskId}/sync-issues`, { method: 'POST', body: {}, idempotencyKey: uidempotencyKey() });
@@ -839,13 +828,13 @@ export function RequirementDetailPage() {
       await refresh();
     });
 
-  const submitTaskEdit = (task: Task, title: string, summary: string, setError: (s: string) => void) => {
+  const submitTaskEdit = (task: Task, title: string, summary: string, timeoutSec: number, setError: (s: string) => void) => {
     if (!title.trim()) {
       setError('请填写任务标题');
       return;
     }
     setBusyAction('task-edit');
-    api<{ task: Task }>(`/api/tasks/${task.id}`, { method: 'PATCH', body: { title: title.trim(), summary: summary.trim() }, idempotencyKey: uidempotencyKey() })
+    api<{ task: Task }>(`/api/tasks/${task.id}`, { method: 'PATCH', body: { title: title.trim(), summary: summary.trim(), test_timeout_sec: timeoutSec }, idempotencyKey: uidempotencyKey() })
       .then(async (res) => {
         const bound = res.task.bindings.length > 0;
         toast.success(bound ? '任务已更新,关联 Issue 将同步最新标题/描述' : '任务已更新');
@@ -856,13 +845,13 @@ export function RequirementDetailPage() {
       .finally(() => setBusyAction(null));
   };
 
-  const submitTaskCreate = (title: string, summary: string, setError: (s: string) => void) => {
+  const submitTaskCreate = (title: string, summary: string, timeoutSec: number, setError: (s: string) => void) => {
     if (!title.trim()) {
       setError('请填写任务标题');
       return;
     }
     setBusyAction('task-create');
-    api<{ task: Task }>(`/api/requirements/${id}/tasks`, { method: 'POST', body: { title: title.trim(), summary: summary.trim() }, idempotencyKey: uidempotencyKey() })
+    api<{ task: Task }>(`/api/requirements/${id}/tasks`, { method: 'POST', body: { title: title.trim(), summary: summary.trim(), test_timeout_sec: timeoutSec }, idempotencyKey: uidempotencyKey() })
       .then(async () => {
         toast.success('已新增草稿任务');
         setModal(null);
@@ -996,10 +985,31 @@ export function RequirementDetailPage() {
                           <Badge color={stColor}>{stLabel}</Badge>
                           {t.source === 'manual' ? <Badge color="blue">人工新增</Badge> : null}
                           {t.human_edited ? <Badge color="slate">人工已修改</Badge> : null}
+                          {(() => {
+                            const sec = t.test_timeout_sec || 0;
+                            const src = t.test_timeout_source || '';
+                            const text = sec <= 0
+                              ? '测试超时 继承默认'
+                              : `测试超时 ${src === 'ai' ? 'AI 建议 ' : src === 'manual' ? '手动 ' : src === 'suggested' ? '建议 ' : ''}${fmtTimeoutSec(sec)}`;
+                            const cls = `task-timeout-chip ${sec <= 0 ? 'is-inherit' : `is-${src || 'default'}`}`;
+                            const hint = t.test_timeout_reason || (sec <= 0 ? '未设置任务超时,将继承全局默认' : '点击修改测试超时');
+                            if (!editable) return <span className={cls} title={hint}>{text}</span>;
+                            return (
+                              <button
+                                type="button"
+                                className={`${cls} task-timeout-btn`}
+                                onClick={() => setModal({ type: 'task-edit', task: t })}
+                                title={hint}
+                              >
+                                {text}
+                                <span className="task-timeout-edit">修改</span>
+                              </button>
+                            );
+                          })()}
                           {editable || deletable ? (
                             <span className="task-row-actions">
                               {editable ? (
-                                <button type="button" className="btn small ghost task-mini-btn" onClick={() => setModal({ type: 'task-edit', task: t })} title="编辑任务标题与说明">
+                                <button type="button" className="btn small ghost task-mini-btn" onClick={() => setModal({ type: 'task-edit', task: t })} title="编辑任务标题、说明与测试超时">
                                   <Icon name="task" />编辑
                                 </button>
                               ) : null}
@@ -1105,7 +1115,6 @@ export function RequirementDetailPage() {
                         else if (b.issue_state === 'failed') stBadge = ['创建失败', 'red'];
                         else if (b.open_pr_id) stBadge = ['待评审', 'violet'];
                         else stBadge = ['待开发', 'blue'];
-                        const key = `dispatch-${t.id}-${b.repository_id}`;
                         return (
                           <div className={`bind-card ${b.issue_state === 'creating' ? 'is-creating' : b.issue_state === 'failed' ? 'is-failed' : ''}`} key={b.id}>
                             <div className="bind-top">
@@ -1122,8 +1131,8 @@ export function RequirementDetailPage() {
                               <div className="bind-action"><Link className="btn small ghost" to={`/pulls/${b.open_pr_id}`}>查看 PR #{b.open_pr_number}</Link></div>
                             ) : (
                               <div className="bind-action">
-                                <button type="button" className="btn small" onClick={() => dispatchOne(t.id, b.repository_id)} disabled={busyAction === key}>
-                                  {busyAction === key ? '派发中...' : '派发 @开发助手'}
+                                <button type="button" className="btn small" onClick={() => setModal({ type: 'dispatch', preset: `${t.id}|${b.repository_id}` })}>
+                                  派发 @开发助手
                                 </button>
                               </div>
                             )}
@@ -1292,8 +1301,11 @@ export function RequirementDetailPage() {
           mode="edit"
           initialTitle={modal.task.title}
           initialSummary={modal.task.summary}
+          initialTimeout={modal.task.test_timeout_sec || 0}
+          suggestedTimeout={modal.task.suggested_test_timeout_sec || 0}
+          suggestionReason={modal.task.test_timeout_reason || ''}
           onClose={() => setModal(null)}
-          onSubmit={(title, summary, setError) => submitTaskEdit(modal.task, title, summary, setError)}
+          onSubmit={(title, summary, timeoutSec, setError) => submitTaskEdit(modal.task, title, summary, timeoutSec, setError)}
           busy={busyAction === 'task-edit'}
         />
       ) : null}
@@ -1439,6 +1451,9 @@ function TaskFormModal({
   mode,
   initialTitle = '',
   initialSummary = '',
+  initialTimeout = 0,
+  suggestedTimeout = 0,
+  suggestionReason = '',
   onClose,
   onSubmit,
   busy,
@@ -1447,18 +1462,31 @@ function TaskFormModal({
   mode: 'create' | 'edit';
   initialTitle?: string;
   initialSummary?: string;
+  initialTimeout?: number;
+  suggestedTimeout?: number;
+  suggestionReason?: string;
   onClose: () => void;
-  onSubmit: (title: string, summary: string, setError: (s: string) => void) => void;
+  onSubmit: (title: string, summary: string, timeoutSec: number, setError: (s: string) => void) => void;
   busy: boolean;
 }) {
   const [t, setT] = useState(initialTitle);
   const [s, setS] = useState(initialSummary);
+  const [timeout, setTimeoutSec] = useState(initialTimeout > 0 ? String(initialTimeout) : '');
   const [error, setError] = useState('');
+  const submit = () => {
+    const raw = timeout.trim();
+    const sec = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(sec) || sec < 0 || !Number.isInteger(sec)) {
+      setError('测试超时需填写正整数秒,留空表示继承仓库/全局默认');
+      return;
+    }
+    onSubmit(t, s, sec, setError);
+  };
   return (
     <Modal
       title={title}
       onClose={onClose}
-      onSubmit={() => onSubmit(t, s, setError)}
+      onSubmit={submit}
       error={error}
       footer={
         <>
@@ -1474,6 +1502,24 @@ function TaskFormModal({
       <div className="field">
         <label>任务说明</label>
         <textarea rows={4} value={s} onChange={(e) => setS(e.target.value)} placeholder="一句话说明范围与验收要点" maxLength={500} />
+      </div>
+      <div className="field">
+        <label>测试超时(秒)<HelpTip text="每个任务独立设置；留空表示继承全局默认。建议 30-1800 秒，可按任务复杂度调整" /></label>
+        <input
+          type="number"
+          min={0}
+          step={30}
+          value={timeout}
+          onChange={(e) => setTimeoutSec(e.target.value)}
+          placeholder="留空继承仓库/全局默认"
+        />
+        {suggestedTimeout > 0 ? (
+          <div className="field-hint">
+            建议 {fmtTimeoutSec(suggestedTimeout)}{suggestionReason ? ` · ${suggestionReason}` : ''}
+          </div>
+        ) : (
+          <div className="field-hint">不同任务可设置不同测试超时；不设置则继承全局默认</div>
+        )}
       </div>
     </Modal>
   );
@@ -1560,18 +1606,36 @@ function DispatchModal({
   }, [tasks]);
   const [value, setValue] = useState(preset || options[0]?.value || '');
   const [comment, setComment] = useState('');
+  const [timeout, setTimeoutSec] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const selectedOption = options.find((o) => o.value === value);
   const submit = async () => {
     if (!value) {
       setError('请选择任务与仓库');
       return;
     }
     const [taskId, repoId] = value.split('|');
+    let overrideTimeout = 0;
+    if (timeout.trim() !== '') {
+      overrideTimeout = Number(timeout);
+      if (!Number.isFinite(overrideTimeout) || overrideTimeout <= 0 || !Number.isInteger(overrideTimeout)) {
+        setError('本次测试超时需填写正整数秒，或留空使用任务默认/全局默认');
+        return;
+      }
+    }
     setBusy(true);
     setError('');
     try {
-      await api(`/api/tasks/${taskId}/runs`, { method: 'POST', body: { repository_id: repoId, comment: comment.trim() || undefined }, idempotencyKey: uidempotencyKey() });
+      await api(`/api/tasks/${taskId}/runs`, {
+        method: 'POST',
+        body: {
+          repository_id: repoId,
+          comment: comment.trim() || undefined,
+          test_timeout_sec: overrideTimeout > 0 ? overrideTimeout : undefined,
+        },
+        idempotencyKey: uidempotencyKey(),
+      });
       await onSubmitted();
     } catch (err) {
       const msg = errorText(err);
@@ -1604,6 +1668,22 @@ function DispatchModal({
             </option>
           ))}
         </select>
+      </div>
+      <div className="field">
+        <label>本次测试超时(秒)<HelpTip text="仅覆盖本次 run，不修改任务设置；留空使用任务设置，任务未设置时使用仓库/全局默认" /></label>
+        <input
+          type="number"
+          min={0}
+          step={30}
+          value={timeout}
+          onChange={(e) => setTimeoutSec(e.target.value)}
+          placeholder="留空使用任务默认 / 全局默认"
+        />
+        <div className="field-hint">
+          {selectedOption?.task.test_timeout_sec
+            ? `当前任务设置：${fmtTimeoutSec(selectedOption.task.test_timeout_sec)}（${timeoutSourceLabel(selectedOption.task.test_timeout_source)}）`
+            : '当前任务继承全局默认；可在此临时覆盖本次 run'}
+        </div>
       </div>
       <div className="field">
         <label>评论<HelpTip text="可选,补充说明会一并交给开发助手" /></label>

@@ -29,6 +29,7 @@ const reqDecomposeSkillMD = `# 需求拆解与粒度控制
 
 ## 4. 任务契约
 - 每个任务必须有真实 evidence、scope_in/scope_out、至少 1 条可观察验收标准（含验证方式）、依赖、风险和规模估算（estimated_files/estimated_lines）。
+- 可选给出 suggested_test_timeout_sec（60-1800 秒）与 timeout_reason：按改动规模、构建/测试命令和预计耗时估算；后端会结合全局默认值与历史测试 p90 校准，人类可修改，不需要追求精确值。
 - 不同任务 evidence 高度重叠或存在强依赖时优先合并；确实独立时在 split_reason 说明。
 - 任务描述要能让开发助手直接开工；避免“研究一下”“优化相关逻辑”这类不可验收的描述。
 `

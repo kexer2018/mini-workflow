@@ -3,10 +3,17 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api, errorText, setCsrfToken, uidempotencyKey } from '../api';
 import type { Assistant, AssistantStats, Notification, ProviderInfo, PullRequest, Repository, Skill, SSHKey, Summary, Task } from '../types';
-import { Badge, Empty, HelpTip, Icon, Modal, PageHead, RUN_KIND_LABEL, fmtDateTime, fmtDuration, fmtTime, getTheme, setTheme, toast, type Theme } from '../ui';
+import { Badge, Empty, HelpTip, Icon, LIST_PAGE_SIZE, Modal, PageHead, Pager, RUN_KIND_LABEL, fmtDateTime, fmtDuration, fmtTime, getTheme, setTheme, toast, type Theme } from '../ui';
 
 // ---------------- Repos ----------------
-type ReposResponse = { items: Repository[] };
+type ReposResponse = {
+  items: Repository[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  stats: { total_repos: number; branch_count: number; open_pr_count: number };
+};
 type BranchesResponse = { branches: string[] };
 type TasksResponse = { items: (Task & { requirement_title?: string })[] };
 
@@ -39,31 +46,33 @@ export function ReposPage() {
   const [searchInput, setSearchInput] = useState('');
   const [query, setQuery] = useState('');
   const [tab, setTab] = useState<'all' | 'pr' | 'issue'>('all');
+  const [page, setPage] = useState(1);
   const { data, isLoading, isFetching, refetch, dataUpdatedAt } = useQuery({
-    queryKey: ['repos'],
-    queryFn: () => api<ReposResponse>('/api/repos?include=branches'),
+    queryKey: ['repos', query, tab, page],
+    queryFn: () => api<ReposResponse>(`/api/repos?include=branches&page=${page}&page_size=${LIST_PAGE_SIZE}&q=${encodeURIComponent(query)}&filter=${tab}`),
   });
   const { data: summary } = useQuery({
     queryKey: ['summary'],
     queryFn: () => api<Summary>('/api/summary'),
   });
   useEffect(() => {
-    const t = window.setTimeout(() => setQuery(searchInput.trim().toLowerCase()), 200);
+    const t = window.setTimeout(() => {
+      setQuery(searchInput.trim().toLowerCase());
+      setPage(1);
+    }, 200);
     return () => window.clearTimeout(t);
   }, [searchInput]);
-  const allRepos = data?.items || [];
-  const repos = allRepos.filter((r) => {
-    if (query && !`${r.name} ${r.full_name} ${r.description} ${r.lang}`.toLowerCase().includes(query)) return false;
-    if (tab === 'pr' && (r.pr_count ?? 0) === 0) return false;
-    if (tab === 'issue' && (r.issue_count ?? 0) === 0) return false;
-    return true;
-  });
+  useEffect(() => { setPage(1); }, [tab]);
+  const repos = data?.items || [];
+  const totalRepos = data?.total ?? 0;
+  const totalPages = data?.total_pages ?? 1;
   const giteaUrl = summary?.me.gitea_url || 'Gitea';
-  const branchCount = allRepos.reduce((n, r) => n + Math.max(1, r.branches?.length || 0), 0);
-  const openPrCount = allRepos.reduce((n, r) => n + (r.pr_count || 0), 0);
+  const totalCount = data?.stats?.total_repos ?? 0;
+  const branchCount = data?.stats?.branch_count ?? 0;
+  const openPrCount = data?.stats?.open_pr_count ?? 0;
   const lastSync = dataUpdatedAt ? fmtTime(new Date(dataUpdatedAt).toISOString()) : '刚刚';
   const openFirstPr = () => {
-    if (allRepos[0]) setPrRepo(allRepos[0]);
+    if (repos[0]) setPrRepo(repos[0]);
     else toast.info('当前没有可用的代码仓库，请先在 Gitea 中创建仓库');
   };
   return (
@@ -87,13 +96,13 @@ export function ReposPage() {
       <div className="stats">
         <div className="stat">
           <div className="stat-top"><span>可访问仓库</span><Icon name="repo" /></div>
-          <div className="stat-val">{allRepos.length}</div>
+          <div className="stat-val">{totalCount}</div>
           <div className="stat-sub">当前 Gitea 账号 {summary?.me.username || '-'}</div>
         </div>
         <div className="stat">
           <div className="stat-top"><span>活跃分支</span><Icon name="branch" /></div>
           <div className="stat-val">{branchCount}</div>
-          <div className="stat-sub">默认分支 {allRepos[0]?.default_branch || 'main'}</div>
+          <div className="stat-sub">默认分支 {repos[0]?.default_branch || 'main'}</div>
         </div>
         <div className="stat">
           <div className="stat-top"><span>待评审 PR</span><Icon name="pr" /></div>
@@ -125,12 +134,12 @@ export function ReposPage() {
               <button type="button" className={tab === 'issue' ? 'on' : ''} onClick={() => setTab('issue')}>有未关闭 Issue</button>
             </div>
             <div className="toolbar-spacer" />
-            <span className="toolbar-count">共 {repos.length} 个仓库</span>
+            <span className="toolbar-count">共 {totalRepos} 个仓库</span>
           </div>
           {isLoading ? (
             <Empty small>加载仓库中...</Empty>
           ) : repos.length === 0 ? (
-            <Empty small>{query ? `没有匹配「${query}」的代码仓库` : allRepos.length === 0 ? '当前 Gitea 账号下没有可访问的代码仓库。' : '当前筛选条件下没有代码仓库。'}</Empty>
+            <Empty small>{query ? `没有匹配「${query}」的代码仓库` : totalCount === 0 ? '当前 Gitea 账号下没有可访问的代码仓库。' : '当前筛选条件下没有代码仓库。'}</Empty>
           ) : (
             <div className="repo-list">
               {repos.map((r) => (
@@ -166,6 +175,7 @@ export function ReposPage() {
               ))}
             </div>
           )}
+          <Pager page={data?.page ?? page} totalPages={totalPages} total={totalRepos} pageSize={data?.page_size ?? LIST_PAGE_SIZE} unit="个仓库" onChange={setPage} />
         </section>
 
         <aside className="rail">
@@ -183,7 +193,7 @@ export function ReposPage() {
               <div className="kv-row"><span>实例地址</span><span className="mono">{giteaUrl}</span></div>
               <div className="kv-row"><span>同步账号</span><span>{summary?.me.username || '-'}</span></div>
               <div className="kv-row"><span>最后同步</span><span className="sync-ok"><Icon name="check" />{lastSync}</span></div>
-              <div className="kv-row"><span>仓库数量</span><span>{allRepos.length}</span></div>
+              <div className="kv-row"><span>仓库数量</span><span>{totalCount}</span></div>
             </div>
           </div>
         </aside>
@@ -1086,7 +1096,7 @@ function SkillModal({
 }
 
 // ---------------- Notifications ----------------
-type NotificationsResponse = { items: Notification[]; unread_count: number };
+type NotificationsResponse = { items: Notification[]; unread_count: number; total: number; page: number; page_size: number; total_pages: number };
 
 const NOTIF_KIND_LABEL: Record<string, string> = {
   run: 'Agent Run',
@@ -1104,9 +1114,10 @@ export function NotificationsPage() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
+  const [page, setPage] = useState(1);
   const { data, isLoading } = useQuery({
-    queryKey: ['notifications'],
-    queryFn: () => api<NotificationsResponse>('/api/notifications?limit=100'),
+    queryKey: ['notifications', page],
+    queryFn: () => api<NotificationsResponse>(`/api/notifications?page=${page}&page_size=${LIST_PAGE_SIZE}`),
   });
   const items = data?.items || [];
   const unread = data?.unread_count ?? items.filter((n) => !n.read).length;
@@ -1167,12 +1178,20 @@ export function NotificationsPage() {
           )}
         </div>
       )}
+      <Pager standalone page={data?.page ?? page} totalPages={data?.total_pages ?? 1} total={data?.total ?? 0} pageSize={data?.page_size ?? LIST_PAGE_SIZE} onChange={setPage} />
     </>
   );
 }
 
 // ---------------- SSH keys ----------------
-type SSHKeysResponse = { items: SSHKey[]; clone_example: string };
+type SSHKeysResponse = {
+  items: SSHKey[];
+  clone_example: string;
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+};
 
 function maskPublicKey(key: string): string {
   const [type, blob] = key.trim().split(/\s+/);
@@ -1187,9 +1206,10 @@ export function SshKeysPage() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
   const { data, isLoading } = useQuery({
-    queryKey: ['ssh-keys'],
-    queryFn: () => api<SSHKeysResponse>('/api/me/ssh-keys'),
+    queryKey: ['ssh-keys', page],
+    queryFn: () => api<SSHKeysResponse>(`/api/me/ssh-keys?page=${page}&page_size=${LIST_PAGE_SIZE}`),
   });
   const keys = data?.items || [];
   const refresh = () => qc.invalidateQueries({ queryKey: ['ssh-keys'] });
@@ -1239,7 +1259,7 @@ export function SshKeysPage() {
       <div className="card">
         <div className="card-head">
           <div><h2>已绑定的公钥</h2></div>
-          <Badge color="slate">{keys.length} 个</Badge>
+          <Badge color="slate">{data?.total ?? keys.length} 个</Badge>
         </div>
         {isLoading ? (
           <Empty small>加载 SSH 公钥中...</Empty>
@@ -1268,6 +1288,7 @@ export function SshKeysPage() {
             )}
           </div>
         )}
+        <Pager page={data?.page ?? page} totalPages={data?.total_pages ?? 1} total={data?.total ?? 0} pageSize={data?.page_size ?? LIST_PAGE_SIZE} unit="个公钥" onChange={setPage} />
       </div>
       <div className="card section">
         <div className="card-head">

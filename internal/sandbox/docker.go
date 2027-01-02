@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -231,6 +233,143 @@ func (d *DockerRuntime) containerEnv() []string {
 	}
 }
 
+func (d *DockerRuntime) containerEnvMap() map[string]string {
+	out := map[string]string{}
+	for _, kv := range d.containerEnv() {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			out[kv[:i]] = kv[i+1:]
+		}
+	}
+	return out
+}
+
+func dockerEnvList(env map[string]string) []string {
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+env[k])
+	}
+	return out
+}
+
+func (d *DockerRuntime) execEnvList(lease *Lease, extra map[string]string) []string {
+	env := map[string]string{}
+	if lease != nil && len(lease.Env) > 0 {
+		for k, v := range lease.Env {
+			env[k] = v
+		}
+	} else {
+		env = d.containerEnvMap()
+	}
+	for k, v := range extra {
+		env[k] = v
+	}
+	return dockerEnvList(env)
+}
+
+func proxyEnv(proxyURL string) map[string]string {
+	return map[string]string{
+		"HTTP_PROXY":         proxyURL,
+		"HTTPS_PROXY":        proxyURL,
+		"ALL_PROXY":          proxyURL,
+		"http_proxy":         proxyURL,
+		"https_proxy":        proxyURL,
+		"all_proxy":          proxyURL,
+		"NO_PROXY":           "",
+		"no_proxy":           "",
+		"NODE_USE_ENV_PROXY": "1",
+	}
+}
+
+func (d *DockerRuntime) ensureEgressNetwork(ctx context.Context, name string) (string, error) {
+	pfx := d.prefix(ctx)
+	path := pfx + "/networks/" + url.PathEscape(name)
+	var info struct {
+		ID       string `json:"Id"`
+		Internal bool   `json:"Internal"`
+	}
+	if _, _, err := d.do(ctx, http.MethodGet, path, nil, &info); err == nil && info.ID != "" {
+		if !info.Internal {
+			return "", fmt.Errorf("egress network %q already exists but is not internal", name)
+		}
+		return info.ID, nil
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	_, _, createErr := d.do(ctx, http.MethodPost, pfx+"/networks/create", map[string]any{
+		"Name": name, "Driver": "bridge", "Internal": true, "CheckDuplicate": true,
+		"Labels": map[string]string{"wb.managed": "true", "wb.role": "dsh-egress-network"},
+	}, &created)
+	if createErr == nil && created.ID != "" {
+		return created.ID, nil
+	}
+	if _, _, err := d.do(ctx, http.MethodGet, path, nil, &info); err == nil && info.ID != "" {
+		if !info.Internal {
+			return "", fmt.Errorf("egress network %q already exists but is not internal", name)
+		}
+		return info.ID, nil
+	}
+	if createErr != nil {
+		return "", createErr
+	}
+	return "", errors.New("docker egress network create returned no id")
+}
+
+func (d *DockerRuntime) waitEgressProxyReady(ctx context.Context, containerID string, port int) error {
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		if d.probeEgressProxy(ctx, containerID, port) {
+			return nil
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return errors.New("egress proxy did not become ready")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(60 * time.Millisecond):
+		}
+	}
+}
+
+func (d *DockerRuntime) probeEgressProxy(ctx context.Context, containerID string, port int) bool {
+	pfx := d.prefix(ctx)
+	script := fmt.Sprintf(`const s=require("net").connect(%d,"127.0.0.1",()=>{s.end();process.exit(0)});s.on("error",()=>process.exit(1));`, port)
+	body := map[string]any{
+		"AttachStdout": false, "AttachStderr": false, "AttachStdin": false, "Tty": false,
+		"Cmd": []string{"/usr/local/bin/node", "-e", script}, "User": d.uidGID(),
+	}
+	var ex struct {
+		ID string `json:"Id"`
+	}
+	if _, _, err := d.do(ctx, http.MethodPost, pfx+"/containers/"+url.PathEscape(containerID)+"/exec", body, &ex); err != nil {
+		return false
+	}
+	if _, _, err := d.do(ctx, http.MethodPost, pfx+"/exec/"+url.PathEscape(ex.ID)+"/start", map[string]any{"Detach": true, "Tty": false}, nil); err != nil {
+		return false
+	}
+	for range 30 {
+		var ins struct {
+			Running  bool `json:"Running"`
+			ExitCode int  `json:"ExitCode"`
+		}
+		if _, _, err := d.do(ctx, http.MethodGet, pfx+"/exec/"+url.PathEscape(ex.ID)+"/json", nil, &ins); err == nil && !ins.Running {
+			return ins.ExitCode == 0
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return false
+}
+
 func (d *DockerRuntime) uidGID() string {
 	uid, gid := d.opts.UID, d.opts.GID
 	if uid <= 0 {
@@ -250,9 +389,27 @@ func (d *DockerRuntime) Acquire(ctx context.Context, req AcquireRequest) (*Lease
 	if strings.TrimSpace(req.Image) != "" {
 		image = d.opts.Image // sandbox image is configured by the operator, never by the model
 	}
-	workspace, err := prepareWorkspace(d.opts.WorkspaceRoot, req.RunID)
-	if err != nil {
-		return nil, err
+	workspace := strings.TrimSpace(req.WorkspaceHostPath)
+	if workspace != "" {
+		abs, aerr := filepath.Abs(workspace)
+		if aerr != nil {
+			return nil, aerr
+		}
+		rootAbs, rerr := filepath.Abs(d.opts.WorkspaceRoot)
+		if rerr != nil {
+			return nil, rerr
+		}
+		rel, rerr := filepath.Rel(rootAbs, abs)
+		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, errors.New("workspace host path escapes workspace root")
+		}
+		workspace = abs
+	} else {
+		var err error
+		workspace, err = prepareWorkspace(d.opts.WorkspaceRoot, req.RunID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	absWS, err := filepath.Abs(workspace)
 	if err != nil {
@@ -269,6 +426,35 @@ func (d *DockerRuntime) Acquire(ctx context.Context, req AcquireRequest) (*Lease
 	for k, v := range req.Labels {
 		labels[k] = v
 	}
+	envMap := d.containerEnvMap()
+	for k, v := range req.Env {
+		envMap[k] = v
+	}
+	proxyID, proxyName := "", ""
+	if len(req.EgressAllow) > 0 {
+		networkName := strings.TrimSpace(req.EgressNetwork)
+		if networkName == "" {
+			networkName = "wb-dsh-egress"
+		}
+		networkID, nerr := d.ensureEgressNetwork(ctx, networkName)
+		if nerr != nil {
+			if req.WorkspaceHostPath == "" {
+				_ = os.RemoveAll(workspace)
+			}
+			return nil, fmt.Errorf("create egress network: %w", nerr)
+		}
+		proxyID, proxyName, nerr = d.startEgressProxy(ctx, req, image, networkName, networkID)
+		if nerr != nil {
+			if req.WorkspaceHostPath == "" {
+				_ = os.RemoveAll(workspace)
+			}
+			return nil, fmt.Errorf("start egress proxy: %w", nerr)
+		}
+		network = networkName
+		for k, v := range proxyEnv("http://" + proxyName + ":3128") {
+			envMap[k] = v
+		}
+	}
 	cpu := req.CPUCores
 	if cpu <= 0 {
 		cpu = d.opts.CPUQuota
@@ -283,23 +469,40 @@ func (d *DockerRuntime) Acquire(ctx context.Context, req AcquireRequest) (*Lease
 	if memMB <= 0 {
 		memMB = 2048
 	}
+	tmpfs := "rw,noexec,nosuid,size=256m,mode=1777"
+	if req.ExecTmpfs {
+		sizeMB := req.TmpfsMB
+		if sizeMB <= 0 {
+			sizeMB = 256
+		}
+		tmpfs = fmt.Sprintf("rw,exec,nosuid,size=%dm,mode=1777", sizeMB)
+	}
 	containerName := "wb-run-" + sanitizeRunID(req.RunID) + "-" + randomSuffix(6)
+	binds := []string{absWS + ":/workspace"}
+	if req.ReadOnlyWorkspace {
+		binds[0] += ":ro"
+	}
+	for _, bind := range req.ExtraBinds {
+		if strings.TrimSpace(bind) != "" {
+			binds = append(binds, bind)
+		}
+	}
 	body := map[string]any{
 		"Image":        image,
 		"Cmd":          []string{"sh", "-c", "mkdir -p /tmp/wb-home /tmp/go-cache /tmp/go-mod /tmp/go-path /tmp/npm-cache && exec sleep infinity"},
 		"WorkingDir":   "/workspace",
 		"User":         d.uidGID(),
-		"Env":          d.containerEnv(),
+		"Env":          dockerEnvList(envMap),
 		"Labels":       labels,
 		"AttachStdout": false,
 		"AttachStderr": false,
 		"OpenStdin":    false,
 		"Tty":          false,
 		"HostConfig": map[string]any{
-			"Binds":          []string{absWS + ":/workspace"},
+			"Binds":          binds,
 			"NetworkMode":    network,
 			"ReadonlyRootfs": true,
-			"Tmpfs":          map[string]string{"/tmp": "rw,noexec,nosuid,size=256m,mode=1777"},
+			"Tmpfs":          map[string]string{"/tmp": tmpfs},
 			"Memory":         memMB * 1024 * 1024,
 			"NanoCpus":       int64(cpu * 1e9),
 			"PidsLimit":      256,
@@ -316,19 +519,84 @@ func (d *DockerRuntime) Acquire(ctx context.Context, req AcquireRequest) (*Lease
 	}
 	path := pfx + "/containers/create?name=" + url.QueryEscape(containerName)
 	if _, _, err := d.do(ctx, http.MethodPost, path, body, &created); err != nil {
-		_ = os.RemoveAll(workspace)
+		if req.WorkspaceHostPath == "" {
+			_ = os.RemoveAll(workspace)
+		}
+		if proxyID != "" {
+			_, _, _ = d.do(context.Background(), http.MethodDelete, pfx+"/containers/"+url.PathEscape(proxyID)+"?force=1&v=1", nil, nil)
+		}
 		return nil, err
 	}
 	if _, _, err := d.do(ctx, http.MethodPost, pfx+"/containers/"+url.PathEscape(created.ID)+"/start", nil, nil); err != nil {
 		_, _, _ = d.do(context.Background(), http.MethodDelete, pfx+"/containers/"+url.PathEscape(created.ID)+"?force=1&v=1", nil, nil)
-		_ = os.RemoveAll(workspace)
+		if proxyID != "" {
+			_, _, _ = d.do(context.Background(), http.MethodDelete, pfx+"/containers/"+url.PathEscape(proxyID)+"?force=1&v=1", nil, nil)
+		}
+		if req.WorkspaceHostPath == "" {
+			_ = os.RemoveAll(workspace)
+		}
 		return nil, err
 	}
 	return &Lease{
 		ID: sanitizeRunID(req.RunID), RunID: req.RunID, Mode: "docker",
 		Workspace: workspace, ContainerID: created.ID, ContainerName: containerName,
 		Image: image, CreatedAt: time.Now().UTC(),
+		Env: envMap, EgressProxyContainerID: proxyID, EgressProxyContainerName: proxyName,
 	}, nil
+}
+
+func (d *DockerRuntime) startEgressProxy(ctx context.Context, req AcquireRequest, image, networkName, networkID string) (string, string, error) {
+	proxyName := "wb-egress-" + sanitizeRunID(req.RunID) + "-" + randomSuffix(6)
+	args := []string{"/usr/local/bin/node", "/usr/local/bin/wb-egress-proxy.mjs", "--port", "3128", "--allow", strings.Join(req.EgressAllow, ",")}
+	if req.EgressAllowPrivate {
+		args = append(args, "--allow-private")
+	}
+	labels := map[string]string{
+		"wb.managed": "true", "wb.role": "egress-proxy", "wb.run_id": req.RunID,
+	}
+	body := map[string]any{
+		"Image": image, "Cmd": args, "WorkingDir": "/", "User": d.uidGID(),
+		"Env": []string{"NODE_NO_WARNINGS=1"}, "Labels": labels,
+		"AttachStdout": false, "AttachStderr": false, "OpenStdin": false, "Tty": false,
+		"HostConfig": map[string]any{
+			"NetworkMode":    "bridge",
+			"ReadonlyRootfs": true,
+			"Tmpfs":          map[string]string{"/tmp": "rw,nosuid,size=32m,mode=1777"},
+			"Memory":         128 * 1024 * 1024,
+			"NanoCpus":       250_000_000,
+			"PidsLimit":      64,
+			"CapDrop":        []string{"ALL"},
+			"SecurityOpt":    []string{"no-new-privileges"},
+			"IpcMode":        "private",
+			"AutoRemove":     false,
+		},
+	}
+	pfx := d.prefix(ctx)
+	var created struct {
+		ID string `json:"Id"`
+	}
+	path := pfx + "/containers/create?name=" + url.QueryEscape(proxyName)
+	if _, _, err := d.do(ctx, http.MethodPost, path, body, &created); err != nil {
+		return "", "", err
+	}
+	removeProxy := func() {
+		_, _, _ = d.do(context.Background(), http.MethodDelete, pfx+"/containers/"+url.PathEscape(created.ID)+"?force=1&v=1", nil, nil)
+	}
+	if _, _, err := d.do(ctx, http.MethodPost, pfx+"/containers/"+url.PathEscape(created.ID)+"/start", nil, nil); err != nil {
+		removeProxy()
+		return "", "", err
+	}
+	if _, _, err := d.do(ctx, http.MethodPost, pfx+"/networks/"+url.PathEscape(networkID)+"/connect", map[string]any{
+		"Container": created.ID, "EndpointConfig": map[string]any{"Aliases": []string{proxyName}},
+	}, nil); err != nil {
+		removeProxy()
+		return "", "", fmt.Errorf("connect proxy to internal network %s: %w", networkName, err)
+	}
+	if err := d.waitEgressProxyReady(ctx, created.ID, 3128); err != nil {
+		removeProxy()
+		return "", "", err
+	}
+	return created.ID, proxyName, nil
 }
 
 func (d *DockerRuntime) containerPath(workDir string) (string, error) {
@@ -405,10 +673,7 @@ func (d *DockerRuntime) Exec(ctx context.Context, lease *Lease, req ExecRequest)
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	pfx := d.prefix(execCtx)
-	envs := d.containerEnv()
-	for k, v := range req.Env {
-		envs = append(envs, k+"="+v)
-	}
+	envs := d.execEnvList(lease, req.Env)
 	createBody := map[string]any{
 		"AttachStdout": true,
 		"AttachStderr": true,
@@ -498,6 +763,243 @@ func (d *DockerRuntime) Exec(ctx context.Context, lease *Lease, req ExecRequest)
 	return res, nil
 }
 
+// StreamExec runs a command in the container and streams complete stdout/stderr
+// lines to handlers while capturing bounded output. The Docker attach stream
+// is demultiplexed frame-by-frame; a callback error aborts the container.
+func (d *DockerRuntime) StreamExec(ctx context.Context, lease *Lease, req ExecRequest, handlers ExecStreamHandlers) (ExecResult, error) {
+	var res ExecResult
+	if lease == nil || lease.ContainerID == "" {
+		return res, errors.New("invalid docker lease")
+	}
+	if len(req.Command) == 0 {
+		return res, errors.New("empty command")
+	}
+	workDir, err := d.containerPath(req.WorkDir)
+	if err != nil {
+		return res, err
+	}
+	timeout := defaultExecTimeout(d.opts, req)
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	pfx := d.prefix(execCtx)
+	envs := d.execEnvList(lease, req.Env)
+	createBody := map[string]any{
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"AttachStdin":  false,
+		"Tty":          false,
+		"Cmd":          req.Command,
+		"WorkingDir":   workDir,
+		"Env":          envs,
+		"User":         d.uidGID(),
+	}
+	var ex struct {
+		ID string `json:"Id"`
+	}
+	if _, _, err := d.do(execCtx, http.MethodPost, pfx+"/containers/"+url.PathEscape(lease.ContainerID)+"/exec", createBody, &ex); err != nil {
+		return res, err
+	}
+	rawBody, _ := json.Marshal(map[string]any{"Detach": false, "Tty": false})
+	startReq, err := http.NewRequestWithContext(execCtx, http.MethodPost, "http://docker"+pfx+"/exec/"+url.PathEscape(ex.ID)+"/start", bytes.NewReader(rawBody))
+	if err != nil {
+		return res, err
+	}
+	startReq.Header.Set("Content-Type", "application/json")
+	start := time.Now()
+	resp, err := d.httpClient.Do(startReq)
+	if err != nil {
+		if execCtx.Err() != nil {
+			_ = d.Abort(context.Background(), lease)
+			if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+				res.TimedOut = true
+				return res, ErrTimeout
+			}
+			res.Aborted = true
+			return res, ErrAborted
+		}
+		return res, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return res, fmt.Errorf("docker exec start HTTP %d: %s", resp.StatusCode, truncateOutput(string(raw), 400))
+	}
+	// Kill the container promptly if the caller cancels or the timeout fires
+	// while the attach stream is still open.
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		select {
+		case <-execCtx.Done():
+			_ = d.Abort(context.Background(), lease)
+		case <-watchDone:
+		}
+	}()
+
+	limit := maxOutput(req)
+	stdoutCapture := &limitedBuffer{limit: limit}
+	stderrCapture := &limitedBuffer{limit: limit}
+	lineBuf := map[byte][]byte{}
+	lineErr := error(nil)
+	var lineErrMu sync.Mutex
+	const maxLine = 8 << 20
+	recordLineErr := func(e error) {
+		if e == nil {
+			return
+		}
+		lineErrMu.Lock()
+		if lineErr == nil {
+			lineErr = e
+		}
+		lineErrMu.Unlock()
+	}
+	emitLine := func(streamType byte, line []byte) error {
+		if len(line) > maxLine {
+			err := fmt.Errorf("stream line exceeds %d bytes", maxLine)
+			recordLineErr(err)
+			return err
+		}
+		handler := handlers.OnStdoutLine
+		capture := stdoutCapture
+		if streamType == 2 {
+			handler = handlers.OnStderrLine
+			capture = stderrCapture
+		}
+		if handler != nil {
+			if err := handler(line); err != nil {
+				recordLineErr(err)
+				return err
+			}
+		}
+		_, _ = capture.Write(line)
+		_, _ = capture.Write([]byte("\n"))
+		return nil
+	}
+	consume := func(streamType byte, payload []byte) error {
+		if len(payload) == 0 {
+			return nil
+		}
+		buf := append(lineBuf[streamType], payload...)
+		lineBuf[streamType] = buf
+		for {
+			idx := bytes.IndexByte(lineBuf[streamType], '\n')
+			if idx < 0 {
+				if len(lineBuf[streamType]) > maxLine {
+					err := fmt.Errorf("stream line exceeds %d bytes", maxLine)
+					recordLineErr(err)
+					return err
+				}
+				break
+			}
+			line := append([]byte(nil), lineBuf[streamType][:idx]...)
+			lineBuf[streamType] = lineBuf[streamType][idx+1:]
+			if len(line) > 0 && line[len(line)-1] == '\r' {
+				line = line[:len(line)-1]
+			}
+			if err := emitLine(streamType, line); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	br := bufio.NewReaderSize(resp.Body, 64<<10)
+	var readErr error
+	for {
+		var hdr [8]byte
+		_, err := io.ReadFull(br, hdr[:])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			readErr = err
+			break
+		}
+		if hdr[1] != 0 || hdr[2] != 0 || hdr[3] != 0 || hdr[0] > 2 {
+			readErr = errors.New("invalid docker attach stream frame")
+			break
+		}
+		size := binary.BigEndian.Uint32(hdr[4:8])
+		if size > maxLine+1 {
+			readErr = fmt.Errorf("docker stream frame too large: %d", size)
+			break
+		}
+		payload := make([]byte, int(size))
+		if _, err := io.ReadFull(br, payload); err != nil {
+			readErr = err
+			break
+		}
+		if err := consume(hdr[0], payload); err != nil {
+			readErr = err
+			break
+		}
+	}
+	for streamType, rest := range lineBuf {
+		if len(rest) > 0 && readErr == nil {
+			if err := emitLine(streamType, rest); err != nil {
+				readErr = err
+				break
+			}
+		}
+	}
+	_ = resp.Body.Close()
+	res.Duration = time.Since(start)
+	res.Stdout = stdoutCapture.String()
+	res.Stderr = stderrCapture.String()
+	lineErrMu.Lock()
+	cbErr := lineErr
+	lineErrMu.Unlock()
+	if cbErr != nil {
+		_ = d.Abort(context.Background(), lease)
+		res.Aborted = true
+		res.ExitCode = -1
+		return res, cbErr
+	}
+	if execCtx.Err() != nil {
+		_ = d.Abort(context.Background(), lease)
+		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			res.TimedOut = true
+			return res, ErrTimeout
+		}
+		res.Aborted = true
+		return res, ErrAborted
+	}
+	if readErr != nil {
+		return res, readErr
+	}
+	var exitCode int
+	inspected := false
+	for range 40 {
+		var inspect struct {
+			Running  bool `json:"Running"`
+			ExitCode int  `json:"ExitCode"`
+		}
+		if _, _, ierr := d.do(execCtx, http.MethodGet, pfx+"/exec/"+url.PathEscape(ex.ID)+"/json", nil, &inspect); ierr == nil {
+			if !inspect.Running {
+				exitCode = inspect.ExitCode
+				inspected = true
+				break
+			}
+		}
+		select {
+		case <-execCtx.Done():
+			_ = d.Abort(context.Background(), lease)
+			if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+				res.TimedOut = true
+				return res, ErrTimeout
+			}
+			res.Aborted = true
+			return res, ErrAborted
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if !inspected {
+		return res, errors.New("docker exec status inspect timed out")
+	}
+	res.ExitCode = exitCode
+	return res, nil
+}
+
 func (d *DockerRuntime) Abort(_ context.Context, lease *Lease) error {
 	if lease == nil || lease.ContainerID == "" {
 		return nil
@@ -518,6 +1020,9 @@ func (d *DockerRuntime) Release(ctx context.Context, lease *Lease) error {
 	pfx := d.prefix(rmCtx)
 	if lease.ContainerID != "" {
 		_, _, _ = d.do(rmCtx, http.MethodDelete, pfx+"/containers/"+url.PathEscape(lease.ContainerID)+"?force=1&v=1", nil, nil)
+	}
+	if lease.EgressProxyContainerID != "" {
+		_, _, _ = d.do(rmCtx, http.MethodDelete, pfx+"/containers/"+url.PathEscape(lease.EgressProxyContainerID)+"?force=1&v=1", nil, nil)
 	}
 	if lease.Workspace != "" {
 		_ = os.RemoveAll(lease.Workspace)

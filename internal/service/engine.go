@@ -97,6 +97,18 @@ func buildTaskPayload(id string, d decomposeDraft, repoNames map[string]string) 
 	if d.SplitReason != "" {
 		tp["split_reason"] = d.SplitReason
 	}
+	if d.SuggestedTestTimeoutSec > 0 {
+		tp["suggested_test_timeout_sec"] = d.SuggestedTestTimeoutSec
+	}
+	if d.TestTimeoutSec > 0 {
+		tp["test_timeout_sec"] = d.TestTimeoutSec
+	}
+	if d.TestTimeoutSource != "" {
+		tp["test_timeout_source"] = d.TestTimeoutSource
+	}
+	if d.TestTimeoutReason != "" {
+		tp["timeout_reason"] = d.TestTimeoutReason
+	}
 	return tp
 }
 
@@ -148,8 +160,10 @@ func (s *Service) completeDecompose(run model.Run) error {
 	var published []decomposeDraft
 	var publishedIDs []string
 	repoNames := map[string]string{}
+	repoByID := map[string]model.Repository{}
 	for _, r := range repos {
 		repoNames[r.ID] = r.Name
+		repoByID[r.ID] = r
 	}
 	if existing == 0 {
 		s.emitRunProgress(run, 2, "读取仓库上下文与需求附件")
@@ -204,6 +218,15 @@ func (s *Service) completeDecompose(run model.Run) error {
 				}
 			}
 		}
+		for i := range outcome.Drafts {
+			d := &outcome.Drafts[i]
+			repo := repoByID[d.RepoID]
+			sec, source, reason := s.suggestTestTimeout(repo, d.SuggestedTestTimeoutSec, d.TestTimeoutReason)
+			d.TestTimeoutSec = sec
+			d.SuggestedTestTimeoutSec = sec
+			d.TestTimeoutSource = source
+			d.TestTimeoutReason = reason
+		}
 		s.emitRunProgress(run, 3, "生成草稿任务与仓库建议")
 		now := nowRFC()
 		tx, err := s.DB.Begin()
@@ -231,8 +254,8 @@ func (s *Service) completeDecompose(run model.Run) error {
 				if strings.TrimSpace(bodyMD) == "" {
 					bodyMD = summary
 				}
-				_, err = tx.Exec(`INSERT INTO tasks(id,requirement_id,title,summary,body_md,status,source,human_edited,suggested_repo_id,suggested_score,suggested_reason,sort_order,source_run_id,source_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)`,
-					id, run.RequirementID, title, summary, bodyMD, model.TaskDraft, "ai", d.RepoID, d.Score, d.Reason, i, run.ID, i, now, now)
+				_, err = tx.Exec(`INSERT INTO tasks(id,requirement_id,title,summary,body_md,status,source,human_edited,suggested_repo_id,suggested_score,suggested_reason,test_timeout_sec,suggested_test_timeout_sec,test_timeout_source,test_timeout_reason,sort_order,source_run_id,source_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?)`,
+					id, run.RequirementID, title, summary, bodyMD, model.TaskDraft, "ai", d.RepoID, d.Score, d.Reason, d.TestTimeoutSec, d.SuggestedTestTimeoutSec, d.TestTimeoutSource, d.TestTimeoutReason, i, run.ID, i, now, now)
 				if err != nil {
 					return err
 				}
@@ -436,7 +459,7 @@ func (s *Service) llmDecompose(run model.Run, llm *llmClient, asst model.Assista
 	}
 	user := b.String()
 	system := s.assistantSystemPrompt(asst, "decompose")
-	system += "\n\n" + `只输出一个 JSON 对象，不要输出 Markdown 代码围栏或解释文字。遵循注入的《需求拆解与粒度控制》Skill：先判断可行性，在保证任务可独立合并的前提下尽量少拆，禁止按技术层拆。每个任务必须有 goal、summary、repo_id、estimated_files、estimated_lines、至少 1 条 acceptance_criteria；多任务时每条任务必须有 split_reason；evidence 只能填写候选仓库索引中列出的真实文件路径，没有索引时留空并在 risk 中说明未读取源码。格式：{"feasibility":"ready|needs_clarification|infeasible","summary":"可行性/拆解概述","questions":["待澄清问题"],"tasks":[{"title":"任务标题","goal":"目标说明","summary":"一句话摘要","repo_id":"仓库 repo_id","estimated_files":2,"estimated_lines":80,"split_reason":"仅多任务时必填","scope_in":["范围内"],"scope_out":["不包含"],"evidence":["相对仓库根目录的索引路径"],"acceptance_criteria":[{"id":"AC1","text":"可观察行为","verify":"验证命令或人工检查步骤"}],"verification":["验证方式"],"depends_on":["依赖的任务标题"],"risk":"风险或待确认项","reason":"为什么这样拆"}]}。最多 10 个任务。`
+	system += "\n\n" + `只输出一个 JSON 对象，不要输出 Markdown 代码围栏或解释文字。遵循注入的《需求拆解与粒度控制》Skill：先判断可行性，在保证任务可独立合并的前提下尽量少拆，禁止按技术层拆。每个任务必须有 goal、summary、repo_id、estimated_files、estimated_lines、至少 1 条 acceptance_criteria；多任务时每条任务必须有 split_reason；evidence 只能填写候选仓库索引中列出的真实文件路径，没有索引时留空并在 risk 中说明未读取源码。可选为每个任务提供 suggested_test_timeout_sec(60-1800 秒)与 timeout_reason；后端会按全局默认值和历史 p90 校准。格式：{"feasibility":"ready|needs_clarification|infeasible","summary":"可行性/拆解概述","questions":["待澄清问题"],"tasks":[{"title":"任务标题","goal":"目标说明","summary":"一句话摘要","repo_id":"仓库 repo_id","estimated_files":2,"estimated_lines":80,"split_reason":"仅多任务时必填","scope_in":["范围内"],"scope_out":["不包含"],"evidence":["相对仓库根目录的索引路径"],"acceptance_criteria":[{"id":"AC1","text":"可观察行为","verify":"验证命令或人工检查步骤"}],"verification":["验证方式"],"depends_on":["依赖的任务标题"],"risk":"风险或待确认项","reason":"为什么这样拆"}]}。最多 10 个任务。`
 	reply, err := llm.completeWithImages(ctx, system, user, attachments.Images)
 	if err != nil {
 		return decomposeOutcome{}, err

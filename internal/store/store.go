@@ -74,6 +74,8 @@ func (s *Store) ensureSchema() error {
 			status TEXT NOT NULL DEFAULT 'draft', source TEXT NOT NULL DEFAULT 'ai',
 			human_edited INTEGER NOT NULL DEFAULT 0, edited_by TEXT NOT NULL DEFAULT '', edited_at TEXT NOT NULL DEFAULT '',
 			suggested_repo_id TEXT NOT NULL DEFAULT '', suggested_score REAL NOT NULL DEFAULT 0, suggested_reason TEXT NOT NULL DEFAULT '',
+			test_timeout_sec INTEGER NOT NULL DEFAULT 0, suggested_test_timeout_sec INTEGER NOT NULL DEFAULT 0,
+			test_timeout_source TEXT NOT NULL DEFAULT '', test_timeout_reason TEXT NOT NULL DEFAULT '',
 			sort_order INTEGER NOT NULL DEFAULT 0, source_run_id TEXT NOT NULL DEFAULT '', source_seq INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS task_bindings(
@@ -100,7 +102,9 @@ func (s *Store) ensureSchema() error {
 			started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '',
 			heartbeat_at TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
 			retryable INTEGER NOT NULL DEFAULT 0, failed_phase TEXT NOT NULL DEFAULT '',
-			cancel_requested INTEGER NOT NULL DEFAULT 0, meta TEXT NOT NULL DEFAULT '{}')`,
+			cancel_requested INTEGER NOT NULL DEFAULT 0, meta TEXT NOT NULL DEFAULT '{}',
+			logs_expired INTEGER NOT NULL DEFAULT 0, logs_truncated INTEGER NOT NULL DEFAULT 0,
+			logs_omitted INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS repositories(
 			id TEXT PRIMARY KEY, name TEXT NOT NULL, full_name TEXT NOT NULL, lang TEXT NOT NULL DEFAULT '',
 			description TEXT NOT NULL DEFAULT '', default_branch TEXT NOT NULL DEFAULT 'main',
@@ -192,6 +196,7 @@ func (s *Store) ensureSchema() error {
 			duration_ms INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS idx_run_steps_run ON run_steps(run_id, seq)`,
 		`CREATE INDEX IF NOT EXISTS idx_runs_status ON agent_runs(status, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_runs_status_ended ON agent_runs(status, ended_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_req ON tasks(requirement_id, sort_order)`,
 		`CREATE INDEX IF NOT EXISTS idx_pr_repo ON pull_requests(repository_id, number)`,
 		`CREATE INDEX IF NOT EXISTS idx_findings_pr ON findings(pr_id, review_result_id)`,

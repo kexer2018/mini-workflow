@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"unicode"
 
 	"mini-workflow/internal/model"
+	"mini-workflow/internal/sandbox"
 )
 
 const (
@@ -69,21 +71,23 @@ func (l *decomposeACList) UnmarshalJSON(b []byte) error {
 }
 
 type dshDecomposeTask struct {
-	Title              string          `json:"title"`
-	Summary            string          `json:"summary"`
-	Goal               string          `json:"goal"`
-	RepoID             string          `json:"repo_id"`
-	EstimatedFiles     int             `json:"estimated_files"`
-	EstimatedLines     int             `json:"estimated_lines"`
-	SplitReason        string          `json:"split_reason"`
-	ScopeIn            []string        `json:"scope_in"`
-	ScopeOut           []string        `json:"scope_out"`
-	Evidence           []string        `json:"evidence"`
-	AcceptanceCriteria decomposeACList `json:"acceptance_criteria"`
-	Verification       []string        `json:"verification"`
-	DependsOn          []string        `json:"depends_on"`
-	Risk               string          `json:"risk"`
-	Reason             string          `json:"reason"`
+	Title                   string          `json:"title"`
+	Summary                 string          `json:"summary"`
+	Goal                    string          `json:"goal"`
+	RepoID                  string          `json:"repo_id"`
+	EstimatedFiles          int             `json:"estimated_files"`
+	EstimatedLines          int             `json:"estimated_lines"`
+	SplitReason             string          `json:"split_reason"`
+	ScopeIn                 []string        `json:"scope_in"`
+	ScopeOut                []string        `json:"scope_out"`
+	Evidence                []string        `json:"evidence"`
+	AcceptanceCriteria      decomposeACList `json:"acceptance_criteria"`
+	Verification            []string        `json:"verification"`
+	DependsOn               []string        `json:"depends_on"`
+	Risk                    string          `json:"risk"`
+	Reason                  string          `json:"reason"`
+	SuggestedTestTimeoutSec int             `json:"suggested_test_timeout_sec"`
+	TimeoutReason           string          `json:"timeout_reason"`
 }
 
 type decomposeOutcome struct {
@@ -100,6 +104,7 @@ const dshDecomposeRules = `你正在执行只读需求拆解。工作区里是�
 - feasibility=infeasible：tasks 必须为空数组，在 summary 说明与现状的冲突和可行替代方案。
 - feasibility=ready：每个任务必须对应一个仓库、一个可独立评审合并的 PR；每个任务必须给出至少 1 条可验证验收标准、至少 1 个真实存在的工作区相对路径作为 evidence，以及 estimated_files/estimated_lines 规模估算。
 - 任务预计超过 5 个核心文件或 400 行改动时必须继续拆分；输出多个任务时每个任务必须填写 split_reason，说明为什么值得独立成一个 PR；evidence 高度重叠的任务优先合并。
+- 可选：根据改动规模与测试/构建命令预计耗时，为任务给出 suggested_test_timeout_sec（60-1800 秒）与 timeout_reason；后端会按全局默认值与历史测试 p90 校准，人类可修改。
 - 不要输出无法从代码中确认的结论；不确定的内容写入 risk。
 - 最终回复只输出一个 JSON 对象，不要输出 Markdown 代码围栏或解释文字。格式：
 {"feasibility":"ready|needs_clarification|infeasible","summary":"可行性/拆解概述","questions":["待澄清问题"],"tasks":[{"title":"任务标题","goal":"目标说明","summary":"一句话摘要","repo_id":"仓库 repo_id","estimated_files":2,"estimated_lines":80,"split_reason":"仅多任务时必填","scope_in":["范围内"],"scope_out":["不包含"],"evidence":["相对仓库根目录的真实路径"],"acceptance_criteria":[{"id":"AC1","text":"可观察行为","verify":"验证命令或人工检查步骤"}],"verification":["验证方式"],"depends_on":["依赖的任务标题"],"risk":"风险或待确认项","reason":"为什么这样拆"}]}`
@@ -112,9 +117,17 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 	if len(repos) > dshMaxRepos {
 		return zero, nil, fmt.Errorf("关联仓库超过 %d 个，无法一次读取全部仓库上下文", dshMaxRepos)
 	}
+	if s.Sandbox == nil || s.Sandbox.Mode() != "docker" {
+		return zero, nil, errf(http.StatusServiceUnavailable, "DSH_SANDBOX_REQUIRED", "需求拆解 DSH 模式需要 Docker 沙箱；请启用 Docker 并构建带 DSH 的沙箱镜像，或设置 WB_DSH_DECOMPOSE=llm 回退")
+	}
 	llm, err := s.newLLMClient(asst)
 	if err != nil {
 		return zero, nil, err
+	}
+	containerBaseURL := s.dshContainerBaseURL(llm.baseURL)
+	egress, eerr := s.dshEgressSettingsForURL(containerBaseURL)
+	if eerr != nil {
+		return zero, nil, eerr
 	}
 	timeout := s.Config.DSHTimeout
 	if timeout <= 0 {
@@ -132,11 +145,11 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 	}
 	defer os.RemoveAll(root)
 	workspace := filepath.Join(root, "workspace")
-	dshHome := filepath.Join(root, "home")
+	configDir := filepath.Join(root, "config")
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
 		return zero, nil, err
 	}
-	if err := os.MkdirAll(dshHome, 0o700); err != nil {
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
 		return zero, nil, err
 	}
 
@@ -144,9 +157,8 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 	if err != nil {
 		return zero, nil, fmt.Errorf("准备只读仓库上下文失败: %w", err)
 	}
-	patchPath := filepath.Join(root, "dsh-patch.yml")
 	systemPrompt := buildDSHDecomposeSystemPrompt(s.assistantSystemPrompt(asst, "decompose"))
-	if err := os.WriteFile(patchPath, []byte(buildDSHPatch(llm.kind, llm.baseURL, llm.model, systemPrompt)), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(configDir, "dsh-patch.yml"), []byte(buildDSHPatch(llm.kind, containerBaseURL, llm.model, systemPrompt)), 0o600); err != nil {
 		return zero, nil, fmt.Errorf("写入 dsh 配置失败: %w", err)
 	}
 	prompt := buildDSHDecomposePrompt(reqTitle, reqBody, repos, repoDirs, attachments.Text)
@@ -154,18 +166,52 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 		prompt += fmt.Sprintf("\n附件中有 %d 张图片，只读 Agent 当前无法读取图片内容；请在需要图片信息时写入 risk/questions，不要猜测。\n", attachments.VisionCount)
 	}
 
+	absConfig, err := filepath.Abs(configDir)
+	if err != nil {
+		return zero, nil, err
+	}
+	lease, err := s.Sandbox.Acquire(ctx, sandbox.AcquireRequest{
+		RunID:              run.ID,
+		Image:              s.Config.SandboxImage,
+		CPUCores:           s.Config.CPUQuota,
+		MemoryMB:           int64(s.Config.MemPerSandboxGB) * 1024,
+		NetworkMode:        egress.NetworkMode,
+		ExecTmpfs:          true,
+		TmpfsMB:            s.Config.DSHDevTmpfsMB,
+		ReadOnlyWorkspace:  true,
+		WorkspaceHostPath:  workspace,
+		ExtraBinds:         []string{absConfig + ":/config:ro"},
+		EgressAllow:        egress.EgressAllow,
+		EgressAllowPrivate: egress.AllowPrivate,
+		EgressNetwork:      egress.EgressNetwork,
+		Labels: map[string]string{
+			"wb.managed": "true", "wb.run_id": run.ID, "wb.agent": "dsh-decompose",
+			"wb.host_id": s.Config.HostID, "wb.worker_id": s.Config.WorkerID,
+			"wb.requirement_id": run.RequirementID, "wb.repository_id": "multi",
+		},
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return zero, nil, errRunCancelled
+		}
+		return zero, nil, errf(http.StatusBadGateway, "SANDBOX_ACQUIRE_FAILED", "创建拆解只读容器失败("+s.Sandbox.Mode()+"): "+err.Error())
+	}
+	defer s.releaseSandboxLease(run, lease)
+
 	req := dshRunRequest{
-		Bin:            s.Config.DSHBin,
-		PatchPath:      patchPath,
+		Bin:            s.Config.DSHDevBin,
+		PatchPath:      "/config/dsh-patch.yml",
+		ConfigDir:      "/config",
+		HostConfigDir:  configDir,
 		Workspace:      workspace,
-		DSHHome:        dshHome,
+		DSHHome:        dshSandboxHome,
 		Prompt:         prompt,
 		PermissionMode: "wb-readonly",
 		APIKeyEnv:      dshProviderKeyEnv,
 		APIKey:         llm.apiKey,
 		Timeout:        timeout,
 	}
-	res, err := runDSH(ctx, req)
+	res, err := s.runDSHInSandbox(ctx, lease, req)
 	if err != nil {
 		return zero, nil, err
 	}
@@ -175,7 +221,7 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 		repairAttempts = 1
 		req.SessionID = res.SessionID
 		req.Prompt = "上一次回复未通过需求拆解契约校验：" + verr.Error() + "\n请基于同一工作区重新检查相关文件，遵守《需求拆解与粒度控制》Skill，只输出修正后的完整 JSON 对象（不要 Markdown 围栏）。"
-		res, err = runDSH(ctx, req)
+		res, err = s.runDSHInSandbox(ctx, lease, req)
 		if err != nil {
 			return zero, nil, fmt.Errorf("任务契约修复重试失败: %v", err)
 		}
@@ -197,6 +243,8 @@ func (s *Service) dshDecompose(run model.Run, asst model.Assistant, reqTitle, re
 		"skills":                assistantSkillRefs(asst, "decompose"),
 		"attachment_count":      attachments.Count,
 		"attachment_text_chars": len([]rune(attachments.Text)),
+		"sandbox_mode":          lease.Mode,
+		"sandbox_image":         lease.Image,
 	}
 	if len(outcome.Questions) > 0 {
 		meta["questions"] = outcome.Questions
@@ -341,6 +389,17 @@ func flattenSingleTopDir(dest string) error {
 }
 
 func buildDSHPatch(kind, baseURL, modelName, systemPrompt string) string {
+	return buildDSHPatchMode(kind, baseURL, modelName, systemPrompt, false)
+}
+
+// buildDSHDevPatch is the writable development preset: workspace-write with
+// approval never and tool-bash enabled so DSH can inspect, edit, and test code
+// inside the outer sandbox container. Web/subagent tools stay disabled.
+func buildDSHDevPatch(kind, baseURL, modelName, systemPrompt string) string {
+	return buildDSHPatchMode(kind, baseURL, modelName, systemPrompt, true)
+}
+
+func buildDSHPatchMode(kind, baseURL, modelName, systemPrompt string, dev bool) string {
 	api := "openai-completions"
 	if strings.EqualFold(strings.TrimSpace(kind), "anthropic") {
 		api = "anthropic-messages"
@@ -371,7 +430,14 @@ func buildDSHPatch(kind, baseURL, modelName, systemPrompt string) string {
 	b.WriteString("      wb-readonly:\n")
 	b.WriteString("        sandbox: read-only\n")
 	b.WriteString("        approval: never\n")
-	b.WriteString("    defaultPreset: wb-readonly\n")
+	if dev {
+		b.WriteString("      wb-dev:\n")
+		b.WriteString("        sandbox: workspace-write\n")
+		b.WriteString("        approval: never\n")
+		b.WriteString("    defaultPreset: wb-dev\n")
+	} else {
+		b.WriteString("    defaultPreset: wb-readonly\n")
+	}
 	b.WriteString("- id: system-prompt\n")
 	b.WriteString("  config:\n")
 	fmt.Fprintf(&b, "    personaPrefix: %s\n", q(systemPrompt))
@@ -379,7 +445,11 @@ func buildDSHPatch(kind, baseURL, modelName, systemPrompt string) string {
 	b.WriteString("  disabled: false\n")
 	b.WriteString("- id: tool-registry-ptc\n")
 	b.WriteString("  disabled: true\n")
-	for _, id := range []string{"tool-bash", "tool-pwsh", "tool-web", "tool-jobs", "tool-subagent", "tool-subagent-fork", "tool-agent-team"} {
+	disabled := []string{"tool-pwsh", "tool-web", "tool-jobs", "tool-subagent", "tool-subagent-fork", "tool-agent-team"}
+	if !dev {
+		disabled = append([]string{"tool-bash"}, disabled...)
+	}
+	for _, id := range disabled {
 		fmt.Fprintf(&b, "- id: %s\n  disabled: true\n", id)
 	}
 	return b.String()
@@ -585,6 +655,11 @@ func parseDecomposeContract(text string, repos []model.Repository, mode decompos
 		if t.EstimatedFiles > dshMaxTaskFiles || t.EstimatedLines > dshMaxTaskLines {
 			return out, fmt.Errorf("任务「%s」预计改动过大(约 %d 个核心文件/%d 行)，应拆分为可独立评审合并的任务", title, t.EstimatedFiles, t.EstimatedLines)
 		}
+		suggestedTimeout := t.SuggestedTestTimeoutSec
+		if suggestedTimeout < 0 {
+			suggestedTimeout = 0
+		}
+		timeoutReason := truncateRunes(strings.TrimSpace(t.TimeoutReason), 300)
 		splitReason := strings.TrimSpace(t.SplitReason)
 		if multi && splitReason == "" {
 			return out, fmt.Errorf("任务「%s」缺少 split_reason(多个任务必须说明为什么值得独立成一个 PR，否则应合并)", title)
@@ -608,22 +683,24 @@ func parseDecomposeContract(text string, repos []model.Repository, mode decompos
 			summary = string([]rune(summary)[:500])
 		}
 		out.Drafts = append(out.Drafts, decomposeDraft{
-			Title:              title,
-			Summary:            summary,
-			BodyMD:             bodyMD,
-			RepoID:             repo.ID,
-			Score:              0.85,
-			Reason:             reason,
-			ScopeIn:            scopeIn,
-			ScopeOut:           scopeOut,
-			Evidence:           evidence,
-			AcceptanceCriteria: acs,
-			Verification:       verifyList,
-			DependsOn:          dependsOn,
-			Risk:               risk,
-			EstimatedFiles:     t.EstimatedFiles,
-			EstimatedLines:     t.EstimatedLines,
-			SplitReason:        splitReason,
+			Title:                   title,
+			Summary:                 summary,
+			BodyMD:                  bodyMD,
+			RepoID:                  repo.ID,
+			Score:                   0.85,
+			Reason:                  reason,
+			ScopeIn:                 scopeIn,
+			ScopeOut:                scopeOut,
+			Evidence:                evidence,
+			AcceptanceCriteria:      acs,
+			Verification:            verifyList,
+			DependsOn:               dependsOn,
+			Risk:                    risk,
+			EstimatedFiles:          t.EstimatedFiles,
+			EstimatedLines:          t.EstimatedLines,
+			SplitReason:             splitReason,
+			SuggestedTestTimeoutSec: suggestedTimeout,
+			TestTimeoutReason:       timeoutReason,
 		})
 	}
 	for i := range len(out.Drafts) {

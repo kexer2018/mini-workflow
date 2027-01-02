@@ -126,23 +126,27 @@ type TaskProgress struct {
 }
 
 type Task struct {
-	ID               string          `json:"id"`
-	RequirementID    string          `json:"requirement_id"`
-	RequirementTitle string          `json:"requirement_title,omitempty"`
-	Title            string          `json:"title"`
-	Summary          string          `json:"summary"`
-	BodyMD           string          `json:"body_md,omitempty"`
-	Status           string          `json:"status"`
-	RequirementStage string          `json:"requirement_stage"`
-	Source           string          `json:"source"`
-	HumanEdited      bool            `json:"human_edited"`
-	EditedBy         string          `json:"edited_by,omitempty"`
-	EditedAt         string          `json:"edited_at,omitempty"`
-	Suggestion       *TaskSuggestion `json:"suggestion"`
-	Bindings         []BindingDetail `json:"bindings"`
-	Progress         TaskProgress    `json:"progress"`
-	CreatedAt        string          `json:"created_at"`
-	UpdatedAt        string          `json:"updated_at,omitempty"`
+	ID                      string          `json:"id"`
+	RequirementID           string          `json:"requirement_id"`
+	RequirementTitle        string          `json:"requirement_title,omitempty"`
+	Title                   string          `json:"title"`
+	Summary                 string          `json:"summary"`
+	BodyMD                  string          `json:"body_md,omitempty"`
+	Status                  string          `json:"status"`
+	RequirementStage        string          `json:"requirement_stage"`
+	Source                  string          `json:"source"`
+	HumanEdited             bool            `json:"human_edited"`
+	TestTimeoutSec          int             `json:"test_timeout_sec"`
+	SuggestedTestTimeoutSec int             `json:"suggested_test_timeout_sec,omitempty"`
+	TestTimeoutSource       string          `json:"test_timeout_source,omitempty"`
+	TestTimeoutReason       string          `json:"test_timeout_reason,omitempty"`
+	EditedBy                string          `json:"edited_by,omitempty"`
+	EditedAt                string          `json:"edited_at,omitempty"`
+	Suggestion              *TaskSuggestion `json:"suggestion"`
+	Bindings                []BindingDetail `json:"bindings"`
+	Progress                TaskProgress    `json:"progress"`
+	CreatedAt               string          `json:"created_at"`
+	UpdatedAt               string          `json:"updated_at,omitempty"`
 }
 
 type TaskCompact struct {
@@ -258,10 +262,12 @@ type RunSubject struct {
 }
 
 type RunStep struct {
-	Seq    int    `json:"seq"`
-	Label  string `json:"label"`
-	State  string `json:"state"` // done | active | pending
-	Detail string `json:"detail,omitempty"`
+	Seq        int    `json:"seq"`
+	Type       string `json:"type,omitempty"` // step | tool | test
+	Label      string `json:"label"`
+	State      string `json:"state"` // done | active | pending | failed
+	Detail     string `json:"detail,omitempty"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
 }
 
 type Run struct {
@@ -300,15 +306,31 @@ type Run struct {
 	CanCancel            bool           `json:"can_cancel"`
 	FindingIDs           []string       `json:"finding_ids,omitempty"`
 	Steps                []RunStep      `json:"steps,omitempty"`
+	TestTimeoutSec       int            `json:"test_timeout_sec,omitempty"`
+	TestTimeoutSource    string         `json:"test_timeout_source,omitempty"`
+	TestCommand          string         `json:"test_command,omitempty"`
+	LogsExpired          bool           `json:"logs_expired,omitempty"`
+	LogsTruncated        bool           `json:"logs_truncated,omitempty"`
+	LogsOmitted          int            `json:"logs_omitted,omitempty"`
 	Meta                 map[string]any `json:"-"`
 }
 
+type PageMeta struct {
+	Page       int `json:"page"`
+	PageSize   int `json:"page_size"`
+	Total      int `json:"total"`
+	TotalPages int `json:"total_pages"`
+}
+
 type RunBoard struct {
-	ServerTime string        `json:"server_time"`
-	Queued     []Run         `json:"queued"`
-	Running    []Run         `json:"running"`
-	Terminal   []Run         `json:"terminal"`
-	Stats      RunBoardStats `json:"stats"`
+	ServerTime   string        `json:"server_time"`
+	Queued       []Run         `json:"queued"`
+	Running      []Run         `json:"running"`
+	Terminal     []Run         `json:"terminal"`
+	QueuedPage   PageMeta      `json:"queued_page"`
+	RunningPage  PageMeta      `json:"running_page"`
+	TerminalPage PageMeta      `json:"terminal_page"`
+	Stats        RunBoardStats `json:"stats"`
 }
 
 type RunBoardStats struct {

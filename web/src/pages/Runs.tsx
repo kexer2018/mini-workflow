@@ -3,18 +3,27 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
 import { api, errorText, uidempotencyKey } from '../api';
 import type { HostStatus, Run, RunBoard } from '../types';
+import { RunFailureAlert, RunLogDrawer, RunLogPanel, RunStatusBadge } from '../RunLog';
 import {
   Badge,
   Empty,
   Icon,
+  LIST_PAGE_SIZE,
+  Pager,
   RUN_KIND_LABEL,
   RUN_PHASE_LABEL,
   WAIT_REASON_LABEL,
   fmtDateTime,
   fmtDuration,
+  fmtTimeoutSec,
   fmtTime,
+  timeoutSourceLabel,
   toast,
 } from '../ui';
+
+const RUNNING_PAGE_SIZE = 5;
+const QUEUED_PAGE_SIZE = LIST_PAGE_SIZE;
+const TERMINAL_PAGE_SIZE = LIST_PAGE_SIZE;
 
 // Local structural fallback so the page also type-checks against older
 // generated/cached API types that predate the board stats field.
@@ -33,13 +42,6 @@ const RUN_PHASES: { key: string; label: string }[] = [
   { key: 'finalize', label: '收尾' },
 ];
 
-function runStatusBadge(status: string) {
-  if (status === 'succeeded') return <Badge color="green">成功</Badge>;
-  if (status === 'failed') return <Badge color="red">失败</Badge>;
-  if (status === 'cancelled') return <Badge color="slate">已取消</Badge>;
-  if (status === 'running') return <Badge color="blue">运行中</Badge>;
-  return <Badge color="amber">排队中</Badge>;
-}
 
 function niceHourCeiling(max: number): number {
   if (max <= 6) return 6;
@@ -91,9 +93,13 @@ function CapRow({ label, value, ratio, tone = '' }: { label: string; value: stri
 export function RunsPage() {
   const qc = useQueryClient();
   const [busyRun, setBusyRun] = useState<string | null>(null);
+  const [logRunId, setLogRunId] = useState<string | null>(null);
+  const [runningPage, setRunningPage] = useState(1);
+  const [queuedPage, setQueuedPage] = useState(1);
+  const [terminalPage, setTerminalPage] = useState(1);
   const { data: board, isLoading, refetch: refetchBoard, isFetching: fetchingBoard } = useQuery({
-    queryKey: ['runs'],
-    queryFn: () => api<RunBoard>('/api/runs?view=board&terminal_limit=8'),
+    queryKey: ['runs', runningPage, queuedPage, terminalPage],
+    queryFn: () => api<RunBoard>(`/api/runs?view=board&running_page=${runningPage}&running_page_size=${RUNNING_PAGE_SIZE}&queued_page=${queuedPage}&queued_page_size=${QUEUED_PAGE_SIZE}&terminal_page=${terminalPage}&terminal_page_size=${TERMINAL_PAGE_SIZE}`),
   });
   const { data: host, refetch: refetchHost } = useQuery({
     queryKey: ['host'],
@@ -102,6 +108,21 @@ export function RunsPage() {
   const queued = board?.queued || [];
   const running = board?.running || [];
   const terminal = board?.terminal || [];
+  const queuedPageMeta = board?.queued_page;
+  const runningPageMeta = board?.running_page;
+  const terminalPageMeta = board?.terminal_page;
+  const queuedTotal = queuedPageMeta?.total ?? queued.length;
+  const runningTotal = runningPageMeta?.total ?? running.length;
+  const terminalTotal = terminalPageMeta?.total ?? terminal.length;
+  useEffect(() => {
+    if (runningPageMeta?.page && runningPageMeta.page !== runningPage) setRunningPage(runningPageMeta.page);
+  }, [runningPageMeta?.page, runningPage]);
+  useEffect(() => {
+    if (queuedPageMeta?.page && queuedPageMeta.page !== queuedPage) setQueuedPage(queuedPageMeta.page);
+  }, [queuedPageMeta?.page, queuedPage]);
+  useEffect(() => {
+    if (terminalPageMeta?.page && terminalPageMeta.page !== terminalPage) setTerminalPage(terminalPageMeta.page);
+  }, [terminalPageMeta?.page, terminalPage]);
   const rawStats = (board as (RunBoard & { stats?: RunStatsShape }) | undefined)?.stats;
   const stats: Required<RunStatsShape> = {
     completed_24h: rawStats?.completed_24h ?? 0,
@@ -110,7 +131,7 @@ export function RunsPage() {
     hourly_completed: rawStats?.hourly_completed?.length ? rawStats.hourly_completed : [0, 0, 0, 0, 0, 0, 0],
     hourly_labels: rawStats?.hourly_labels?.length ? rawStats.hourly_labels : ['', '', '', '', '', '', ''],
   };
-  const hasActive = queued.length + running.length > 0;
+  const hasActive = queuedTotal + runningTotal > 0;
   const now = useServerNow(board?.server_time || host?.server_time, hasActive);
 
   const cancel = async (id: string) => {
@@ -244,7 +265,7 @@ export function RunsPage() {
           <section className="panel runs-panel">
             <div className="panel-head">
               <div>
-                <h2>运行中 <span className="badge blue" style={{ marginLeft: 4 }}>{running.length}</span></h2>
+                <h2>运行中 <span className="badge blue" style={{ marginLeft: 4 }}>{runningTotal}</span></h2>
                 <p>真实阶段与沙箱步骤实时更新，点击 Run 查看完整 run_step 与输出</p>
               </div>
               <span className="badge slate">自动刷新 · SSE</span>
@@ -311,12 +332,13 @@ export function RunsPage() {
                 );
               })
             )}
+            <Pager compact page={runningPageMeta?.page ?? runningPage} totalPages={runningPageMeta?.total_pages ?? 1} total={runningTotal} pageSize={runningPageMeta?.page_size ?? RUNNING_PAGE_SIZE} unit="条运行" onChange={setRunningPage} />
           </section>
 
           <section className="panel runs-panel">
             <div className="panel-head">
               <div>
-                <h2>排队中 <span className="badge amber" style={{ marginLeft: 4 }}>{queued.length}</span></h2>
+                <h2>排队中 <span className="badge amber" style={{ marginLeft: 4 }}>{queuedTotal}</span></h2>
                 <p>位次由调度查询实时计算，不写入数据库；按 requester 轮转避免单一用户饿死其他人</p>
               </div>
               <span className="badge slate">等待原因由服务端返回</span>
@@ -355,45 +377,68 @@ export function RunsPage() {
               <span>四类等待原因：<code>user_quota</code> · <code>sandbox_slot</code> · <code>provider_semaphore</code> · <code>worker_busy</code></span>
               <span className="mono">当前阻塞：{queued[0]?.wait_reason || '-'}</span>
             </div>
+            <Pager compact page={queuedPageMeta?.page ?? queuedPage} totalPages={queuedPageMeta?.total_pages ?? 1} total={queuedTotal} pageSize={queuedPageMeta?.page_size ?? QUEUED_PAGE_SIZE} unit="条排队" onChange={setQueuedPage} />
           </section>
 
           <section className="panel runs-panel">
             <div className="panel-head">
               <div>
                 <h2>最近结束</h2>
-                <p>终态保留最近 8 条；失败 run 保留 failed_phase 与 retryable 信息</p>
+                <p>点击「查看日志」直接打开执行轨迹、步骤输出与失败原因</p>
               </div>
-              <span className="badge slate">24h · 完成 {completed24h} · 失败 {failed24h}</span>
+              <span className="badge slate">共 {terminalTotal} 条 · 24h 完成 {completed24h} · 失败 {failed24h}</span>
             </div>
             {terminal.length === 0 ? (
               <Empty small>暂无已结束的 run。</Empty>
             ) : (
-              <table className="run-table">
-                <thead>
-                  <tr><th>RUN</th><th>助手 / 类型</th><th>目标</th><th>结果</th><th>耗时</th><th>结束</th></tr>
-                </thead>
-                <tbody>
-                  {terminal.map((r) => {
-                    const statusCls = r.status === 'succeeded' ? 'ok' : r.status === 'failed' ? 'fail' : 'cancel';
-                    const statusText = r.status === 'succeeded'
-                      ? '✓ 成功'
-                      : r.status === 'failed'
-                        ? `✗ 失败${r.failed_phase ? ` · ${r.failed_phase}` : ''}`
-                        : '已取消';
-                    return (
-                      <tr key={r.id}>
-                        <td className="mono"><Link className="run-link" to={`/runs/${r.id}`}>{r.id}</Link></td>
-                        <td>{r.assistant.name} · {RUN_KIND_LABEL[r.kind] || r.kind}</td>
-                        <td><RunSubjectLink run={r} /></td>
-                        <td><span className={`status-pill ${statusCls}`}>{statusText}</span></td>
-                        <td className="mono">{r.duration_ms != null ? fmtDuration(r.duration_ms) : '-'}</td>
-                        <td className="mono">{fmtTime(r.ended_at)}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <div className="run-terminal-wrap">
+                <table className="run-table run-terminal-table">
+                  <thead>
+                    <tr><th>RUN</th><th>助手 / 类型</th><th>目标</th><th>结果与诊断</th><th>耗时</th><th>结束</th><th className="align-right">操作</th></tr>
+                  </thead>
+                  <tbody>
+                    {terminal.map((r) => {
+                      const statusCls = r.status === 'succeeded' ? 'ok' : r.status === 'failed' ? 'fail' : 'cancel';
+                      const statusText = r.status === 'succeeded' ? '成功' : r.status === 'failed' ? '失败' : '已取消';
+                      return (
+                        <tr key={r.id} className={r.status === 'failed' ? 'is-failed' : ''}>
+                          <td className="mono"><Link className="run-id-link" to={`/runs/${r.id}`}>{r.id}</Link></td>
+                          <td>
+                            <div className="run-terminal-assistant">
+                              <span>{r.assistant.name}</span>
+                              <span className="muted">{RUN_KIND_LABEL[r.kind] || r.kind}{r.mode && r.mode !== 'normal' ? ` · ${r.mode}` : ''}</span>
+                            </div>
+                          </td>
+                          <td><RunSubjectLink run={r} /></td>
+                          <td>
+                            <div className="run-terminal-result">
+                              <div className="run-terminal-status-line">
+                                <span className={`status-pill ${statusCls}`}>{r.status === 'succeeded' ? '✓' : r.status === 'failed' ? '✗' : '—'} {statusText}</span>
+                                {r.failed_phase ? <span className="run-phase-tag">{r.failed_phase}</span> : null}
+                              </div>
+                              {r.status === 'failed' && r.error ? (
+                                <span className="run-terminal-error" title={r.error}>{r.error}</span>
+                              ) : (
+                                <span className="run-terminal-latest">{r.latest_step || (r.status === 'succeeded' ? '执行完成' : '-')}</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="mono">{r.duration_ms != null ? fmtDuration(r.duration_ms) : '-'}</td>
+                          <td className="mono">{fmtTime(r.ended_at)}</td>
+                          <td>
+                            <div className="run-terminal-actions">
+                              <button type="button" className="btn small" onClick={() => setLogRunId(r.id)}>查看日志</button>
+                              <Link className="btn small ghost" to={`/runs/${r.id}`}>详情</Link>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             )}
+            <Pager compact page={terminalPageMeta?.page ?? terminalPage} totalPages={terminalPageMeta?.total_pages ?? 1} total={terminalTotal} pageSize={terminalPageMeta?.page_size ?? TERMINAL_PAGE_SIZE} unit="条运行" onChange={setTerminalPage} />
           </section>
         </div>
 
@@ -460,6 +505,7 @@ export function RunsPage() {
           ) : null}
         </aside>
       </div>
+      <RunLogDrawer runId={logRunId} onClose={() => setLogRunId(null)} />
     </div>
   );
 }
@@ -482,58 +528,101 @@ export function RunDetailPage() {
       toast.error(errorText(err));
     }
   };
-  if (isLoading) return <div className="card empty">加载 run 详情中...</div>;
+  if (isLoading) return <div className="run-detail-page"><div className="card empty">加载 run 详情中...</div></div>;
   if (error || !run) {
     return (
-      <div className="card empty">
-        未找到 run。<Link to="/runs">返回运行队列</Link>
+      <div className="run-detail-page">
+        <div className="card empty">
+          未找到 run。<Link to="/runs">返回运行队列</Link>
+        </div>
       </div>
     );
   }
   return (
-    <>
+    <div className="run-detail-page">
       <div className="back-row"><Link className="back-link" to="/runs">&lt;- 运行队列</Link></div>
-      <div className="card">
-        <div className="card-head">
-          <div>
-            <h2>Run {run.id}</h2>
-            <p className="sub">{run.assistant.name} · {RUN_KIND_LABEL[run.kind] || run.kind} · {run.requester}</p>
+
+      <section className="panel run-detail-hero">
+        <div className="run-detail-title-row">
+          <div className="run-detail-mark" aria-hidden="true"><Icon name="runs" /></div>
+          <div className="run-detail-heading">
+            <div className="run-detail-kicker">RUN EXECUTION · <span className="mono">{run.id}</span></div>
+            <h1>{run.subject?.title || `Run ${run.id}`}</h1>
+            <div className="run-detail-byline">
+              <span>{run.assistant.name}</span>
+              <span className="dot" />
+              <span>{RUN_KIND_LABEL[run.kind] || run.kind}</span>
+              {run.mode && run.mode !== 'normal' ? <><span className="dot" /><span className="mono">{run.mode}</span></> : null}
+              <span className="dot" />
+              <span>由 <b>{run.requester}</b> 发起</span>
+            </div>
           </div>
-          <div className="head-actions">
-            {runStatusBadge(run.status)}
+          <div className="run-detail-actions">
+            <RunStatusBadge status={run.status} />
             {run.can_cancel ? <button type="button" className="btn small danger-ghost" onClick={cancel}>取消 run</button> : null}
           </div>
         </div>
-        {run.error ? <div className="banner amber">{run.error}</div> : null}
-        <div className="host-facts">
-          <span>目标 <RunSubjectLink run={run} /></span>
-          {run.repository_name ? <span>仓库 <code className="mono">{run.repository_name}</code></span> : null}
-          <span>阶段 <b>{RUN_PHASE_LABEL[run.phase] || run.phase}</b></span>
-          <span>进度 <b className="mono">{run.step_index}/{run.step_total}</b></span>
-          <span>Worker <code className="mono">{run.worker_id || '-'}</code></span>
-          <span>创建 {fmtDateTime(run.created_at)}</span>
-          {run.started_at ? <span>开始 {fmtDateTime(run.started_at)}</span> : null}
-          {run.ended_at ? <span>结束 {fmtDateTime(run.ended_at)}</span> : null}
-          {run.duration_ms != null ? <span>耗时 {fmtDuration(run.duration_ms)}</span> : null}
-          {run.pull_request_id ? <Link className="run-link" to={`/pulls/${run.pull_request_id}`}>查看关联 PR</Link> : null}
-        </div>
-        <div className="run-steps run-steps-detail" style={{ marginTop: 16 }}>
-          {(run.steps || []).map((s) => (
-            <div className={`run-step ${s.state}`} key={s.seq} style={{ padding: '7px 0' }}>
-              <span className="step-bullet">
-                {s.state === 'done' ? '✓' : s.state === 'failed' ? '✗' : s.state === 'active' ? '▸' : '·'}
-              </span>
-              <span className="mono muted">#{s.seq}</span>
-              <span>{s.label}</span>
-              {s.state === 'active' ? <span className="spinner small" style={{ marginLeft: 6 }} /> : null}
-              {s.detail ? <div className="run-step-detail">{s.detail}</div> : null}
+
+        <div className="run-detail-facts">
+          <div className="run-fact">
+            <span className="run-fact-label">目标</span>
+            <div className="run-fact-value"><RunSubjectLink run={run} />{run.repository_name ? <span className="repo mono">{run.repository_name}</span> : null}</div>
+          </div>
+          <div className="run-fact">
+            <span className="run-fact-label">阶段 / 进度</span>
+            <div className="run-fact-value"><b>{RUN_PHASE_LABEL[run.phase] || run.phase}</b><span className="mono run-fact-mono">{run.step_index}/{run.step_total}</span></div>
+          </div>
+          <div className="run-fact">
+            <span className="run-fact-label">耗时</span>
+            <div className="run-fact-value mono">{run.duration_ms != null ? fmtDuration(run.duration_ms) : run.started_at ? '运行中…' : '-'}</div>
+          </div>
+          {run.test_timeout_sec ? (
+            <div className="run-fact">
+              <span className="run-fact-label">测试超时</span>
+              <div className="run-fact-value">
+                <b>{fmtTimeoutSec(run.test_timeout_sec)}</b>
+                {run.test_timeout_source ? <span className="run-fact-mono">{timeoutSourceLabel(run.test_timeout_source)}</span> : null}
+                {run.test_command ? <code className="run-test-command" title={run.test_command}>{run.test_command}</code> : null}
+              </div>
             </div>
-          ))}
+          ) : null}
+          <div className="run-fact">
+            <span className="run-fact-label">Worker</span>
+            <div className="run-fact-value mono">{run.worker_id || '-'}</div>
+          </div>
+          <div className="run-fact">
+            <span className="run-fact-label">时间线</span>
+            <div className="run-fact-value run-fact-time">
+              <span>创建 <b>{fmtDateTime(run.created_at)}</b></span>
+              {run.started_at ? <span>开始 <b>{fmtDateTime(run.started_at)}</b></span> : null}
+              {run.ended_at ? <span>结束 <b>{fmtDateTime(run.ended_at)}</b></span> : null}
+            </div>
+          </div>
+          {run.pull_request_id ? (
+            <div className="run-fact">
+              <span className="run-fact-label">关联 PR</span>
+              <div className="run-fact-value"><Link className="run-link" to={`/pulls/${run.pull_request_id}`}>查看关联 PR →</Link></div>
+            </div>
+          ) : null}
         </div>
-        {run.finding_ids && run.finding_ids.length > 0 ? (
-          <div className="hint-banner">本次 run 关联 findings:{run.finding_ids.join(', ')}</div>
-        ) : null}
-      </div>
-    </>
+      </section>
+
+      <RunFailureAlert run={run} />
+
+      <section className="panel run-log-card">
+        <div className="run-log-card-head">
+          <div>
+            <h2><Icon name="runs" />执行日志</h2>
+            <p>阶段步骤、测试输出与 Agent 工具调用轨迹</p>
+          </div>
+          <span className="badge slate mono">{run.steps?.length || 0} 条记录</span>
+        </div>
+        <RunLogPanel key={run.id} run={run} />
+      </section>
+
+      {run.finding_ids && run.finding_ids.length > 0 ? (
+        <div className="hint-banner">本次 run 关联 findings：{run.finding_ids.join(', ')}</div>
+      ) : null}
+    </div>
   );
 }

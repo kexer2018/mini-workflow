@@ -36,44 +36,61 @@ func errf(status int, code, msg string, details ...any) *APIError {
 }
 
 type Config struct {
-	HostID                 string
-	HostName               string
-	WorkerID               string
-	HostCPUCores           int
-	HostMemGB              int
-	CPUReserve             int
-	MemReserveGB           int
-	CPUQuota               float64
-	MemPerSandboxGB        int
-	Overcommit             int
-	PerUserLimit           int
-	ProviderMaxConcurrency int
-	WorkerMaxLocal         int
-	ProviderName           string
-	ProviderID             string
-	ProviderMode           string
-	SandboxImage           string
-	SandboxDigest          string
-	WorkspaceDiskGB        float64
-	CSRFToken              string
-	DSHBin                 string
-	DSHTimeout             time.Duration
-	SandboxMode            string
-	SandboxNetwork         string
-	SandboxWorkspaceRoot   string
-	SandboxSocket          string
-	SandboxUID             int
-	SandboxGID             int
-	SandboxExecTimeout     time.Duration
-	SandboxTestCmd         string
-	SandboxMaxRepair       int
-	SandboxGitInsecureTLS  bool
-	RunHeartbeatInterval   time.Duration
-	RunStaleAfter          time.Duration
-	RepoCacheTTL           time.Duration
-	RepoCacheMaxBytes      int64
-	RepoCacheMaterialize   string
-	RepoFetchConcurrency   int
+	HostID                    string
+	HostName                  string
+	WorkerID                  string
+	HostCPUCores              int
+	HostMemGB                 int
+	CPUReserve                int
+	MemReserveGB              int
+	CPUQuota                  float64
+	MemPerSandboxGB           int
+	Overcommit                int
+	PerUserLimit              int
+	ProviderMaxConcurrency    int
+	WorkerMaxLocal            int
+	ProviderName              string
+	ProviderID                string
+	ProviderMode              string
+	SandboxImage              string
+	SandboxDigest             string
+	WorkspaceDiskGB           float64
+	CSRFToken                 string
+	DSHTimeout                time.Duration
+	DSHDecomposeMode          string
+	DSHDevBin                 string
+	DSHNetwork                string
+	DSHHostGateway            string
+	DSHDevTmpfsMB             int
+	DSHEgressMode             string
+	DSHEgressNetwork          string
+	DSHEgressAllow            []string
+	DSHEgressAllowPrivate     bool
+	DevAgentMode              string
+	SandboxMode               string
+	SandboxNetwork            string
+	SandboxWorkspaceRoot      string
+	SandboxSocket             string
+	SandboxUID                int
+	SandboxGID                int
+	SandboxExecTimeout        time.Duration
+	SandboxTestCmd            string
+	SandboxTestTimeout        time.Duration
+	SandboxTestTimeoutMin     time.Duration
+	SandboxTestTimeoutMax     time.Duration
+	SandboxMaxRepair          int
+	SandboxGitInsecureTLS     bool
+	RunHeartbeatInterval      time.Duration
+	RunStaleAfter             time.Duration
+	RepoCacheTTL              time.Duration
+	RepoCacheMaxBytes         int64
+	RepoCacheMaterialize      string
+	RepoFetchConcurrency      int
+	RunLogRetentionDays       int
+	RunLogFailedRetentionDays int
+	RunLogMaxPerRunKB         int
+	RunLogGlobalMaxMB         int
+	RunLogGCInterval          time.Duration
 	// GiteaURL is the pre-configured code hosting endpoint shown on the login
 	// page and used when the client leaves the Gitea URL blank.
 	GiteaURL string
@@ -101,37 +118,53 @@ func (s *Service) giteaTransportURL(publicURL string) string {
 
 func DefaultConfig() Config {
 	return Config{
-		HostID:                 "default",
-		HostName:               "sandbox-host-01",
-		WorkerID:               "worker-1",
-		HostCPUCores:           4,
-		HostMemGB:              8,
-		CPUReserve:             2,
-		MemReserveGB:           6,
-		CPUQuota:               1,
-		MemPerSandboxGB:        2,
-		Overcommit:             2,
-		PerUserLimit:           3,
-		ProviderMaxConcurrency: 8,
-		WorkerMaxLocal:         32,
-		ProviderName:           "DeepSeek",
-		ProviderID:             "deepseek",
-		SandboxImage:           "wb-sandbox:v1.4.2",
-		SandboxDigest:          "sha256:dev-1a2b3c4d",
-		WorkspaceDiskGB:        100,
-		CSRFToken:              "dev-csrf-token",
-		DSHTimeout:             5 * time.Minute,
-		SandboxMode:            "auto",
-		SandboxNetwork:         "none",
-		SandboxWorkspaceRoot:   "data/workspaces",
-		SandboxExecTimeout:     3 * time.Minute,
-		SandboxMaxRepair:       2,
-		RunHeartbeatInterval:   15 * time.Second,
-		RunStaleAfter:          2 * time.Minute,
-		RepoCacheTTL:           24 * time.Hour,
-		RepoCacheMaxBytes:      2 << 30,
-		RepoCacheMaterialize:   "copy",
-		RepoFetchConcurrency:   2,
+		HostID:                    "default",
+		HostName:                  "sandbox-host-01",
+		WorkerID:                  "worker-1",
+		HostCPUCores:              4,
+		HostMemGB:                 8,
+		CPUReserve:                2,
+		MemReserveGB:              6,
+		CPUQuota:                  1,
+		MemPerSandboxGB:           2,
+		Overcommit:                2,
+		PerUserLimit:              3,
+		ProviderMaxConcurrency:    8,
+		WorkerMaxLocal:            32,
+		ProviderName:              "DeepSeek",
+		ProviderID:                "deepseek",
+		SandboxImage:              "wb-sandbox:v1.5.0",
+		SandboxDigest:             "sha256:dev-1a2b3c4d",
+		WorkspaceDiskGB:           100,
+		CSRFToken:                 "dev-csrf-token",
+		DSHTimeout:                5 * time.Minute,
+		DSHDecomposeMode:          "dsh",
+		DSHDevBin:                 "/usr/local/bin/dsh",
+		DSHNetwork:                "bridge",
+		DSHHostGateway:            "host.docker.internal",
+		DSHDevTmpfsMB:             512,
+		DSHEgressMode:             "proxy",
+		DSHEgressNetwork:          "wb-dsh-egress",
+		DevAgentMode:              "dsh",
+		SandboxMode:               "auto",
+		SandboxNetwork:            "none",
+		SandboxWorkspaceRoot:      "data/workspaces",
+		SandboxExecTimeout:        3 * time.Minute,
+		SandboxTestTimeout:        5 * time.Minute,
+		SandboxTestTimeoutMin:     30 * time.Second,
+		SandboxTestTimeoutMax:     30 * time.Minute,
+		SandboxMaxRepair:          2,
+		RunHeartbeatInterval:      15 * time.Second,
+		RunStaleAfter:             2 * time.Minute,
+		RepoCacheTTL:              24 * time.Hour,
+		RepoCacheMaxBytes:         2 << 30,
+		RepoCacheMaterialize:      "copy",
+		RepoFetchConcurrency:      2,
+		RunLogRetentionDays:       30,
+		RunLogFailedRetentionDays: 90,
+		RunLogMaxPerRunKB:         1024,
+		RunLogGlobalMaxMB:         2048,
+		RunLogGCInterval:          6 * time.Hour,
 	}
 }
 
@@ -293,6 +326,7 @@ func (s *Service) Start() {
 	go s.cleanupRepoCache()
 	go s.reconcileSandboxState()
 	go s.schedulerLoop()
+	s.StartLogRetentionLoop()
 }
 
 func (s *Service) maybeCleanupRepoCache() {
@@ -602,6 +636,53 @@ func (s *Service) ListRepos(query string, includeBranches, includePRs bool) ([]m
 	if out == nil {
 		out = []model.Repository{}
 	}
+	return out, nil
+}
+
+func (s *Service) ListReposPage(query, filter string, includeBranches, includePRs bool, page, pageSize int) (RepoListResult, error) {
+	all, err := s.ListRepos("", includeBranches, includePRs)
+	if err != nil {
+		return RepoListResult{}, err
+	}
+	stats := RepoListStats{TotalRepos: len(all)}
+	for _, r := range all {
+		if len(r.Branches) > 0 {
+			stats.BranchCount += len(r.Branches)
+		} else {
+			stats.BranchCount++
+		}
+		stats.OpenPRCount += r.PRCount
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	filter = strings.ToLower(strings.TrimSpace(filter))
+	filtered := make([]model.Repository, 0, len(all))
+	for _, r := range all {
+		if q != "" && !strings.Contains(strings.ToLower(r.Name+" "+r.FullName+" "+r.Description+" "+r.Lang), q) {
+			continue
+		}
+		if filter == "pr" && r.PRCount <= 0 {
+			continue
+		}
+		if filter == "issue" && r.IssueCount <= 0 {
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	total := len(filtered)
+	page, pageSize, pages := normalizePagination(page, pageSize, listDefaultPageSize, listMaxPageSize, total)
+	out := RepoListResult{
+		Items: []model.Repository{}, Total: total, Page: page, PageSize: pageSize,
+		TotalPages: pages, Stats: stats,
+	}
+	if total == 0 {
+		return out, nil
+	}
+	start := (page - 1) * pageSize
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	out.Items = append(out.Items, filtered[start:end]...)
 	return out, nil
 }
 
@@ -1084,6 +1165,41 @@ func (s *Service) ListNotifications(unreadOnly bool, limit int) ([]model.Notific
 	return out, unread, nil
 }
 
+func (s *Service) ListNotificationsPage(unreadOnly bool, page, pageSize int) (NotificationListResult, error) {
+	where := ""
+	if unreadOnly {
+		where = ` WHERE read=0`
+	}
+	var total int
+	if err := s.DB.QueryRow(`SELECT count(*) FROM notifications` + where).Scan(&total); err != nil {
+		return NotificationListResult{}, err
+	}
+	page, pageSize, pages := normalizePagination(page, pageSize, listDefaultPageSize, listMaxPageSize, total)
+	res := NotificationListResult{
+		Items: []model.Notification{}, Total: total, Page: page, PageSize: pageSize, TotalPages: pages,
+	}
+	if err := s.DB.QueryRow(`SELECT count(*) FROM notifications WHERE read=0`).Scan(&res.UnreadCount); err != nil {
+		return NotificationListResult{}, err
+	}
+	if total == 0 {
+		return res, nil
+	}
+	rows, err := s.DB.Query(`SELECT id,kind,text,route,read,created_at FROM notifications`+where+` ORDER BY rowid DESC LIMIT ? OFFSET ?`, pageSize, (page-1)*pageSize)
+	if err != nil {
+		return NotificationListResult{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n model.Notification
+		var read int
+		if err := rows.Scan(&n.ID, &n.Kind, &n.Text, &n.Route, &read, &n.CreatedAt); err == nil {
+			n.Read = i2b(read)
+			res.Items = append(res.Items, n)
+		}
+	}
+	return res, rows.Err()
+}
+
 func (s *Service) MarkNotificationRead(id string) (model.Notification, error) {
 	var n model.Notification
 	var read int
@@ -1138,6 +1254,29 @@ func (s *Service) ListSSHKeys() ([]model.SSHKey, map[string]string, error) {
 		clone["clone_example"] = sshURL
 	}
 	return out, clone, nil
+}
+
+func (s *Service) ListSSHKeysPage(page, pageSize int) (SSHKeyListResult, error) {
+	keys, clone, err := s.ListSSHKeys()
+	if err != nil {
+		return SSHKeyListResult{}, err
+	}
+	total := len(keys)
+	page, pageSize, pages := normalizePagination(page, pageSize, listDefaultPageSize, listMaxPageSize, total)
+	res := SSHKeyListResult{
+		Items: []model.SSHKey{}, CloneExample: clone["clone_example"],
+		Total: total, Page: page, PageSize: pageSize, TotalPages: pages,
+	}
+	if total == 0 {
+		return res, nil
+	}
+	start := (page - 1) * pageSize
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	res.Items = append(res.Items, keys[start:end]...)
+	return res, nil
 }
 
 func (s *Service) AddSSHKey(title, publicKey string) (model.SSHKey, error) {

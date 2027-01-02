@@ -38,23 +38,27 @@ func protectedHits(files []model.DiffFile, patterns []string) []string {
 }
 
 type decomposeDraft struct {
-	Title              string        `json:"title"`
-	Goal               string        `json:"goal,omitempty"`
-	Summary            string        `json:"summary"`
-	BodyMD             string        `json:"body_md,omitempty"`
-	RepoID             string        `json:"repo_id"`
-	Score              float64       `json:"score"`
-	Reason             string        `json:"reason"`
-	ScopeIn            []string      `json:"scope_in,omitempty"`
-	ScopeOut           []string      `json:"scope_out,omitempty"`
-	Evidence           []string      `json:"evidence,omitempty"`
-	AcceptanceCriteria []decomposeAC `json:"acceptance_criteria,omitempty"`
-	Verification       []string      `json:"verification,omitempty"`
-	DependsOn          []string      `json:"depends_on,omitempty"`
-	Risk               string        `json:"risk,omitempty"`
-	EstimatedFiles     int           `json:"estimated_files,omitempty"`
-	EstimatedLines     int           `json:"estimated_lines,omitempty"`
-	SplitReason        string        `json:"split_reason,omitempty"`
+	Title                   string        `json:"title"`
+	Goal                    string        `json:"goal,omitempty"`
+	Summary                 string        `json:"summary"`
+	BodyMD                  string        `json:"body_md,omitempty"`
+	RepoID                  string        `json:"repo_id"`
+	Score                   float64       `json:"score"`
+	Reason                  string        `json:"reason"`
+	ScopeIn                 []string      `json:"scope_in,omitempty"`
+	ScopeOut                []string      `json:"scope_out,omitempty"`
+	Evidence                []string      `json:"evidence,omitempty"`
+	AcceptanceCriteria      []decomposeAC `json:"acceptance_criteria,omitempty"`
+	Verification            []string      `json:"verification,omitempty"`
+	DependsOn               []string      `json:"depends_on,omitempty"`
+	Risk                    string        `json:"risk,omitempty"`
+	EstimatedFiles          int           `json:"estimated_files,omitempty"`
+	EstimatedLines          int           `json:"estimated_lines,omitempty"`
+	SplitReason             string        `json:"split_reason,omitempty"`
+	SuggestedTestTimeoutSec int           `json:"suggested_test_timeout_sec,omitempty"`
+	TestTimeoutReason       string        `json:"timeout_reason,omitempty"`
+	TestTimeoutSec          int           `json:"test_timeout_sec,omitempty"`
+	TestTimeoutSource       string        `json:"test_timeout_source,omitempty"`
 }
 
 var requirementStopBigrams = map[string]bool{
@@ -289,6 +293,17 @@ func DecomposeDrafts(title, body string, repos []model.Repository, filesByRepo m
 }
 
 func milestones(kind, mode string) []string {
+	if kind == model.RunKindImplement && mode == model.RunModeContinuePR {
+		return []string{
+			"准备沙箱并检出 PR 分支",
+			"读取 PR 上下文与继续修改指令",
+			"调用开发助手生成后续变更",
+			"在沙箱应用变更并校验受保护路径",
+			"在沙箱运行测试/构建",
+			"回收 patch 并复核变更",
+			"追加提交到 PR 分支并更新 PR 时间线",
+		}
+	}
 	if kind == model.RunKindImplement && mode == model.RunModeFixFinding {
 		return []string{
 			"准备沙箱并检出 PR 分支",

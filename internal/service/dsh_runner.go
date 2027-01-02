@@ -16,6 +16,8 @@ const (
 	dshMaxEventBytes = 2 << 20
 	dshMaxStderr     = 64 << 10
 	dshMaxKeptTools  = 64
+	dshMaxToolInput  = 1000
+	dshMaxToolResult = 2000
 	dshEnvWhitelist  = "PATH,HOME,TMPDIR,TEMP,TMP,LANG,LC_ALL,LC_CTYPE,TERM,NO_COLOR,SSL_CERT_FILE,SSL_CERT_DIR,GO_WANT_DSH_HELPER,DSH_HELPER_MODE"
 )
 
@@ -30,6 +32,33 @@ type dshRunRequest struct {
 	APIKeyEnv      string
 	APIKey         string
 	Timeout        time.Duration
+	// Optional read-only config mount (used by containerized decompose).
+	ConfigDir     string
+	HostConfigDir string
+}
+
+type dshUsage struct {
+	InputTokens  int `json:"inputTokens"`
+	OutputTokens int `json:"outputTokens"`
+	TotalTokens  int `json:"totalTokens"`
+}
+
+func (u *dshUsage) add(other *dshUsage) {
+	if other == nil {
+		return
+	}
+	u.InputTokens += other.InputTokens
+	u.OutputTokens += other.OutputTokens
+	u.TotalTokens += other.TotalTokens
+}
+
+type dshToolEvent struct {
+	CallID string `json:"call_id,omitempty"`
+	Tool   string `json:"tool"`
+	Input  string `json:"input,omitempty"`
+	Status string `json:"status,omitempty"`
+	Result string `json:"result,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 type dshRunResult struct {
@@ -38,16 +67,29 @@ type dshRunResult struct {
 	FinalReason   string
 	ToolCalls     []string
 	ToolCallCount int
+	ToolEvents    []dshToolEvent
+	Usage         dshUsage
 	Duration      time.Duration
 }
 
 type dshStreamEvent struct {
-	Type      string `json:"type"`
-	SessionID string `json:"sessionId"`
-	Text      string `json:"text"`
-	Tool      string `json:"tool"`
-	Message   string `json:"message"`
-	Reason    *struct {
+	Type      string          `json:"type"`
+	SessionID string          `json:"sessionId"`
+	Text      string          `json:"text"`
+	Tool      string          `json:"tool"`
+	Message   string          `json:"message"`
+	CallID    string          `json:"callId"`
+	Phase     string          `json:"phase"`
+	Status    string          `json:"status"`
+	Result    string          `json:"result"`
+	Input     json.RawMessage `json:"input"`
+	Usage     *dshUsage       `json:"usage"`
+	Error     *struct {
+		Name    string `json:"name"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+	Reason *struct {
 		Kind string `json:"kind"`
 	} `json:"reason"`
 }
@@ -101,8 +143,100 @@ func withEnv(overrides map[string]string) []string {
 	return env
 }
 
-// runDSH executes one DeepSeek Harness headless run and parses its NDJSON event
-// stream. It requires dsh >= 0.4 (--json / --permission-mode / --session-id).
+type dshStreamState struct {
+	res       dshRunResult
+	streamErr string
+	gotFinal  bool
+	toolIndex map[string]int
+}
+
+func newDSHStreamState() *dshStreamState {
+	return &dshStreamState{res: dshRunResult{ToolCalls: []string{}, ToolEvents: []dshToolEvent{}}, toolIndex: map[string]int{}}
+}
+
+func (st *dshStreamState) consumeLine(line []byte) error {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return nil
+	}
+	var ev dshStreamEvent
+	if err := json.Unmarshal(line, &ev); err != nil {
+		return fmt.Errorf("dsh 输出了非 JSON 事件流（需要 dsh >= 0.4）: %.120s", string(line))
+	}
+	switch ev.Type {
+	case "session":
+		if ev.SessionID != "" {
+			st.res.SessionID = ev.SessionID
+		}
+	case "status":
+		if ev.Usage != nil {
+			st.res.Usage.add(ev.Usage)
+		}
+	case "tool_call":
+		if ev.Tool != "" {
+			st.res.ToolCallCount++
+			if len(st.res.ToolCalls) < dshMaxKeptTools {
+				st.res.ToolCalls = append(st.res.ToolCalls, ev.Tool)
+			}
+			if len(st.res.ToolEvents) < dshMaxKeptTools {
+				evt := dshToolEvent{
+					CallID: ev.CallID,
+					Tool:   ev.Tool,
+					Input:  truncateRunes(string(ev.Input), dshMaxToolInput),
+				}
+				st.res.ToolEvents = append(st.res.ToolEvents, evt)
+				if ev.CallID != "" {
+					st.toolIndex[ev.CallID] = len(st.res.ToolEvents) - 1
+				}
+			}
+		}
+	case "tool_result":
+		errText := ""
+		if ev.Error != nil {
+			errText = strings.TrimSpace(strings.Join([]string{ev.Error.Name, ev.Error.Code, ev.Error.Message}, " "))
+		}
+		resultText := truncateRunes(ev.Result, dshMaxToolResult)
+		idx, ok := st.toolIndex[ev.CallID]
+		if ok && idx >= 0 && idx < len(st.res.ToolEvents) {
+			st.res.ToolEvents[idx].Status = ev.Status
+			st.res.ToolEvents[idx].Result = resultText
+			st.res.ToolEvents[idx].Error = errText
+		} else if len(st.res.ToolEvents) < dshMaxKeptTools {
+			st.res.ToolEvents = append(st.res.ToolEvents, dshToolEvent{
+				CallID: ev.CallID, Status: ev.Status, Result: resultText, Error: errText,
+			})
+		}
+	case "error":
+		st.streamErr = ev.Message
+	case "final":
+		st.gotFinal = true
+		st.res.FinalText = ev.Text
+		if ev.Reason != nil {
+			st.res.FinalReason = ev.Reason.Kind
+		}
+	}
+	return nil
+}
+
+func (st *dshStreamState) validate() error {
+	if st.streamErr != "" {
+		return fmt.Errorf("dsh 运行失败: %s", st.streamErr)
+	}
+	if !st.gotFinal {
+		return fmt.Errorf("dsh 未返回 final 事件")
+	}
+	if st.res.FinalReason != "completed" {
+		return fmt.Errorf("dsh 任务未完成(reason=%q)", st.res.FinalReason)
+	}
+	if strings.TrimSpace(st.res.FinalText) == "" {
+		return fmt.Errorf("dsh 未返回最终结果")
+	}
+	return nil
+}
+
+// runDSH executes one DeepSeek Harness headless run on the host and parses its
+// NDJSON event stream. It requires dsh >= 0.4 (--json / --permission-mode /
+// --session-id). Development runs use runDSHInSandbox instead.
 func runDSH(ctx context.Context, req dshRunRequest) (dshRunResult, error) {
 	started := time.Now()
 	args := []string{
@@ -137,61 +271,33 @@ func runDSH(ctx context.Context, req dshRunRequest) (dshRunResult, error) {
 		return dshRunResult{}, fmt.Errorf("启动 DeepSeek Harness 失败: %w", err)
 	}
 
-	res := dshRunResult{}
-	gotFinal := false
-	streamErr := ""
+	state := newDSHStreamState()
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), dshMaxEventBytes)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var ev dshStreamEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		if err := state.consumeLine(scanner.Bytes()); err != nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-			return res, fmt.Errorf("dsh 输出了非 JSON 事件流(需要 dsh >= 0.4): %.120s", line)
-		}
-		switch ev.Type {
-		case "session":
-			if ev.SessionID != "" {
-				res.SessionID = ev.SessionID
-			}
-		case "tool_call":
-			if ev.Tool != "" {
-				res.ToolCallCount++
-				if len(res.ToolCalls) < dshMaxKeptTools {
-					res.ToolCalls = append(res.ToolCalls, ev.Tool)
-				}
-			}
-		case "error":
-			streamErr = ev.Message
-		case "final":
-			gotFinal = true
-			res.FinalText = ev.Text
-			if ev.Reason != nil {
-				res.FinalReason = ev.Reason.Kind
-			}
+			return state.res, err
 		}
 	}
 	scanErr := scanner.Err()
 	waitErr := cmd.Wait()
-	res.Duration = time.Since(started)
+	state.res.Duration = time.Since(started)
 
 	if ctx.Err() == context.DeadlineExceeded {
-		return res, fmt.Errorf("需求拆解 agent 执行超时(%s)", req.Timeout)
+		return state.res, fmt.Errorf("需求拆解 agent 执行超时（%s）", req.Timeout)
 	}
 	if ctx.Err() != nil {
-		return res, fmt.Errorf("需求拆解已取消")
+		return state.res, fmt.Errorf("需求拆解已取消")
 	}
 	if scanErr != nil {
-		return res, fmt.Errorf("读取 dsh 事件流失败: %w", scanErr)
+		return state.res, fmt.Errorf("读取 dsh 事件流失败: %w", scanErr)
 	}
 	if waitErr != nil {
 		detail := strings.TrimSpace(stderr.String())
-		if streamErr != "" {
-			detail = streamErr
+		if state.streamErr != "" {
+			detail = state.streamErr
 		}
 		if len(detail) > 500 {
 			detail = detail[len(detail)-500:]
@@ -202,19 +308,10 @@ func runDSH(ctx context.Context, req dshRunRequest) (dshRunResult, error) {
 		if strings.Contains(strings.ToLower(detail), "unknown option") {
 			detail += "（需要 dsh >= 0.4）"
 		}
-		return res, fmt.Errorf("dsh 运行失败: %s", detail)
+		return state.res, fmt.Errorf("dsh 运行失败: %s", detail)
 	}
-	if streamErr != "" {
-		return res, fmt.Errorf("dsh 运行失败: %s", streamErr)
+	if err := state.validate(); err != nil {
+		return state.res, err
 	}
-	if !gotFinal {
-		return res, fmt.Errorf("dsh 未返回 final 事件")
-	}
-	if res.FinalReason != "completed" {
-		return res, fmt.Errorf("dsh 任务未完成(reason=%q)", res.FinalReason)
-	}
-	if strings.TrimSpace(res.FinalText) == "" {
-		return res, fmt.Errorf("dsh 未返回最终结果")
-	}
-	return res, nil
+	return state.res, nil
 }

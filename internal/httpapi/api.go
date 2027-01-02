@@ -8,6 +8,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -124,6 +125,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/pulls/{id}/diff", s.handleGetPullDiff)
 	s.mux.HandleFunc("POST /api/pulls/{id}/refresh", s.handleRefreshPull)
 	s.mux.HandleFunc("POST /api/pulls/{id}/fix-findings", s.handleFixFindings)
+	s.mux.HandleFunc("POST /api/pulls/{id}/continue-pr", s.handleContinuePR)
 	s.mux.HandleFunc("POST /api/pulls/{id}/checks/rerun", s.handleRerunChecks)
 	s.mux.HandleFunc("POST /api/pulls/{id}/merge", s.handleMergePull)
 	s.mux.HandleFunc("POST /api/findings/{id}/resolve", s.handleFindingStatus("resolved"))
@@ -524,9 +526,10 @@ func (s *Server) handleSyncIssues(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleQuickDispatch(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		RepositoryID string `json:"repository_id"`
-		RepoID       string `json:"repo_id"`
-		Comment      string `json:"comment"`
+		RepositoryID   string `json:"repository_id"`
+		RepoID         string `json:"repo_id"`
+		Comment        string `json:"comment"`
+		TestTimeoutSec int    `json:"test_timeout_sec"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, err)
@@ -536,7 +539,7 @@ func (s *Server) handleQuickDispatch(w http.ResponseWriter, r *http.Request) {
 	if repoID == "" {
 		repoID = in.RepoID
 	}
-	res, err := s.svcFor(r).QuickDispatch(r.PathValue("id"), repoID, in.Comment)
+	res, err := s.svcFor(r).QuickDispatch(r.PathValue("id"), repoID, in.Comment, in.TestTimeoutSec)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -624,6 +627,17 @@ func (s *Server) handleListPulls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	if q.Has("page") || q.Has("page_size") {
+		page, _ := strconv.Atoi(q.Get("page"))
+		pageSize, _ := strconv.Atoi(q.Get("page_size"))
+		res, err := s.svcFor(r).ListPullRequestsPage(q.Get("state"), q.Get("repo_id"), q.Get("task_id"), page, pageSize)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+		return
+	}
 	items, err := s.svcFor(r).ListPullRequests(q.Get("state"), q.Get("repo_id"), q.Get("task_id"))
 	if err != nil {
 		writeError(w, err)
@@ -668,6 +682,22 @@ func (s *Server) handleFixFindings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.svcFor(r).FixFindings(r.PathValue("id"), in.FindingIDs)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) handleContinuePR(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Instruction string `json:"instruction"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, err)
+		return
+	}
+	res, err := s.svcFor(r).ContinuePR(r.PathValue("id"), in.Instruction)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -726,12 +756,25 @@ func (s *Server) handleMergePull(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------- runs / host ----------
+func queryInt(q url.Values, key string) int {
+	n, _ := strconv.Atoi(q.Get(key))
+	return n
+}
+
 func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("terminal_limit"))
-	if limit <= 0 {
-		limit = 8
+	q := r.URL.Query()
+	req := service.RunBoardQuery{
+		RunningPage:      queryInt(q, "running_page"),
+		RunningPageSize:  queryInt(q, "running_page_size"),
+		QueuedPage:       queryInt(q, "queued_page"),
+		QueuedPageSize:   queryInt(q, "queued_page_size"),
+		TerminalPage:     queryInt(q, "terminal_page"),
+		TerminalPageSize: queryInt(q, "terminal_page_size"),
 	}
-	writeJSON(w, 200, s.svcFor(r).RunsBoard(limit))
+	if req.TerminalPageSize <= 0 && q.Has("terminal_limit") {
+		req.TerminalPageSize = queryInt(q, "terminal_limit")
+	}
+	writeJSON(w, 200, s.svcFor(r).RunsBoardPaged(req))
 }
 
 func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
@@ -760,6 +803,15 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 	includePRs := strings.Contains(inc, "prs") || inc == ""
 	if err := s.svcFor(r).SyncRepos(); err != nil {
 		writeError(w, err)
+		return
+	}
+	if q.Has("page") || q.Has("page_size") {
+		res, err := s.svcFor(r).ListReposPage(q.Get("q"), q.Get("filter"), includeBranches, includePRs, queryInt(q, "page"), queryInt(q, "page_size"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
 		return
 	}
 	items, err := s.svcFor(r).ListRepos(q.Get("q"), includeBranches, includePRs)
@@ -880,8 +932,18 @@ func (s *Server) handleSkillVersion(w http.ResponseWriter, r *http.Request) {
 
 // ---------- notifications ----------
 func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request) {
-	unread := r.URL.Query().Get("unread_only") == "1" || r.URL.Query().Get("unread_only") == "true"
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	q := r.URL.Query()
+	unread := q.Get("unread_only") == "1" || q.Get("unread_only") == "true"
+	if q.Has("page") || q.Has("page_size") {
+		res, err := s.svcFor(r).ListNotificationsPage(unread, queryInt(q, "page"), queryInt(q, "page_size"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+		return
+	}
+	limit, _ := strconv.Atoi(q.Get("limit"))
 	items, unreadCount, err := s.svcFor(r).ListNotifications(unread, limit)
 	if err != nil {
 		writeError(w, err)
@@ -906,6 +968,16 @@ func (s *Server) handleReadAllNotifications(w http.ResponseWriter, r *http.Reque
 
 // ---------- ssh ----------
 func (s *Server) handleListSSHKeys(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if q.Has("page") || q.Has("page_size") {
+		res, err := s.svcFor(r).ListSSHKeysPage(queryInt(q, "page"), queryInt(q, "page_size"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+		return
+	}
 	items, clone, err := s.svcFor(r).ListSSHKeys()
 	if err != nil {
 		writeError(w, err)

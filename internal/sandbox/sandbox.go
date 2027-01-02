@@ -38,7 +38,24 @@ type AcquireRequest struct {
 	CPUCores    float64
 	MemoryMB    int64
 	NetworkMode string
+	ExecTmpfs   bool
+	TmpfsMB     int
 	Labels      map[string]string
+	// ReadOnlyWorkspace mounts /workspace read-only (used by read-only DSH).
+	ReadOnlyWorkspace bool
+	// ExtraBinds appends Docker bind specs such as "<host>:/config:ro".
+	ExtraBinds []string
+	// EgressAllow enables a per-run internal network + egress proxy sidecar.
+	// Entries are host:port allowlist rules. When non-empty, NetworkMode is
+	// ignored and the agent container cannot reach the outside directly.
+	EgressAllow        []string
+	EgressAllowPrivate bool
+	EgressNetwork      string
+	// Env adds container-level non-secret environment variables.
+	Env map[string]string
+	// WorkspaceHostPath optionally reuses a pre-populated workspace under the
+	// configured WorkspaceRoot instead of creating an empty one.
+	WorkspaceHostPath string
 }
 
 type Lease struct {
@@ -50,6 +67,12 @@ type Lease struct {
 	ContainerName string
 	Image         string
 	CreatedAt     time.Time
+
+	// Container-level environment (including proxy settings) reused by Exec.
+	Env map[string]string
+	// Per-run egress proxy sidecar container (removed with the lease).
+	EgressProxyContainerID   string
+	EgressProxyContainerName string
 }
 
 type ExecRequest struct {
@@ -67,6 +90,13 @@ type ExecResult struct {
 	Duration time.Duration
 	TimedOut bool
 	Aborted  bool
+}
+
+// ExecStreamHandlers receives line-oriented output while a command is still
+// running. Returning an error from a handler aborts the command.
+type ExecStreamHandlers struct {
+	OnStdoutLine func(line []byte) error
+	OnStderrLine func(line []byte) error
 }
 
 type RuntimeInfo struct {
@@ -95,6 +125,7 @@ type Runtime interface {
 	Info(ctx context.Context) RuntimeInfo
 	Acquire(ctx context.Context, req AcquireRequest) (*Lease, error)
 	Exec(ctx context.Context, lease *Lease, req ExecRequest) (ExecResult, error)
+	StreamExec(ctx context.Context, lease *Lease, req ExecRequest, handlers ExecStreamHandlers) (ExecResult, error)
 	Abort(ctx context.Context, lease *Lease) error
 	Release(ctx context.Context, lease *Lease) error
 	Stats(ctx context.Context) (Stats, error)

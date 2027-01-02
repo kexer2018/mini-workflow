@@ -278,11 +278,11 @@ func TestDSHModeSkipsRepoIndexWait(t *testing.T) {
 	_, _ = st.DB.Exec(`INSERT INTO requirements(id,title,body_md,author_id,author_name,status,created_at,updated_at) VALUES('req-1','R','', 'u-1','kexer','open',?,?)`, now, now)
 	_, _ = st.DB.Exec(`INSERT INTO requirement_repos(requirement_id,repository_id,branches,created_at) VALUES('req-1','gitea-1','["main"]',?)`, now)
 	svc := New(st, cfg)
-	svc.Config.DSHBin = "/bin/dsh"
+	svc.Config.DSHDecomposeMode = "dsh"
 	if svc.decomposeWaitingForIndex("req-1") {
 		t.Fatal("DSH mode must not wait for repo_index")
 	}
-	svc.Config.DSHBin = ""
+	svc.Config.DSHDecomposeMode = "llm"
 	if !svc.decomposeWaitingForIndex("req-1") {
 		t.Fatal("LLM mode should wait for missing repo snapshot")
 	}
