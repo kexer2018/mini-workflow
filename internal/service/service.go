@@ -177,6 +177,8 @@ type serviceCore struct {
 	Sandbox sandbox.Runtime
 
 	idMu       sync.Mutex
+	bindMu     sync.Mutex
+	issueMu    sync.Mutex
 	schedMu    sync.Mutex
 	hbMu       sync.Mutex
 	lastHB     time.Time

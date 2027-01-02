@@ -1308,6 +1308,21 @@ func (s *Service) ConfirmBindings(reqID string, items []BindingConfirmItem) (Bin
 	if _, err := s.GetRequirement(reqID); err != nil {
 		return BindingConfirmResult{}, err
 	}
+	// Serialize confirmation and write the bindings in one transaction so two
+	// concurrent clicks (or a stale second tab) can never create two bindings
+	// — and therefore two Gitea issues — for the same task/repository.
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return BindingConfirmResult{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 	var planned []createdBinding
 	seen := map[string]bool{}
 	for _, it := range items {
@@ -1315,18 +1330,18 @@ func (s *Service) ConfirmBindings(reqID string, items []BindingConfirmItem) (Bin
 			continue
 		}
 		var taskReq string
-		err := s.DB.QueryRow(`SELECT requirement_id FROM tasks WHERE id=?`, it.TaskID).Scan(&taskReq)
-		if err != nil || taskReq != reqID {
+		terr := tx.QueryRow(`SELECT requirement_id FROM tasks WHERE id=?`, it.TaskID).Scan(&taskReq)
+		if terr != nil || taskReq != reqID {
 			return BindingConfirmResult{}, errf(http.StatusBadRequest, "INVALID_TASK", "任务不存在或不属于该需求")
 		}
 		var boundCount int
-		_ = s.DB.QueryRow(`SELECT count(*) FROM task_bindings WHERE task_id=?`, it.TaskID).Scan(&boundCount)
+		_ = tx.QueryRow(`SELECT count(*) FROM task_bindings WHERE task_id=?`, it.TaskID).Scan(&boundCount)
 		for _, repoID := range it.RepositoryIDs {
-			if _, err := s.getRepo(repoID); err != nil {
+			if _, rerr := s.getRepo(repoID); rerr != nil {
 				return BindingConfirmResult{}, errf(http.StatusBadRequest, "INVALID_REPO", "仓库不存在")
 			}
 			var exists int
-			_ = s.DB.QueryRow(`SELECT count(*) FROM task_bindings WHERE task_id=? AND repository_id=?`, it.TaskID, repoID).Scan(&exists)
+			_ = tx.QueryRow(`SELECT count(*) FROM task_bindings WHERE task_id=? AND repository_id=?`, it.TaskID, repoID).Scan(&exists)
 			if exists > 0 {
 				continue
 			}
@@ -1338,21 +1353,36 @@ func (s *Service) ConfirmBindings(reqID string, items []BindingConfirmItem) (Bin
 				continue
 			}
 			seen[key] = true
-			planned = append(planned, createdBinding{ID: s.nextID("b"), TaskID: it.TaskID, RepoID: repoID})
+			planned = append(planned, createdBinding{TaskID: it.TaskID, RepoID: repoID})
 		}
 	}
 	if len(planned) == 0 {
 		return BindingConfirmResult{}, errf(http.StatusBadRequest, "NO_NEW_BINDINGS", "没有新的绑定需要创建")
 	}
 	created := make([]createdBinding, 0, len(planned))
-	for _, pb := range planned {
-		_, err := s.DB.Exec(`INSERT INTO task_bindings(id,task_id,repository_id,issue_state,created_at) VALUES(?,?,?,?,?)`,
-			pb.ID, pb.TaskID, pb.RepoID, model.IssueCreating, nowRFC())
-		if err != nil {
-			return BindingConfirmResult{}, err
+	for i := range planned {
+		id, ierr := s.nextIDTx(tx, "b")
+		if ierr != nil {
+			return BindingConfirmResult{}, ierr
 		}
-		created = append(created, pb)
+		_, ierr = tx.Exec(`INSERT INTO task_bindings(id,task_id,repository_id,issue_state,created_at) VALUES(?,?,?,?,?)`,
+			id, planned[i].TaskID, planned[i].RepoID, model.IssueCreating, nowRFC())
+		if ierr != nil {
+			if strings.Contains(strings.ToLower(ierr.Error()), "unique") || strings.Contains(strings.ToLower(ierr.Error()), "constraint") {
+				return BindingConfirmResult{}, errf(http.StatusConflict, "TASK_BINDING_LOCKED", "任务已绑定仓库，绑定后不可更改；如需其他仓库请新建任务")
+			}
+			return BindingConfirmResult{}, ierr
+		}
+		planned[i].ID = id
+		created = append(created, planned[i])
 	}
+	if err := tx.Commit(); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "constraint") {
+			return BindingConfirmResult{}, errf(http.StatusConflict, "TASK_BINDING_LOCKED", "任务已绑定仓库，绑定后不可更改；如需其他仓库请新建任务")
+		}
+		return BindingConfirmResult{}, err
+	}
+	committed = true
 	c := s.addSystemComment("requirement", reqID, fmt.Sprintf("已确认 %d 条任务×仓库绑定:正在 Gitea 中创建 Issue(issue_state=creating)...", len(created)))
 	for _, cb := range created {
 		s.Hub.Publish("binding.updated", map[string]any{"binding_id": cb.ID, "task_id": cb.TaskID, "requirement_id": reqID, "issue_state": model.IssueCreating})
@@ -1407,15 +1437,41 @@ func (s *Service) buildIssueBody(reqID, taskID, body, summary string) string {
 		meta = append(meta, "任务: "+taskID)
 	}
 	meta = append(meta, "由 Mini Workflow 创建")
+	if reqID != "" && taskID != "" {
+		meta = append(meta, taskIssueMarker(reqID, taskID))
+	}
 	if len(meta) > 0 {
 		parts = append(parts, "---\n"+strings.Join(meta, "\n"))
 	}
 	return strings.Join(parts, "\n\n")
 }
 
+func taskIssueMarker(reqID, taskID string) string {
+	return fmt.Sprintf("<!-- wb:req=%s wb:task=%s -->", reqID, taskID)
+}
+
+// issueMatchesTask recognizes an issue created by this workbench for the same
+// requirement task, both with the hidden marker and with the legacy footer
+// written before the marker existed. Reusing that issue makes issue creation
+// idempotent: a re-confirmed binding (for example after a lost local row or a
+// timeout whose response never arrived) attaches to the existing issue instead
+// of opening a duplicate.
+func issueMatchesTask(body, reqID, taskID string) bool {
+	if strings.TrimSpace(reqID) == "" || strings.TrimSpace(taskID) == "" {
+		return false
+	}
+	if strings.Contains(body, taskIssueMarker(reqID, taskID)) {
+		return true
+	}
+	return strings.Contains(body, " ("+reqID+")") && strings.Contains(body, "\n任务: "+taskID+"\n")
+}
+
 // completeIssueCreation creates the real Gitea issues for newly confirmed task
-// bindings and records success/failure on each binding.
+// bindings and records success/failure on each binding. It is idempotent: an
+// issue already carrying this task's marker in Gitea is reused, never recreated.
 func (s *Service) completeIssueCreation(reqID string, created []createdBinding, actorUsername string) {
+	s.issueMu.Lock()
+	defer s.issueMu.Unlock()
 	createdLabels := []string{}
 	for _, cb := range created {
 		var state string
@@ -1441,20 +1497,41 @@ func (s *Service) completeIssueCreation(reqID string, created []createdBinding, 
 			s.failBindingIssue(cb, reqID, apiErrText(serr))
 			continue
 		}
-		issueBody := s.buildIssueBody(reqID, taskID, body, summary)
-		issue, ierr := c.createIssue(owner, name, title, issueBody)
-		if ierr != nil {
-			s.failBindingIssue(cb, reqID, apiErrText(giteaToAPIError(ierr)))
+		existing, lerr := c.listIssues(owner, name)
+		if lerr != nil {
+			s.failBindingIssue(cb, reqID, apiErrText(giteaToAPIError(lerr)))
 			continue
 		}
+		var issue giteaIssue
+		found := false
+		for _, iss := range existing {
+			if issueMatchesTask(iss.Body, reqID, taskID) {
+				issue = iss
+				found = true
+				break
+			}
+		}
+		if !found {
+			issueBody := s.buildIssueBody(reqID, taskID, body, summary)
+			var ierr error
+			issue, ierr = c.createIssue(owner, name, title, issueBody)
+			if ierr != nil {
+				s.failBindingIssue(cb, reqID, apiErrText(giteaToAPIError(ierr)))
+				continue
+			}
+		}
+		issueState := model.IssueOpen
+		if strings.EqualFold(strings.TrimSpace(issue.State), "closed") {
+			issueState = model.IssueClosed
+		}
 		_, _ = s.DB.Exec(`UPDATE task_bindings SET issue_number=?, issue_external_id=?, issue_state=?, issue_created_at=?, issue_sync_error='' WHERE id=?`,
-			issue.Number, fmt.Sprintf("%d", issue.ID), model.IssueOpen, nowRFC(), cb.ID)
+			issue.Number, fmt.Sprintf("%d", issue.ID), issueState, nowRFC(), cb.ID)
 		createdLabels = append(createdLabels, fmt.Sprintf("%s#%d", repo.Name, issue.Number))
-		s.Hub.Publish("binding.updated", map[string]any{"binding_id": cb.ID, "task_id": cb.TaskID, "requirement_id": reqID, "issue_state": model.IssueOpen, "issue_number": issue.Number})
+		s.Hub.Publish("binding.updated", map[string]any{"binding_id": cb.ID, "task_id": cb.TaskID, "requirement_id": reqID, "issue_state": issueState, "issue_number": issue.Number})
 		s.Hub.Publish("task.updated", map[string]any{"task_id": cb.TaskID, "requirement_id": reqID, "action": "issue_created"})
 	}
 	if len(createdLabels) > 0 {
-		s.addSystemComment("requirement", reqID, fmt.Sprintf("已在 Gitea 创建 Issue:%s。", strings.Join(createdLabels, "、")))
+		s.addSystemComment("requirement", reqID, fmt.Sprintf("已在 Gitea 创建/关联 Issue:%s。", strings.Join(createdLabels, "、")))
 		s.addNotification("run_finished", fmt.Sprintf("已创建 %d 个 Issue:%s", len(createdLabels), strings.Join(createdLabels, "、")), "/requirements/"+reqID)
 		s.Hub.Publish("requirement.updated", map[string]any{"requirement_id": reqID})
 	}
@@ -1472,12 +1549,22 @@ func (s *Service) SyncTaskIssues(taskID string) (TaskResult, error) {
 		return TaskResult{}, err
 	}
 	var failed []createdBinding
+	s.bindMu.Lock()
 	for _, b := range task.Bindings {
-		if b.IssueState == model.IssueFailed {
-			_, _ = s.DB.Exec(`UPDATE task_bindings SET issue_state=?, issue_sync_error='' WHERE id=?`, model.IssueCreating, b.ID)
-			failed = append(failed, createdBinding{ID: b.ID, TaskID: taskID, RepoID: b.RepositoryID})
+		if b.IssueState != model.IssueFailed {
+			continue
 		}
+		// Conditional claim: only one concurrent retry may flip failed->creating.
+		res, uerr := s.DB.Exec(`UPDATE task_bindings SET issue_state=?, issue_sync_error='' WHERE id=? AND issue_state=?`, model.IssueCreating, b.ID, model.IssueFailed)
+		if uerr != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue
+		}
+		failed = append(failed, createdBinding{ID: b.ID, TaskID: taskID, RepoID: b.RepositoryID})
 	}
+	s.bindMu.Unlock()
 	if len(failed) == 0 {
 		return TaskResult{}, errf(http.StatusConflict, "NO_FAILED_BINDINGS", "没有需要重试的 Issue")
 	}

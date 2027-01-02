@@ -377,6 +377,22 @@ type giteaIssue struct {
 	HTMLURL string `json:"html_url"`
 }
 
+func (c *giteaClient) listIssues(owner, repo string) ([]giteaIssue, error) {
+	var all []giteaIssue
+	for page := 1; page <= 20; page++ {
+		var batch []giteaIssue
+		q := url.Values{"state": {"all"}, "type": {"issues"}, "limit": {"50"}, "page": {strconv.Itoa(page)}}
+		if err := c.getJSON("/repos/"+giteaPath(owner, repo)+"/issues", q, &batch); err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) < 50 {
+			break
+		}
+	}
+	return all, nil
+}
+
 func (c *giteaClient) createIssue(owner, repo, title, body string) (giteaIssue, error) {
 	var issue giteaIssue
 	data, _, err := c.do(http.MethodPost, "/repos/"+giteaPath(owner, repo)+"/issues", nil, map[string]any{"title": title, "body": body})
@@ -608,7 +624,14 @@ func (s *Service) SyncRepos() error {
 		}
 		rows.Close()
 		for _, id := range stale {
-			_, _ = s.DB.Exec(`DELETE FROM requirement_repos WHERE repository_id=?`, id)
+			// Repositories referenced by requirements/task bindings are never
+			// pruned just because the syncing user cannot see them in Gitea:
+			// deleting the row orphans task_bindings and silently unlocks a
+			// bound task, which used to let the same task create duplicate issues.
+			var refs int
+			if qerr := s.DB.QueryRow(`SELECT (SELECT count(*) FROM requirement_repos WHERE repository_id=?) + (SELECT count(*) FROM task_bindings WHERE repository_id=?)`, id, id).Scan(&refs); qerr != nil || refs > 0 {
+				continue
+			}
 			_, _ = s.DB.Exec(`DELETE FROM repo_snapshots WHERE repo_id=?`, id)
 			_, _ = s.DB.Exec(`DELETE FROM repositories WHERE id=?`, id)
 		}

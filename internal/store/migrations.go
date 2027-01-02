@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const currentSchemaVersion = 5
+const currentSchemaVersion = 6
 
 func (s *Store) runMigrations() error {
 	if err := s.applyMigration(1, migrateRepoSnapshotsKeyTx); err != nil {
@@ -24,7 +24,21 @@ func (s *Store) runMigrations() error {
 	if err := s.applyMigration(5, migrateTestTimeoutColumnsTx); err != nil {
 		return err
 	}
+	if err := s.applyMigration(6, migrateTaskBindingsUniqueTx); err != nil {
+		return err
+	}
 	return nil
+}
+
+// migrateTaskBindingsUniqueTx enforces one binding per (task, repository).
+// Legacy duplicate bindings kept only the newest row (highest rowid, the one
+// whose Gitea issue number is current) before adding the unique index.
+func migrateTaskBindingsUniqueTx(tx *sql.Tx) error {
+	if _, err := tx.Exec(`DELETE FROM task_bindings WHERE rowid NOT IN (SELECT MAX(rowid) FROM task_bindings GROUP BY task_id, repository_id)`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_task_bindings_task_repo ON task_bindings(task_id, repository_id)`)
+	return err
 }
 
 func (s *Store) applyMigration(version int, fn func(*sql.Tx) error) error {
